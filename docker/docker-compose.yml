@@ -135,7 +135,63 @@ services:
         rc alias set rfs https://rustfs:9000 miniouser miniosecret123 --insecure &&
         rc bucket create -p rfs/fabricator
 
+  # ---- the Iceberg rig (profile `iceberg`, not started by a plain `up`): docs/iceberg-provider.md ----
+  # Apache's own REST catalog (Iceberg Java 1.10.1, format v1-v3; what DuckDB's iceberg extension tests against) over a
+  # SEPARATE RustFS without TLS: the catalog writes metadata itself through Java's S3FileIO, which would need our
+  # self-signed certificate in a Java truststore, and the `fabricator` bucket of the suites stays out of it.
+  # Start: docker compose -f docker/docker-compose.yml --profile iceberg up -d
+  # DuckDB: ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none')
+  #         with an s3 secret for localhost:9100 (USE_SSL false, URL_STYLE 'path').
+  rustfs-ice:
+    image: rustfs/rustfs:1.0.4
+    profiles: ["iceberg"]
+    container_name: rustfs-ice
+    ports:
+      - "9100:9000"   # S3 API (HTTP)
+    environment:
+      - RUSTFS_ACCESS_KEY=miniouser
+      - RUSTFS_SECRET_KEY=miniosecret123
+    volumes:
+      - rustfs-ice-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -o /dev/null http://localhost:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  rustfs-ice-init:
+    image: rustfs/rc:v0.1.37
+    profiles: ["iceberg"]
+    depends_on:
+      rustfs-ice:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        rc alias set ice http://rustfs-ice:9000 miniouser miniosecret123 &&
+        rc bucket create -p ice/warehouse
+
+  iceberg-rest:
+    image: apache/iceberg-rest-fixture:1.10.1
+    profiles: ["iceberg"]
+    container_name: iceberg-rest
+    depends_on:
+      rustfs-ice-init:
+        condition: service_completed_successfully
+    ports:
+      - "8181:8181"
+    environment:
+      - AWS_ACCESS_KEY_ID=miniouser
+      - AWS_SECRET_ACCESS_KEY=miniosecret123
+      - AWS_REGION=us-east-1
+      - CATALOG_WAREHOUSE=s3://warehouse/
+      - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
+      - CATALOG_S3_ENDPOINT=http://rustfs-ice:9000
+      - CATALOG_S3_PATH__STYLE__ACCESS=true
+
 volumes:
   mssql-data:
   rustfs-data:
+  rustfs-ice-data:
   mssql-poly-data:
