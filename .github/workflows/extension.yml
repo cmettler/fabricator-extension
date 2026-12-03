@@ -120,6 +120,12 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # engineered-wood's Iceberg test corpus (since 63a3ea26) has paths longer than 260 characters; without
+      # long paths the Windows checkout of the submodule fails with "Filename too long".
+      - name: Allow long paths (Windows)
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+
       - uses: actions/checkout@v4
         with:
           # `true`, NOT `recursive`. Both init the four top-level submodules (duckdb,
