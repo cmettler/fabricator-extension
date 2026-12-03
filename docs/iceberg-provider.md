@@ -62,7 +62,7 @@ EW's REST client refuses `sigv4` (`NotSupportedException`; it does none, basic a
 
 `dotnet/Fabricator.Iceberg` (published with `publish-managed.ps1 -IncludeIceberg`): `PROVIDER 'ewiceberg'`, read-only.
 REST catalogs (`endpoint`, `authorization_type 'sigv4'` signed by our own handler with the keys of the s3 secret the
-ATTACH names, `sigv4_region`, `sigv4_service`, `verify_ssl`) and file-system catalogs (no `endpoint`; the ATTACH path is
+ATTACH names, `sigv4_region`, `sigv4_service`, `tls_verify`) and file-system catalogs (no `endpoint`; the ATTACH path is
 the warehouse). Planning (`TableScan`: pruning, delete index, the snapshot's schema), deletes and reading by field id
 (`IcebergTableReader`) are engineered-wood's; files go through DuckDB's file system (the Delta provider's
 `TableFileSystems`), so DuckDB's secrets apply. The host's filters reach `TableScan.Filter` through `DeltaFilterBuilder`;
@@ -70,7 +70,7 @@ the warehouse). Planning (`TableScan`: pruning, delete index, the snapshot's sch
 
 ```sql
 ATTACH 'icewh' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'https://localhost:9000/iceberg',
-       authorization_type 'sigv4', SECRET rfs, verify_ssl false);
+       authorization_type 'sigv4', SECRET rfs, tls_verify false);
 ```
 
 Measured against DuckDB's `iceberg` extension on tables DuckDB wrote through RustFS's REST catalog (format v2):

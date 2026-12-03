@@ -29,7 +29,7 @@ namespace Fabricator.Iceberg;
 /// <item>with <c>endpoint '&lt;REST catalog URI&gt;'</c>: a REST catalog; the ATTACH path is the warehouse it is
 /// asked for. <c>authorization_type 'sigv4'</c> signs with the keys of the s3 secret the ATTACH names
 /// (<c>SECRET</c>), <c>sigv4_region</c> (default the secret's region, else us-east-1) and <c>sigv4_service</c>
-/// (default s3). <c>verify_ssl false</c> accepts a self-signed certificate (the test rig).</item>
+/// (default s3). <c>tls_verify false</c> accepts a self-signed certificate (the test rig).</item>
 /// <item>without it: a file-system (Hadoop layout) catalog rooted at the ATTACH path.</item>
 /// </list>
 /// <para>Data and metadata files are read through DuckDB's own file system, so DuckDB's secrets apply.
@@ -71,7 +71,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
             _kind = "rest";
             HttpMessageHandler handler = new HttpClientHandler
             {
-                ServerCertificateCustomValidationCallback = Bool(options, "verify_ssl", true)
+                ServerCertificateCustomValidationCallback = Bool(options, "tls_verify", true)
                     ? null
                     : HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
             };
