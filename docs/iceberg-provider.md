@@ -1,6 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
-Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
+Spark, iceberg-rust and iceberg-go wrote read in §0c: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -137,10 +138,78 @@ FABRICATOR_EWICEBERG=1 FABRICATOR_MANAGED_DIR=<payload published with -IncludeIc
 Control: without the `arrow.uuid` annotation it fails (`BLOB <> UUID`); the `EXCEPT ALL` comparison alone would not
 have caught that, the column-type assertion does. Re-runnable (it drops every table first); passed twice in a row.
 
-Still not covered: tables written by other engines (Spark, pyiceberg; EW's Spark corpus), the SigV4 path in a suite
+Still not covered: tables written by other engines (now §0c), the SigV4 path in a suite
 (RustFS's catalog needs the bucket switched to table mode first, by hand), nested uuids, equality deletes (DuckDB does
 not write them), row-level DML (EW #956).
 
+
+## 0c. Tables other engines wrote: engineered-wood's own corpora (2026-12-03)
+
+Engineered-wood keeps corpora of tables written by other engines, with what each writer read back from them
+(`engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus`, see its README): 23 tables from Spark 4.1.2 +
+Iceberg 1.12 (every partition transform, deletion vectors, position and equality deletes, v1, v1 → v2 and v2 → v3
+upgrades, schema and partition evolution, type promotion, nested types, name mapping, hive-layout `add_files`, defaults,
+variant shredded and not, branches, a compaction), 8 from iceberg-rust 0.11 and 5 from iceberg-go 0.8. 36 tables, 145
+table × snapshot states.
+
+**How it is read.** The tables were written under a neutral location (`file:/tmp/ew-iceberg-corpus/spark/wh`, ...) and
+every location in their metadata is absolute under it. `ATTACH '<copy>' (TYPE fabricator, PROVIDER 'ewiceberg',
+moved_from '<recorded location>')` reads such a copy (like DuckDB's `allow_moved_paths`): one resolver registration
+relocates every location, and a small read-only catalog of ours (`CorpusCatalog`) finds the tables, because
+**engineered-wood's `FileSystemCatalog` cannot**: it knows a namespace only by a `.namespace-properties.json` file, which
+Iceberg Java's Hadoop catalog does not write (Spark's corpus has none), and only `v<N>.metadata.json` names
+(iceberg-go and iceberg-rust write `<NNNNN>-<uuid>.metadata.json`). Everything past finding the metadata file is
+engineered-wood's: snapshot selection, planning, deletes, schema evolution, reading. DuckDB's extension reads the same
+copy with `iceberg_scan('<table dir>', allow_moved_paths := true, version := ...)`.
+
+**Measured. No engineered-wood defect.**
+
+| check | result |
+|---|---|
+| every state, every row, against DuckDB's extension (`EXCEPT ALL` both ways over the rows as text) | 133 of 133 that DuckDB reads; the column types equal except `fixed[N]`, which DuckDB types `ICEBERG_FIXED(N)` and we BLOB (same values) |
+| the 12 states DuckDB cannot read (below), against Spark's own rows | 12 of 12 |
+| row counts against the writer's, every state it recorded | all equal |
+| Spark's 178 filtered results (`rows_by_filter`: its filters at every snapshot, computed by Spark over the materialized rows) | 178 of 178; DuckDB 162 of 162 it reads |
+| `_file`, `_pos`, `_spec_id` of every Spark table, and `_row_id` / `_last_updated_sequence_number` of every v3 state the three writers recorded | 48 of 48 (DuckDB's `_row_id`: 11 of the 12 Spark v3 tables; `t_javatypes` it cannot read) |
+| generated: for every state, every primitive top-level column, five of its own values (min, max, quartiles) under `= <> < <= > >=`, `IN`, `IS [NOT] NULL`, pushed to engineered-wood, against the same filter over a local copy (`scripts/ewiceberg_corpus_pushdown.py`) | 14,801 checks, 0 wrong counts (23 errors, all ours: the two below), 2.5 min |
+
+Of note: the UUID filter on `t_javatypes` that Iceberg Java's planner answers wrongly (it plans no task and loses a row,
+apache/iceberg#14216, the corpus README's "UUID pruning") engineered-wood answers right (3 of 4 files kept, the row
+found). Pruning is real, not vacuous: of Spark's 178 filters 170 reach engineered-wood (the other 8 are `STARTS WITH`,
+which reaches us as a LIKE the host does not push), and 141 of those plan fewer files than the unfiltered plan (whose
+file counts equal Iceberg Java's); the `tstz` equality keeps 1 of 24.
+
+What DuckDB's extension (2.0.1) does not read: `v1_v2` ("Snapshot ... must have a non-negative 'sequence-number'": a
+v1 snapshot in a table upgraded to v2 has none, and Spark reads it), `t_javatypes` ("Invalid union discriminant value:
+(-2)": Iceberg Java writes a `fixed` partition value as bytes, apache/iceberg#17501; fastavro refuses it too), and
+`hivepart` / `namemap` with `allow_moved_paths` ("cannot join incompatible paths" for files that `add_files` put under
+`<table>/src/`). Not checked further, nothing filed.
+
+**Ours, built for this:** `moved_from` + `CorpusCatalog`; the metadata columns `_file`, `_pos`, `_spec_id`, `_row_id`,
+`_last_updated_sequence_number` as virtual columns (engineered-wood fills them; `_partition` left out, its type is the
+table's partition type); and filters on DATE, TIMESTAMP, TIMESTAMPTZ, fixed and binary columns now reach
+engineered-wood. The shared `DeltaFilterBuilder` keeps those constants out on purpose (its Delta stats pairing is not
+settled), so it takes a column-aware hook that only `ewiceberg` passes: a date as `DateOnly`, a timestamp as a
+`DateTimeOffset` at offset zero, bytes as bytes, as engineered-wood's Iceberg binder takes them for the column's type.
+Nanosecond timestamps stay out (the host's constant is a `DateTimeOffset`, whose 100 ns tick would round the bound, and
+a rounded bound can prune a file that holds a match). Delta is unchanged.
+
+**Found in fabricator, not in engineered-wood (also in the released 0.2.15, not fixed here):**
+1. A string constant holding a NUL byte breaks the scan: the host renders it raw into `native_filter`, the spec crosses
+   the ABI as a C string and ends at the NUL, so the JSON is cut (`Expected end of string ... $.native_filter`).
+   Delta's codec engine (`native_read false`), `ewiceberg` and SQL Server with `remote_pushdown 'false'` fail that way;
+   SQL Server's remote pushdown puts the NUL raw into the T-SQL and SQL Server stops reading there (`Unclosed quotation
+   mark`). Delta's native engine is not affected.
+2. A DECIMAL(38) constant beyond `System.Decimal` (29 digits) fails the scan instead of staying unpushed: the filter
+   constant reader throws `OverflowException` (Delta's codec engine, `ewiceberg`; SQL Server reads it). A CTAS into
+   SQL Server with such a value fails the same way in `complete_bulk`.
+
+**The suite.** `test/verify_ewiceberg_corpus.test` (638 assertions, 13 s) is GENERATED from the corpus files by
+`scripts/gen_ewiceberg_corpus_test.py` (regenerate after an engineered-wood bump): the table list, every state against
+DuckDB's extension and the writer's count, the four DuckDB-unreadable tables against Spark's rows, Spark's 178 filtered
+counts, and the metadata/lineage columns as an md5 over the writer's values. Gated by `FABRICATOR_EWICEBERG=1`, in no
+tier; no container needed (local files), but network for DuckDB's extension; run from the repository root. Control:
+with DATE literals shifted ten years back it fails at `t_bucket`'s `dt = '1990-04-04'` (0 instead of 1).
 
 ## 1. What engineered-wood has
 
