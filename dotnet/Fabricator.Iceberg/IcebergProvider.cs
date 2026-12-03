@@ -228,55 +228,146 @@ internal sealed class IcebergCatalog : IProviderCatalog
         return new InMemoryArrayStream(schema, new[] { new RecordBatch(schema, new IArrowArray[] { keys, values }, 3) });
     }
 
-    // ---- not in this slice: everything that writes ----
+    // ---- writes: CREATE / DROP, INSERT and CREATE TABLE AS through engineered-wood's IcebergTable ----
+    // Each statement commits on its own (an Iceberg snapshot per statement); a DuckDB ROLLBACK does not undo it.
+    // Row-level UPDATE / DELETE wait for engineered-wood #956.
 
-    private static NotSupportedException ReadOnly(string what) =>
-        new($"ewiceberg is read-only for now (an experiment, docs/iceberg-provider.md): {what} is not supported");
+    private static NotSupportedException NotYet(string what) =>
+        new($"ewiceberg (an experiment, docs/iceberg-provider.md): {what} is not supported");
 
-    public IArrowArrayStream ExecuteQuery(string sql) => throw ReadOnly("a raw query");
-    public long ExecuteNonQuery(string sql) => throw ReadOnly("a raw statement");
+    private static TableIdentifier Id(string schemaName, string tableName) => new(ToNamespace(schemaName), tableName);
+
+    public IArrowArrayStream ExecuteQuery(string sql) => throw NotYet("a raw query");
+    public long ExecuteNonQuery(string sql) => throw NotYet("a raw statement");
 
     public long BulkInsert(string schemaName, string tableName, IArrowArrayStream data, bool createTable, bool replace,
                            bool checkConstraints, long txnId, IReadOnlyList<string>? partitionColumns,
                            IReadOnlyList<string>? sortColumns, string? schemaMode, bool partitionOverwrite,
                            string? optionsJson)
     {
-        data.Dispose();
-        throw ReadOnly("INSERT / CREATE TABLE AS");
+        var id = Id(schemaName, tableName);
+        try
+        {
+            if (createTable)
+            {
+                if (replace && _catalog.TableExistsAsync(id).GetAwaiter().GetResult())
+                {
+                    _catalog.DropTableAsync(id).GetAwaiter().GetResult();
+                }
+                Create(id, data.Schema, partitionColumns, optionsJson);
+            }
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            var resolver = Register(table.Metadata.Location);
+            var target = EngineeredWood.Iceberg.Data.IcebergArrowSchema.ToArrowSchema(table.Metadata.Schemas
+                .First(s => s.SchemaId == table.Metadata.CurrentSchemaId));
+            long rows = 0;
+            async IAsyncEnumerable<RecordBatch> Counted()
+            {
+                await foreach (var b in IcebergWrite.Conform(data, target).ConfigureAwait(false))
+                {
+                    rows += b.Length;
+                    yield return b;
+                }
+            }
+            var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, table.Resolver ?? resolver);
+            try
+            {
+                facade.AppendAsync(Counted()).GetAwaiter().GetResult();
+            }
+            catch (ArgumentException) when (rows == 0)
+            {
+                // "The batches hold no rows: there is nothing to commit" — an INSERT of nothing, a CTAS of an empty query
+            }
+            return rows;
+        }
+        finally
+        {
+            data.Dispose();
+        }
+    }
+
+    private void Create(TableIdentifier id, ArrowSchema columns, IReadOnlyList<string>? partitionColumns, string? optionsJson)
+    {
+        var options = ReadOptions(optionsJson);
+        var schema = IcebergWrite.ToIcebergSchema(columns);
+        var spec = IcebergWrite.ToSpec(schema, partitionColumns, Get(options, "partition_spec"));
+        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (Get(options, "format_version") is { } version)
+        {
+            properties["format-version"] = version;
+        }
+        foreach (var kv in options.Where(kv => kv.Key.Contains('.')))
+        {
+            properties[kv.Key] = kv.Value; // Iceberg table properties as they are spelled (write.*, commit.*)
+        }
+        _catalog.CreateTableAsync(id, schema, spec, null, null, properties).GetAwaiter().GetResult();
     }
 
     public long ExecuteDelete(string schemaName, string tableName, IArrowArrayStream keys)
     {
         keys.Dispose();
-        throw ReadOnly("DELETE");
+        throw NotYet("DELETE (row-level deletes wait for engineered-wood #956)");
     }
 
     public long ExecuteUpdate(string schemaName, string tableName, int setColumnCount, IArrowArrayStream data)
     {
         data.Dispose();
-        throw ReadOnly("UPDATE");
+        throw NotYet("UPDATE (row-level changes wait for engineered-wood #956)");
     }
 
     public IArrowArrayStream InsertReturning(string schemaName, string tableName, IArrowArrayStream rows)
     {
         rows.Dispose();
-        throw ReadOnly("INSERT ... RETURNING");
+        throw NotYet("INSERT ... RETURNING");
     }
 
     public void CreateTable(string schemaName, string tableName, ArrowSchema columns, bool ifNotExists,
                             string? primaryKey, string? uniques, string? defaults,
                             IReadOnlyList<string>? partitionColumns, IReadOnlyList<string>? sortColumns,
-                            IReadOnlyList<string>? identityColumns, string? optionsJson) =>
-        throw ReadOnly("CREATE TABLE");
+                            IReadOnlyList<string>? identityColumns, string? optionsJson)
+    {
+        var id = Id(schemaName, tableName);
+        if (ifNotExists && _catalog.TableExistsAsync(id).GetAwaiter().GetResult())
+        {
+            return;
+        }
+        Create(id, columns, partitionColumns, optionsJson);
+    }
 
-    public void DropTable(string schemaName, string tableName, bool ifExists) => throw ReadOnly("DROP TABLE");
-    public void CreateSchema(string schemaName, bool ifNotExists) => throw ReadOnly("CREATE SCHEMA");
-    public void DropSchema(string schemaName, bool ifExists) => throw ReadOnly("DROP SCHEMA");
+    public void DropTable(string schemaName, string tableName, bool ifExists)
+    {
+        var id = Id(schemaName, tableName);
+        if (ifExists && !_catalog.TableExistsAsync(id).GetAwaiter().GetResult())
+        {
+            return;
+        }
+        _catalog.DropTableAsync(id).GetAwaiter().GetResult();
+    }
+
+    public void CreateSchema(string schemaName, bool ifNotExists)
+    {
+        var ns = ToNamespace(schemaName);
+        if (ifNotExists && _catalog.NamespaceExistsAsync(ns).GetAwaiter().GetResult())
+        {
+            return;
+        }
+        _catalog.CreateNamespaceAsync(ns).GetAwaiter().GetResult();
+    }
+
+    public void DropSchema(string schemaName, bool ifExists)
+    {
+        var ns = ToNamespace(schemaName);
+        if (ifExists && !_catalog.NamespaceExistsAsync(ns).GetAwaiter().GetResult())
+        {
+            return;
+        }
+        _catalog.DropNamespaceAsync(ns).GetAwaiter().GetResult();
+    }
 
     public void AlterTable(AlterTableSpec spec, string schemaName, string tableName, Field? column) =>
-        throw ReadOnly("ALTER TABLE");
+        throw NotYet("ALTER TABLE");
 
-    // Reads need no transaction state: each statement reads the table's current snapshot (or its AT).
+    // No transaction state: each statement reads the current snapshot (or its AT) and each write commits by itself.
     public void BeginTransaction(bool isExplicit)
     {
     }
