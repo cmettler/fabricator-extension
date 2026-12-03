@@ -3241,7 +3241,8 @@ collides):
   (`DELTA_BINARY_PACKED should only be INT32 or INT64`).
 - **the Change Data Feed under the DEFAULT engine**: EW writes the change files itself, so with `native_write` on, the
   table data was right and the UPDATE's images were `update_preimage -727379968` / `update_postimage 232` instead of
-  `1000000000000` / `1000000000001`.
+  `1000000000000` / `1000000000001`; a copy-on-write DELETE's change file the same (`-1454759936` for
+  `2000000000000`).
 - not affected: data written by DuckDB (`native_write`), OPTIMIZE (it went through the native writer, measured), and
   checkpoints (every top-level checkpoint column is a struct).
 
@@ -3285,6 +3286,11 @@ section of `verify_delta_catalog_changes` (CDF under the default engine).
 
 Hermetic on the trial payload (before the two gates were added): 102/102 — 13420, identical to the floor. Service:
 93/93 — 138052, identical to the floor. With the gates: hermetic 102/102 — 13455 (floor raised by 35).
+
+**CI broke on Windows at CHECKOUT, not at build**: the bump brings EW's Iceberg Spark test corpus, whose paths exceed
+260 characters (`Filename too long`, then `Unable to checkout ... in submodule path 'engineered-wood'`). It never
+showed locally because `core.longpaths` is set in the user's global git config. `extension.yml` and
+`distribution.yml` now set it on Windows before the checkout (`ffacc5b`). Released as v0.2.15 from `ffacc5b`.
 
 ## THE 2026-11-08 BUMP — `089959f → 3dadb69`, twenty commits, zero patches (a fast-forward)
 
