@@ -1,6 +1,6 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
-Status: **decided as an EXPERIMENT, nothing built yet** (2026-12-03, user-decided). First notes 2026-11-27 (EW
+Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -93,6 +93,54 @@ What it found:
 
 Not covered yet: format v3 (RustFS's catalog is v1/v2 only), tables written by other engines (EW's Spark corpus), the
 write path (the bounds EW writes, item 1 of the checklist), nested uuids.
+
+## 0b. Slice 2 (the write path), v3 and the suite: built and measured (2026-12-03)
+
+**Write path.** `CREATE SCHEMA` / `DROP SCHEMA`, `CREATE TABLE`, `DROP TABLE`, `INSERT` and `CREATE TABLE AS` go through
+engineered-wood's `IcebergTable.AppendAsync` (its `IcebergDataFileWriter` writes the Parquet files and their metrics,
+its snapshot producer commits). Ours (`IcebergWrite.cs`): a DuckDB Arrow schema becomes an Iceberg schema with new field
+ids (TINYINT/SMALLINT/UTINYINT/USMALLINT -> int, UINTEGER -> long, TIMESTAMP_NS -> timestamp_ns, a FixedSizeBinary(16)
+with `arrow.uuid` -> uuid; HUGEINT, UBIGINT, INTERVAL, ENUM, UNION, BIT are refused), and DuckDB's batches are brought to
+the Arrow layout engineered-wood's writer takes (it casts nothing): small ints widened, the TIMESTAMPTZ zone label set
+to UTC, the list element and map key/value names. Partitioning: `PARTITIONED BY (col)` (identity) or
+`WITH (partition_spec = 'bucket(4, id), day(ts), truncate(3, name)')`; `WITH (format_version = '3')`; options with a dot
+in the name pass through as table properties. Each statement commits by itself (a DuckDB ROLLBACK does not undo it).
+UPDATE / DELETE: an Iceberg table offers no row identity, so the host refuses them before the provider is asked; row-
+level changes wait for EW #956. DuckDB's UUID reaches us as text (the boundary's standard encoding), so a UUID column
+is written as an Iceberg string.
+
+Measured (DuckDB's extension reading what engineered-wood wrote, against a local truth table): 3,000 rows of 18 types
+(multi-byte and emoji strings around the 16-character bound truncation, NaN, negative decimals, dates and timestamps
+before 1970, NULL) over three files, bucket+day (669 files) and truncate partitioning: `EXCEPT ALL` both ways empty,
+32 filtered counts equal while DuckDB pruned files on the bounds engineered-wood wrote. **No engineered-wood defect.**
+Ours: `MapArray.Values` is the value array, not the entries struct (a NullReferenceException on the first map column).
+
+**v3.** RustFS's catalog is v1/v2 only, so docker-compose has an `iceberg` profile (user-approved): Apache's REST catalog
+`apache/iceberg-rest-fixture:1.10.1` (what DuckDB's iceberg extension tests against) on :8181 over a second RustFS
+without TLS on :9100 (Java's S3FileIO would need our self-signed certificate in a truststore, and the `fabricator`
+bucket of the suites stays out of it). `docker compose -f docker/docker-compose.yml --profile iceberg up -d`. Measured:
+engineered-wood reads DuckDB's v3 tables with deletion vectors (DELETE and UPDATE), timestamp_ns and VARIANT exactly as
+DuckDB does; DuckDB reads engineered-wood's v3 table (timestamp_ns, timestamptz, bucket) identically to the truth, and
+`_row_id` runs 0..1999 over 2,000 rows (row lineage: `first-row-id` 0 and 1000 per snapshot, `next-row-id` 2000 in the
+catalog's metadata). **No engineered-wood defect.**
+
+**The suite.** `test/verify_ewiceberg.test` (231 assertions) holds both directions on the iceberg rig: DuckDB writes
+(v2 and v3) and engineered-wood reads, engineered-wood writes and DuckDB reads and prunes, time travel through
+`AT (VERSION => getvariable(...))`, and the refusals. Gated by `FABRICATOR_EWICEBERG=1`, so it is in neither tier; it
+installs DuckDB's iceberg and avro extensions from core (the runner gives each run an empty home). Run:
+
+```
+FABRICATOR_EWICEBERG=1 FABRICATOR_MANAGED_DIR=<payload published with -IncludeIceberg> \
+  build/release-v2/test/unittest.exe --test-dir . "test/verify_ewiceberg.test"
+```
+
+Control: without the `arrow.uuid` annotation it fails (`BLOB <> UUID`); the `EXCEPT ALL` comparison alone would not
+have caught that, the column-type assertion does. Re-runnable (it drops every table first); passed twice in a row.
+
+Still not covered: tables written by other engines (Spark, pyiceberg; EW's Spark corpus), the SigV4 path in a suite
+(RustFS's catalog needs the bucket switched to table mode first, by hand), nested uuids, equality deletes (DuckDB does
+not write them), row-level DML (EW #956).
+
 
 ## 1. What engineered-wood has
 
