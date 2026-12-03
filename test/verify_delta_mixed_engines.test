@@ -208,3 +208,65 @@ SELECT count(*), sum(id), sum(v), string_agg(s, ',' ORDER BY id) FROM b.main.t;
 
 statement ok
 DETACH b;
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. A TOP-LEVEL column whose NAME an earlier NESTED field also has. engineered-wood's writer used to find a
+#    flat column's schema element by name ANYWHERE in the schema, so the nested field lent it its physical
+#    type: [s struct<id int>, id bigint] wrote `id` as INT32 (SILENTLY wrong values), and a column named like
+#    a LIST's or a MAP's child (`item`, `element`, `key`, `value`) took that child's type (files DuckDB then
+#    refused: "DELTA_BINARY_PACKED should only be INT32 or INT64"). Fixed upstream in EW e1b4d683 (resolve
+#    by position); measured on the EW pin before it (feda5cdd): both failures. Read back by BOTH engines.
+#    `column_mapping 'none'` is what exposes it: with column mapping the physical names are unique.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/mixname' AS nw
+  (TYPE fabricator, PROVIDER 'delta', native_write false, native_read false, column_mapping 'none', READ_ONLY false);
+
+statement ok
+CREATE TABLE nw.main.dup AS SELECT {'id': i::INTEGER} AS s, (i*1000000000000)::BIGINT AS id FROM range(1,6) r(i);
+
+statement ok
+CREATE TABLE nw.main.itm AS SELECT [i, i+1] AS li, ('x'||i)::VARCHAR AS item FROM range(1,6) r(i);
+
+statement ok
+CREATE TABLE nw.main.mp AS SELECT MAP {i::INTEGER: (i*2)::INTEGER} AS m, (i*1000000000000)::BIGINT AS value, ('k'||i) AS "key" FROM range(1,6) r(i);
+
+query IIII
+SELECT sum(s.id), sum(id), min(id), max(id) FROM nw.main.dup;
+----
+15	15000000000000	1000000000000	5000000000000
+
+query TII
+SELECT string_agg(item, ',' ORDER BY item), sum(li[1]), sum(len(li)) FROM nw.main.itm;
+----
+x1,x2,x3,x4,x5	15	10
+
+query ITI
+SELECT sum(value), string_agg("key", ',' ORDER BY "key"), sum(cardinality(m)) FROM nw.main.mp;
+----
+15000000000000	k1,k2,k3,k4,k5	5
+
+statement ok
+DETACH nw;
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/mixname' AS nn
+  (TYPE fabricator, PROVIDER 'delta', native_read true, READ_ONLY true);
+
+query IIII
+SELECT sum(s.id), sum(id), min(id), max(id) FROM nn.main.dup;
+----
+15	15000000000000	1000000000000	5000000000000
+
+query TII
+SELECT string_agg(item, ',' ORDER BY item), sum(li[1]), sum(len(li)) FROM nn.main.itm;
+----
+x1,x2,x3,x4,x5	15	10
+
+query ITI
+SELECT sum(value), string_agg("key", ',' ORDER BY "key"), sum(cardinality(m)) FROM nn.main.mp;
+----
+15000000000000	k1,k2,k3,k4,k5	5
+
+statement ok
+DETACH nn;

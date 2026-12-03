@@ -250,3 +250,29 @@ SELECT * FROM tsf.delta.changes('main.t', starting_version := 0, ending_version 
 
 statement ok
 DETACH tsf;
+
+# ---- Change files of a table WITHOUT column mapping whose top-level column shares a nested field's name --------
+# engineered-wood writes the change files itself, also under the default (native) engine, and its writer used to
+# resolve a top-level column's schema element by NAME anywhere in the schema: `id` took `s.id`'s INT32 and the
+# UPDATE's pre/post images came back as garbage (measured on EW feda5cdd: -727379968 / 232), while the table's
+# own data (written by DuckDB) stayed right. Fixed upstream in EW e1b4d683. column_mapping 'none' is what a table
+# Spark or Fabric created usually has; with column mapping the physical names are unique and never collide.
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/catalogcdf_dupname' AS dn
+  (TYPE fabricator, PROVIDER 'delta', change_data_feed true, column_mapping 'none', deletion_vectors false);
+
+statement ok
+CREATE TABLE dn.main.t AS SELECT {'id': i::INTEGER} AS s, (i*1000000000000)::BIGINT AS id FROM range(1,4) r(i);
+
+statement ok
+UPDATE dn.main.t SET id = id + 1 WHERE s.id = 1;
+
+query TI
+SELECT _change_type, id FROM dn.delta.changes('main.t', starting_version := 0, ending_version := 99)
+WHERE _change_type LIKE 'update%' ORDER BY _change_type;
+----
+update_postimage	1000000000001
+update_preimage	1000000000000
+
+statement ok
+DETACH dn;

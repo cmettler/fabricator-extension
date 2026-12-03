@@ -1,8 +1,62 @@
-# A potential Iceberg provider: where engineered-wood stands
+# An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
-Status: **notes, nothing built, nothing decided** (2026-11-27, user-asked: "festhalten für einen potentiellen
-Iceberg-Provider"). Written from reading engineered-wood `upstream/main` at `32dabeff` against our pin
-`feda5cdd`; no code of ours was run against it.
+Status: **decided as an EXPERIMENT, nothing built yet** (2026-12-03, user-decided). First notes 2026-11-27 (EW
+`32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
+
+## 0. The decision (2026-12-03)
+
+- **Users get Iceberg from DuckDB's own `iceberg` extension.** It is well maintained and, with a REST catalog, does
+  DDL, INSERT, UPDATE, DELETE, MERGE (merge-on-read), ALTER and every partition transform on v2 and v3. We do not
+  replace it.
+- **`ewiceberg` is an experiment to VALIDATE engineered-wood**: a provider that does everything through EW, reads
+  included (like the Delta codec engine), with DuckDB's extension as the independent reference on the same tables.
+  Its product is a list of checked EW findings, not a second Iceberg provider.
+- Conditions: its own assembly `Fabricator.Iceberg`, in the payload only on request (like `-IncludeDeltaRs`);
+  `ATTACH ... (TYPE fabricator, PROVIDER 'ewiceberg')`; suites behind an environment variable, outside the required
+  tiers; nothing in the README while it is an experiment; row-level UPDATE/DELETE refused with a precise message
+  until EW #956 (only deletes that cover whole files go through); an exit decision once the comparison suites are
+  green and the findings reported: keep as opt-in or remove.
+- If a better catalog than RustFS's is needed (v3), it goes into `docker/docker-compose.yml`.
+
+### What to check, by how much damage a defect would do
+
+1. The column bounds EW writes into manifests: DuckDB prunes files on them, so a wrong bound is silently missing rows
+   (the inverted decimal statistics of 2026-10 were this class). Filtered DuckDB queries over EW-written tables, all
+   types, strings cut inside a character, NaN.
+2. Partition transforms both ways (bucket, truncate, year/month/day/hour), also after partition evolution.
+3. Delete files: DuckDB writes v2 position deletes, EW must apply them.
+4. Schema evolution: DuckDB `ALTER`s, EW reads by field id.
+5. Time travel; two writers (EW and DuckDB) on one REST catalog.
+6. Types: decimal, uuid, `timestamp_ns`, `timestamptz`, binary, nested.
+
+### The test rig: RustFS's Iceberg REST catalog (measured 2026-12-03)
+
+Our pinned RustFS **1.0.4** already serves the Iceberg REST catalog (`/iceberg/v1/config`); no new image is needed.
+1.0.5 brought many table-catalog fixes (1.0.7 is current); taking a newer image means re-measuring put-if-absent and
+the service tier, as for the MinIO switch. Enabling it per bucket (a SigV4-signed empty `PUT /iceberg/v1/buckets/<b>`)
+changes how that bucket's lifecycle rules apply, so it is NOT enabled on `fabricator`; a separate bucket `icewh` was
+made for the probe.
+
+DuckDB 2.0.1 with `iceberg` `f979b5b28a` ran CREATE SCHEMA, CREATE TABLE, INSERT 1000, DELETE 100, UPDATE 4 against it
+with correct results and three snapshots. It needs `INSTALL avro FROM core` first (our builds look for autoinstalls in
+the local repository) and `SIGV4_REGION` / `SIGV4_SERVICE` in the ATTACH; without them DuckDB derives the AWS service
+from the host name and fails with "Could not parse AWS service from host: localhost:9000/iceberg" (the options are
+from the DuckDB smoke test in RustFS's repository, `duckdb_smoke.py`):
+
+```sql
+INSTALL avro FROM core; INSTALL iceberg FROM core;
+CREATE SECRET rfs (TYPE s3, KEY_ID '...', SECRET '...', REGION 'us-east-1',
+                   ENDPOINT 'localhost:9000', URL_STYLE 'path', USE_SSL true);
+ATTACH 'icewh' AS ice (TYPE iceberg, ENDPOINT 'https://localhost:9000/iceberg',
+       AUTHORIZATION_TYPE 'sigv4', SECRET rfs, SIGV4_REGION 'us-east-1', SIGV4_SERVICE 's3');
+```
+
+Limits of RustFS's catalog (its documentation): format v1 and v2 only (so no v3 deletion vectors; DuckDB writes v2
+position-delete files there), no staged create, no multi-table transaction, a DROP keeps the objects.
+
+EW's REST client refuses `sigv4` (`NotSupportedException`; it does none, basic and oauth2), but
+`RestCatalogOptions.HttpMessageHandler` takes a handler, so we sign ourselves. v3 needs either EW's file-system catalog
+(DuckDB reads it with `iceberg_scan`) or a REST catalog that supports v3 (Lakekeeper or Polaris in docker-compose).
 
 ## 1. What engineered-wood has
 
@@ -10,10 +64,21 @@ There are two unrelated things called Iceberg in engineered-wood (EW). Keep them
 
 | | where | what it does |
 |---|---|---|
-| **`EngineeredWood.Iceberg`** | its own project, already in our pin (40 files there, 59 on `upstream/main`) | A **metadata-only** Iceberg library. Depends on Core, Avro and Expressions; **not** on Parquet and **not** on Delta. Its own plan says "Nothing in it reads or writes data files." |
+| **`EngineeredWood.Iceberg`** + **`.Iceberg.Table`** + **`.Iceberg.Rest`** | own projects (`.Table` and `.Rest` new since 2026-11-27) | Metadata, scan planning and commits (`EngineeredWood.Iceberg`); reading and writing data files (`.Table`); a REST catalog client (`.Rest`). No dependency on Delta. |
 | **`IcebergCompat` (V1-V3)** | `EngineeredWood.DeltaLake.Table` | The Delta table feature. It only ENFORCES the constraints (column mapping, row tracking, partition values materialized in the data files). It writes **no** Iceberg metadata (the code says "UniForm, whose metadata this library does not maintain"). Unchanged between our pin and `32dabeff`. |
 
-What the Iceberg library does on `upstream/main` (Phase 0 of EW's plan, merged 2026-11-25/26):
+**State at `63a3ea26` (2026-12-03): phases 0, 1 (#954, reader) and 2 (#955, writer, append, REST) are CLOSED.**
+Reading: scan planning with pruning by partition summaries, partition tuples and column metrics, a delete index by
+sequence number, the snapshot's own schema; rows by field id with renames, promotion, `initial-default`s and name
+mapping; v3 deletion vectors and v2 position and equality deletes applied. Writing: `IcebergDataFileWriter` (field ids,
+metrics as Iceberg Java computes them, every transform, partition fan-out), fast append, overwrite and delete of whole
+files by a filter, conflict validation, partition evolution, typed defaults, `UpgradeFormatVersion`. Catalogs:
+file system (Hadoop layout), in-memory, REST (OAuth2, basic, none; not SigV4). Not there: row-level DML (#956 open;
+`RowDelta` takes delete files it does not produce), variant/geo writes, Puffin statistics, encryption. EW's README
+still calls Iceberg experimental and "not a conformant writer", and parts of its `known-issues.md` contradict the code
+(they still say delete files are not applied): trust the code, the closed issues and the interop tests (#1066).
+
+What phase 0 delivered (merged 2026-11-25/26):
 
 - Table metadata JSON for v1-v3 round-trips without loss, including fields it does not model. Format version 4
   and encrypted tables are refused (`UnsupportedTableFeatureException`).
@@ -27,17 +92,15 @@ What the Iceberg library does on `upstream/main` (Phase 0 of EW's plan, merged 2
 - Snapshot expiry, refs, time travel.
 - Checked in both directions against iceberg-go, plus a committed Spark 4.1 / Iceberg 1.12 corpus.
 
-Still missing, per EW's own README and plan: applying partition transforms to values, delete-file matching in
-planning, any data-file read or write, REST catalog. The README still says: **"Do not use it to write tables
-other engines will read."**
+(As of 2026-11-27 transforms, delete matching, data files and REST were still missing; all four have since landed.)
 
 ## 2. EW's plan (`doc/iceberg-v3-plan.md`, status "proposal, 2026-11-25")
 
 | phase | issue | content |
 |---|---|---|
-| 0 | #953 (#586) | safe and lossless metadata, oracles (**done** as of `32dabeff`) |
-| 1 | #954 | a correct v1-v3 READER: transforms, delete matching by sequence number, DVs, defaults, schema per snapshot |
-| 2 | #955 | v2 + v3 WRITER and append, REST catalog |
+| 0 | #953 (#586) | safe and lossless metadata, oracles (**closed**) |
+| 1 | #954 | a correct v1-v3 READER: transforms, delete matching by sequence number, DVs, defaults, schema per snapshot (**closed**) |
+| 2 | #955 | v2 + v3 WRITER and append, REST catalog (**closed** 2026-12-02/03) |
 | 3 | #956 | row-level DML: deletion vectors (v3), position deletes (v2), copy-on-write |
 | 4 | #957 | maintenance and breadth |
 | 5 | #958 | niche v3 features |
@@ -55,7 +118,7 @@ Two facts in the plan matter for us:
   of 0 on IcebergCompatV3 tables.
 - Delta row tracking maps onto Iceberg row lineage; `IcebergCompat` already uses the reserved field ids.
 
-## 3. What this would mean for fabricator
+## 3. What this would mean for fabricator (the options as seen on 2026-11-27; §0 decides)
 
 Three different products, not one. Decide which one is wanted before building anything:
 
@@ -98,7 +161,7 @@ Points to establish before any of it (none measured):
 - Each EW bump: read `doc/known-issues.md` (its Iceberg section is where EW lists what is still wrong) and
   re-check the README's "Do not use it to write tables other engines will read" line.
 
-## 5. The same EW range, for the next bump (not Iceberg, recorded here because it was read together)
+## 5. The same EW range, for the next bump (taken 2026-12-03; the bump record in [ew-master-migration.md](ew-master-migration.md) supersedes this)
 
 - No change in `EngineeredWood.DeltaLake*`.
 - `DecimalNarrowing.CopyNarrowed` gained a fast path (Decimal128 to INT32/INT64, little-endian) that is ALSO on
