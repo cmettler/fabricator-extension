@@ -58,6 +58,42 @@ EW's REST client refuses `sigv4` (`NotSupportedException`; it does none, basic a
 `RestCatalogOptions.HttpMessageHandler` takes a handler, so we sign ourselves. v3 needs either EW's file-system catalog
 (DuckDB reads it with `iceberg_scan`) or a REST catalog that supports v3 (Lakekeeper or Polaris in docker-compose).
 
+## 0a. Slice 1, the read path: built and measured (2026-12-03, branch `exp/iceberg-ew`)
+
+`dotnet/Fabricator.Iceberg` (published with `publish-managed.ps1 -IncludeIceberg`): `PROVIDER 'ewiceberg'`, read-only.
+REST catalogs (`endpoint`, `authorization_type 'sigv4'` signed by our own handler with the keys of the s3 secret the
+ATTACH names, `sigv4_region`, `sigv4_service`, `verify_ssl`) and file-system catalogs (no `endpoint`; the ATTACH path is
+the warehouse). Planning (`TableScan`: pruning, delete index, the snapshot's schema), deletes and reading by field id
+(`IcebergTableReader`) are engineered-wood's; files go through DuckDB's file system (the Delta provider's
+`TableFileSystems`), so DuckDB's secrets apply. The host's filters reach `TableScan.Filter` through `DeltaFilterBuilder`;
+`AT (VERSION => <snapshot id>)` and `AT (TIMESTAMP => ...)` map to `UseSnapshot` / `AsOfTime`.
+
+```sql
+ATTACH 'icewh' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'https://localhost:9000/iceberg',
+       authorization_type 'sigv4', SECRET rfs, verify_ssl false);
+```
+
+Measured against DuckDB's `iceberg` extension on tables DuckDB wrote through RustFS's REST catalog (format v2):
+eight tables (17 types incl. decimal(28,4), time, timestamptz, uuid, blob, list/struct/map and a NULL row; bucket,
+truncate, day, year, identity and bucket+month partitioning, the last with position deletes; ADD, RENAME, INT->BIGINT
+and DROP COLUMN with an UPDATE), `EXCEPT ALL` both ways empty for every table; 32 filtered counts equal (comparisons,
+IN, LIKE, IS NULL, a struct member, filters on partition columns of every transform); every snapshot of two tables
+(`AT (VERSION => ...)`, 8 snapshots, each with its own schema) equal. Probe scripts: the session scratchpad
+(`ewp_setup.sql`, `ewp_compare.sql`), not yet a suite.
+
+What it found:
+
+- **No engineered-wood defect on this read path so far.**
+- Interop (a suggestion for EW, not a defect): `IcebergArrowSchema` maps `uuid` to plain `fixed_size_binary(16)`, as
+  Iceberg Java does, and DuckDB types that BLOB (`u = '...'` then compares bytes with text: 0 rows where DuckDB's
+  extension finds 1). We add the canonical `arrow.uuid` extension at our boundary (top-level columns only so far).
+- Ours: `TableScan`'s builder methods change the scan they are called on, so the fallback "plan without the filter"
+  after an unbound filter planned with the filter again; a struct-member filter (`st.a < 100`) is not pushed, because
+  `DeltaFilterBuilder` names it `st.a` and Iceberg binds by path.
+
+Not covered yet: format v3 (RustFS's catalog is v1/v2 only), tables written by other engines (EW's Spark corpus), the
+write path (the bounds EW writes, item 1 of the checklist), nested uuids.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:
