@@ -87,7 +87,26 @@ internal sealed class IcebergTableBinding : ITableBinding
         // schema, the current reference with the table's current schema.
         int schemaId = at is not null && _snapshot?.SchemaId is int sid ? sid : table.Metadata.CurrentSchemaId;
         _schema = table.Metadata.Schemas.First(s => s.SchemaId == schemaId);
-        Schema = IcebergArrowSchema.ToArrowSchema(_schema);
+        Schema = Annotate(IcebergArrowSchema.ToArrowSchema(_schema), _schema);
+    }
+
+    // engineered-wood reads an Iceberg uuid as plain fixed_size_binary(16), as Iceberg Java does; DuckDB reads that
+    // as BLOB. The canonical arrow.uuid extension makes it DuckDB's UUID. Top-level columns only, for now.
+    private static ArrowSchema Annotate(ArrowSchema arrow, IceSchema iceberg)
+    {
+        var uuids = new HashSet<string>(iceberg.Fields.Where(f => f.Type is UuidType).Select(f => f.Name), StringComparer.Ordinal);
+        if (uuids.Count == 0)
+        {
+            return arrow;
+        }
+        var fields = arrow.FieldsList.Select(f => !uuids.Contains(f.Name)
+            ? f
+            : new Field(f.Name, f.DataType, f.IsNullable,
+                (f.Metadata ?? new Dictionary<string, string>())
+                    .Where(kv => !kv.Key.StartsWith("ARROW:extension:", StringComparison.Ordinal))
+                    .Append(new KeyValuePair<string, string>("ARROW:extension:name", "arrow.uuid"))
+                    .Append(new KeyValuePair<string, string>("ARROW:extension:metadata", ""))));
+        return new ArrowSchema(fields.ToList(), arrow.Metadata);
     }
 
     public ArrowSchema Schema { get; }
@@ -164,7 +183,8 @@ internal sealed class IcebergTableBinding : ITableBinding
         Schema.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal))
         ?? throw new InvalidOperationException($"ewiceberg: {_table.Identifier} has no column '{name}'");
 
-    private ScanPlan Plan(Predicate? predicate)
+    // A new scan each time: TableScan's builder methods change the scan they are called on.
+    private TableScan NewScan()
     {
         var scan = new TableScan(_table.Metadata, _resolver);
         if (_at is { } at)
@@ -173,11 +193,16 @@ internal sealed class IcebergTableBinding : ITableBinding
                 ? scan.UseSnapshot(long.Parse(at.Value, NumberStyles.Integer, CultureInfo.InvariantCulture))
                 : scan.AsOfTime(ParseInstant(at.Value).ToUnixTimeMilliseconds());
         }
+        return scan;
+    }
+
+    private ScanPlan Plan(Predicate? predicate)
+    {
         if (predicate is not null)
         {
             try
             {
-                return scan.Filter(predicate).PlanFilesAsync().AsTask().GetAwaiter().GetResult();
+                return NewScan().Filter(predicate).PlanFilesAsync().AsTask().GetAwaiter().GetResult();
             }
             catch (UnboundReferenceException e)
             {
@@ -186,7 +211,7 @@ internal sealed class IcebergTableBinding : ITableBinding
                 Log.LogDebug(e, "iceberg {Table}: filter not bound, planning without it", _table.Identifier);
             }
         }
-        return scan.PlanFilesAsync().AsTask().GetAwaiter().GetResult();
+        return NewScan().PlanFilesAsync().AsTask().GetAwaiter().GetResult();
     }
 
     private static Snapshot? SnapshotFor(TableMetadata metadata, TableAt? at)
