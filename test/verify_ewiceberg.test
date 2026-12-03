@@ -1,0 +1,408 @@
+# name: test/verify_ewiceberg.test
+# description: EXPERIMENT (docs/iceberg-provider.md §0): the `ewiceberg` provider, an Iceberg catalog that does everything
+#              through engineered-wood, compared with DuckDB's own iceberg extension on the same tables, in both
+#              directions: tables DuckDB writes, read by engineered-wood; tables engineered-wood writes, read by DuckDB
+#              (which then prunes on the bounds engineered-wood wrote). Formats v2 and v3.
+#              Needs: the iceberg rig (`docker compose -f docker/docker-compose.yml --profile iceberg up -d`: Apache's
+#              REST catalog on :8181 over a RustFS without TLS on :9100), a payload published with
+#              `publish-managed.ps1 -IncludeIceberg`, network access (the suite installs DuckDB's iceberg and avro
+#              extensions from core) and FABRICATOR_EWICEBERG=1.
+#              Re-runnable: every table is dropped first.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require httpfs
+
+require icu
+
+require-env FABRICATOR_EWICEBERG
+
+# the test runner gives each run an empty home, so the extensions are installed here (from the network)
+statement ok
+INSTALL avro FROM core;
+
+statement ok
+INSTALL iceberg FROM core;
+
+statement ok
+LOAD iceberg;
+
+statement ok
+CREATE SECRET ice9100 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123', REGION 'us-east-1', ENDPOINT 'localhost:9100', URL_STYLE 'path', USE_SSL false, SCOPE 's3://warehouse');
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.ews;
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. DuckDB writes (format v2), engineered-wood reads.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ice.ews.types;
+
+statement ok
+CREATE TABLE ice.ews.types AS SELECT
+  i::INTEGER AS i32, (i * 1000000007)::BIGINT AS i64, (i % 2 = 0) AS b,
+  (i / 7.0)::FLOAT AS f32, (i / 3.0)::DOUBLE AS f64,
+  (i * 1.25)::DECIMAL(9,2) AS d9, (i * 12345.6789)::DECIMAL(28,4) AS d28,
+  DATE '1965-01-01' + (i * 11)::INT AS dt, TIME '00:00:00' + INTERVAL (i) SECOND AS tm,
+  TIMESTAMP '1969-12-31 23:00:00' + INTERVAL (i) MINUTE AS ts,
+  TIMESTAMPTZ '2020-01-01 00:00:00+00' + INTERVAL (i) HOUR AS tstz,
+  CASE i % 3 WHEN 0 THEN 'ääääääääääääääää' || i WHEN 1 THEN '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀' || i ELSE 'short' || i END AS s,
+  encode('b' || i) AS bl,
+  ('00000000-0000-0000-0000-' || lpad(i::VARCHAR, 12, '0'))::UUID AS u,
+  [i, i + 1] AS li, {'a': i, 'b': 's' || i} AS st, MAP {'k' || i: i} AS mp
+FROM range(1, 2001) r(i);
+
+statement ok
+INSERT INTO ice.ews.types (i32, s) VALUES (NULL, NULL);
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.p_bucket;
+
+statement ok
+CREATE TABLE ice.ews.p_bucket (id INTEGER, name VARCHAR, ts TIMESTAMP, d DATE) PARTITIONED BY (bucket(4, id));
+
+statement ok
+INSERT INTO ice.ews.p_bucket SELECT i, 'n' || (i % 17), TIMESTAMP '2024-01-01' + INTERVAL (i) HOUR, DATE '2020-01-01' + (i * 3)::INT FROM range(1, 1501) r(i);
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.p_trunc;
+
+statement ok
+CREATE TABLE ice.ews.p_trunc (id INTEGER, name VARCHAR, ts TIMESTAMP, d DATE) PARTITIONED BY (truncate(2, name));
+
+statement ok
+INSERT INTO ice.ews.p_trunc SELECT * FROM ice.ews.p_bucket;
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.p_day;
+
+statement ok
+CREATE TABLE ice.ews.p_day (id INTEGER, name VARCHAR, ts TIMESTAMP, d DATE) PARTITIONED BY (day(ts));
+
+statement ok
+INSERT INTO ice.ews.p_day SELECT * FROM ice.ews.p_bucket;
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.p_multi;
+
+statement ok
+CREATE TABLE ice.ews.p_multi (id INTEGER, name VARCHAR, ts TIMESTAMP, d DATE) PARTITIONED BY (bucket(8, id), month(ts));
+
+statement ok
+INSERT INTO ice.ews.p_multi SELECT * FROM ice.ews.p_bucket;
+
+statement ok
+DELETE FROM ice.ews.p_multi WHERE id % 11 = 0;
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.evo;
+
+statement ok
+CREATE TABLE ice.ews.evo (a INTEGER, b VARCHAR);
+
+statement ok
+INSERT INTO ice.ews.evo VALUES (1, 'x'), (2, 'y');
+
+statement ok
+ALTER TABLE ice.ews.evo ADD COLUMN c DOUBLE;
+
+statement ok
+INSERT INTO ice.ews.evo VALUES (3, 'z', 3.5);
+
+statement ok
+ALTER TABLE ice.ews.evo RENAME COLUMN b TO bb;
+
+statement ok
+ALTER TABLE ice.ews.evo ALTER COLUMN a TYPE BIGINT;
+
+statement ok
+INSERT INTO ice.ews.evo VALUES (5000000000, 'v', 5.5);
+
+statement ok
+ALTER TABLE ice.ews.evo DROP COLUMN c;
+
+statement ok
+UPDATE ice.ews.evo SET bb = 'X' WHERE a = 1;
+
+# format v3: deletion vectors (DELETE, UPDATE), timestamp_ns, row lineage; variant in a table of its own
+statement ok
+DROP TABLE IF EXISTS ice.ews.dv3;
+
+statement ok
+CREATE TABLE ice.ews.dv3 (id INTEGER, s VARCHAR, tsn TIMESTAMP_NS, d DECIMAL(12,3)) WITH ('format-version' = '3');
+
+statement ok
+INSERT INTO ice.ews.dv3 SELECT i, 's' || i, TIMESTAMP_NS '2024-01-01 00:00:00.000000001' + INTERVAL (i) SECOND, i * 1.5 FROM range(1, 3001) r(i);
+
+statement ok
+DELETE FROM ice.ews.dv3 WHERE id % 7 = 0;
+
+statement ok
+UPDATE ice.ews.dv3 SET s = 'upd' WHERE id < 50;
+
+statement ok
+DROP TABLE IF EXISTS ice.ews.var3;
+
+statement ok
+CREATE TABLE ice.ews.var3 (id INTEGER, v VARIANT) WITH ('format-version' = '3');
+
+statement ok
+INSERT INTO ice.ews.var3 SELECT i, CASE i % 3 WHEN 0 THEN i::VARIANT WHEN 1 THEN ('t' || i)::VARIANT ELSE {'a': i, 'b': [i, i]}::VARIANT END FROM range(1, 301) r(i);
+
+# attached after the namespace exists: a fabricator catalog lists its schemas at ATTACH
+statement ok
+ATTACH 'warehouse' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'http://localhost:8181');
+
+# every table equal both ways, and not vacuously (the row counts)
+query TIII
+SELECT t, ice_minus_ew, ew_minus_ice, ew_rows FROM (
+  SELECT 'types' AS t, (SELECT count(*) FROM (SELECT * FROM ice.ews.types EXCEPT ALL SELECT * FROM ew.ews.types)) AS ice_minus_ew,
+         (SELECT count(*) FROM (SELECT * FROM ew.ews.types EXCEPT ALL SELECT * FROM ice.ews.types)) AS ew_minus_ice, (SELECT count(*) FROM ew.ews.types) AS ew_rows
+  UNION ALL SELECT 'p_bucket', (SELECT count(*) FROM (SELECT * FROM ice.ews.p_bucket EXCEPT ALL SELECT * FROM ew.ews.p_bucket)), (SELECT count(*) FROM (SELECT * FROM ew.ews.p_bucket EXCEPT ALL SELECT * FROM ice.ews.p_bucket)), (SELECT count(*) FROM ew.ews.p_bucket)
+  UNION ALL SELECT 'p_trunc', (SELECT count(*) FROM (SELECT * FROM ice.ews.p_trunc EXCEPT ALL SELECT * FROM ew.ews.p_trunc)), (SELECT count(*) FROM (SELECT * FROM ew.ews.p_trunc EXCEPT ALL SELECT * FROM ice.ews.p_trunc)), (SELECT count(*) FROM ew.ews.p_trunc)
+  UNION ALL SELECT 'p_day', (SELECT count(*) FROM (SELECT * FROM ice.ews.p_day EXCEPT ALL SELECT * FROM ew.ews.p_day)), (SELECT count(*) FROM (SELECT * FROM ew.ews.p_day EXCEPT ALL SELECT * FROM ice.ews.p_day)), (SELECT count(*) FROM ew.ews.p_day)
+  UNION ALL SELECT 'p_multi', (SELECT count(*) FROM (SELECT * FROM ice.ews.p_multi EXCEPT ALL SELECT * FROM ew.ews.p_multi)), (SELECT count(*) FROM (SELECT * FROM ew.ews.p_multi EXCEPT ALL SELECT * FROM ice.ews.p_multi)), (SELECT count(*) FROM ew.ews.p_multi)
+  UNION ALL SELECT 'evo', (SELECT count(*) FROM (SELECT * FROM ice.ews.evo EXCEPT ALL SELECT * FROM ew.ews.evo)), (SELECT count(*) FROM (SELECT * FROM ew.ews.evo EXCEPT ALL SELECT * FROM ice.ews.evo)), (SELECT count(*) FROM ew.ews.evo)
+  UNION ALL SELECT 'dv3', (SELECT count(*) FROM (SELECT * FROM ice.ews.dv3 EXCEPT ALL SELECT * FROM ew.ews.dv3)), (SELECT count(*) FROM (SELECT * FROM ew.ews.dv3 EXCEPT ALL SELECT * FROM ice.ews.dv3)), (SELECT count(*) FROM ew.ews.dv3)
+  UNION ALL SELECT 'var3', (SELECT count(*) FROM (SELECT id, v::VARCHAR FROM ice.ews.var3 EXCEPT ALL SELECT id, v::VARCHAR FROM ew.ews.var3)), (SELECT count(*) FROM (SELECT id, v::VARCHAR FROM ew.ews.var3 EXCEPT ALL SELECT id, v::VARCHAR FROM ice.ews.var3)), (SELECT count(*) FROM ew.ews.var3)
+) ORDER BY t;
+----
+dv3	0	0	2572
+evo	0	0	4
+p_bucket	0	0	1500
+p_day	0	0	1500
+p_multi	0	0	1364
+p_trunc	0	0	1500
+types	0	0	2001
+var3	0	0	300
+
+# the column types as DuckDB binds them (uuid: engineered-wood reads fixed_size_binary(16); we add arrow.uuid)
+query TT
+SELECT column_name, column_type FROM (DESCRIBE ew.ews.types) WHERE column_name IN ('u', 'tstz', 'd28', 'tm') ORDER BY 1;
+----
+d28	DECIMAL(28,4)
+tm	TIME
+tstz	TIMESTAMP WITH TIME ZONE
+u	UUID
+
+# filtered: engineered-wood's planner prunes, its reader keeps the rows each task's residual matches
+query TII
+SELECT name, ice, ew FROM (
+  SELECT 'i32 > 1000' AS name, (SELECT count(*) FROM ice.ews.types WHERE i32 > 1000) AS ice, (SELECT count(*) FROM ew.ews.types WHERE i32 > 1000) AS ew
+  UNION ALL SELECT 'd28 < 1e6', (SELECT count(*) FROM ice.ews.types WHERE d28 < 1000000), (SELECT count(*) FROM ew.ews.types WHERE d28 < 1000000)
+  UNION ALL SELECT 'dt < 1970', (SELECT count(*) FROM ice.ews.types WHERE dt < DATE '1970-01-01'), (SELECT count(*) FROM ew.ews.types WHERE dt < DATE '1970-01-01')
+  UNION ALL SELECT 'ts < 1970', (SELECT count(*) FROM ice.ews.types WHERE ts < TIMESTAMP '1970-01-01'), (SELECT count(*) FROM ew.ews.types WHERE ts < TIMESTAMP '1970-01-01')
+  UNION ALL SELECT 'tstz', (SELECT count(*) FROM ice.ews.types WHERE tstz > TIMESTAMPTZ '2020-02-01 00:00:00+00'), (SELECT count(*) FROM ew.ews.types WHERE tstz > TIMESTAMPTZ '2020-02-01 00:00:00+00')
+  UNION ALL SELECT 's emoji', (SELECT count(*) FROM ice.ews.types WHERE s = '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀1000'), (SELECT count(*) FROM ew.ews.types WHERE s = '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀1000')
+  UNION ALL SELECT 's >', (SELECT count(*) FROM ice.ews.types WHERE s > 'short5'), (SELECT count(*) FROM ew.ews.types WHERE s > 'short5')
+  UNION ALL SELECT 's like', (SELECT count(*) FROM ice.ews.types WHERE s LIKE 'short1%'), (SELECT count(*) FROM ew.ews.types WHERE s LIKE 'short1%')
+  UNION ALL SELECT 'u =', (SELECT count(*) FROM ice.ews.types WHERE u = '00000000-0000-0000-0000-000000000042'), (SELECT count(*) FROM ew.ews.types WHERE u = '00000000-0000-0000-0000-000000000042')
+  UNION ALL SELECT 'st.a', (SELECT count(*) FROM ice.ews.types WHERE st.a < 100), (SELECT count(*) FROM ew.ews.types WHERE st.a < 100)
+  UNION ALL SELECT 'null', (SELECT count(*) FROM ice.ews.types WHERE s IS NULL), (SELECT count(*) FROM ew.ews.types WHERE s IS NULL)
+  UNION ALL SELECT 'bucket in', (SELECT count(*) FROM ice.ews.p_bucket WHERE id IN (1, 2, 3, 1499)), (SELECT count(*) FROM ew.ews.p_bucket WHERE id IN (1, 2, 3, 1499))
+  UNION ALL SELECT 'trunc like', (SELECT count(*) FROM ice.ews.p_trunc WHERE name LIKE 'n1%'), (SELECT count(*) FROM ew.ews.p_trunc WHERE name LIKE 'n1%')
+  UNION ALL SELECT 'day range', (SELECT count(*) FROM ice.ews.p_day WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-02-02'), (SELECT count(*) FROM ew.ews.p_day WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-02-02')
+  UNION ALL SELECT 'multi', (SELECT count(*) FROM ice.ews.p_multi WHERE id < 500 AND ts < TIMESTAMP '2024-01-10'), (SELECT count(*) FROM ew.ews.p_multi WHERE id < 500 AND ts < TIMESTAMP '2024-01-10')
+  UNION ALL SELECT 'evo a', (SELECT count(*) FROM ice.ews.evo WHERE a > 4000000000), (SELECT count(*) FROM ew.ews.evo WHERE a > 4000000000)
+  UNION ALL SELECT 'dv3 tsn', (SELECT count(*) FROM ice.ews.dv3 WHERE tsn > TIMESTAMP_NS '2024-01-01 00:30:00.000000001'), (SELECT count(*) FROM ew.ews.dv3 WHERE tsn > TIMESTAMP_NS '2024-01-01 00:30:00.000000001')
+  UNION ALL SELECT 'dv3 upd', (SELECT count(*) FROM ice.ews.dv3 WHERE s = 'upd'), (SELECT count(*) FROM ew.ews.dv3 WHERE s = 'upd')
+) ORDER BY name;
+----
+bucket in	4	4
+d28 < 1e6	81	81
+day range	24	24
+dt < 1970	165	165
+dv3 tsn	1029	1029
+dv3 upd	42	42
+evo a	1	1
+i32 > 1000	1000	1000
+multi	196	196
+null	1	1
+s >	1518	1518
+s emoji	1	1
+s like	369	369
+st.a	99	99
+trunc like	705	705
+ts < 1970	59	59
+tstz	1256	1256
+u =	1	1
+
+# time travel: every snapshot of a table with schema evolution, through AT (VERSION => ...)
+statement ok
+CREATE TEMP TABLE snaps AS SELECT snapshot_id, row_number() OVER (ORDER BY sequence_number) AS n FROM iceberg_snapshots('ice.ews.evo');
+
+# four snapshots: three INSERTs and the UPDATE (ALTER makes none)
+query I
+SELECT count(*) FROM snaps;
+----
+4
+
+statement ok
+SET VARIABLE s2 = (SELECT snapshot_id FROM snaps WHERE n = 2);
+
+statement ok
+SET VARIABLE s4 = (SELECT snapshot_id FROM snaps WHERE n = 4);
+
+query II
+SELECT (SELECT count(*) FROM ice.ews.evo AT (VERSION => getvariable('s2'))), (SELECT count(*) FROM ew.ews.evo AT (VERSION => getvariable('s2')));
+----
+3	3
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM ice.ews.evo AT (VERSION => getvariable('s4')) EXCEPT ALL SELECT * FROM ew.ews.evo AT (VERSION => getvariable('s4')))),
+       (SELECT count(*) FROM ew.ews.evo AT (VERSION => getvariable('s4')));
+----
+0	4
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. engineered-wood writes (v2 and v3), DuckDB reads and prunes on the bounds engineered-wood wrote.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE truth AS SELECT
+  i::INTEGER AS i32, (i * 1000000007 - 5000000000000)::BIGINT AS i64, (i % 13)::TINYINT AS i8, (i * 3)::SMALLINT AS i16,
+  CASE WHEN i % 97 = 0 THEN 'NaN'::FLOAT ELSE (i / 7.0 - 100)::FLOAT END AS f32,
+  CASE WHEN i % 89 = 0 THEN 'NaN'::DOUBLE ELSE (i / 3.0 - 300)::DOUBLE END AS f64,
+  (i * 1.25 - 1000)::DECIMAL(9,2) AS d9, (i * 12345.6789 - 9999999)::DECIMAL(28,4) AS d28,
+  DATE '1965-01-01' + (i * 13)::INT AS dt, TIME '00:00:00' + INTERVAL (i * 37) SECOND AS tm,
+  TIMESTAMP '1969-12-31 23:00:00' + INTERVAL (i * 7) MINUTE AS ts,
+  TIMESTAMPTZ '2020-01-01 00:00:00+00' + INTERVAL (i) HOUR AS tstz,
+  CASE i % 4 WHEN 0 THEN 'abcdefghijklmno' || 'é' || i WHEN 1 THEN 'ääääääääääääääää' || i
+             WHEN 2 THEN '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀' || i ELSE 'short' || i END AS s,
+  encode('b' || i) AS bl, [i, i + 1] AS li, {'a': i, 'b': 's' || i} AS st, MAP {'k' || i: i} AS mp
+FROM range(1, 3001) r(i);
+
+statement ok
+DROP TABLE IF EXISTS ew.ews.w_types;
+
+statement ok
+CREATE TABLE ew.ews.w_types AS SELECT * FROM truth WHERE i32 <= 1000;
+
+statement ok
+INSERT INTO ew.ews.w_types SELECT * FROM truth WHERE i32 > 1000 AND i32 <= 2000;
+
+statement ok
+INSERT INTO ew.ews.w_types SELECT * FROM truth WHERE i32 > 2000;
+
+statement ok
+CREATE TABLE truth_part AS SELECT i AS id, 'n' || (i % 17) AS name, TIMESTAMP '2024-01-01' + INTERVAL (i) HOUR AS ts FROM range(1, 2001) r(i);
+
+statement ok
+DROP TABLE IF EXISTS ew.ews.w_part;
+
+statement ok
+CREATE TABLE ew.ews.w_part WITH (partition_spec = 'bucket(4, id), day(ts)') AS SELECT * FROM truth_part;
+
+statement ok
+DROP TABLE IF EXISTS ew.ews.w_trunc;
+
+statement ok
+CREATE TABLE ew.ews.w_trunc WITH (partition_spec = 'truncate(3, name)') AS SELECT * FROM truth_part;
+
+statement ok
+CREATE TABLE truth_v3 AS SELECT i AS id, 'w' || i AS s, TIMESTAMP_NS '2030-06-01 12:00:00.000000007' + INTERVAL (i) MINUTE AS tsn,
+  TIMESTAMPTZ '2030-06-01 12:00:00+00' + INTERVAL (i) MINUTE AS tz FROM range(1, 2001) r(i);
+
+statement ok
+DROP TABLE IF EXISTS ew.ews.w_v3;
+
+statement ok
+CREATE TABLE ew.ews.w_v3 WITH (format_version = '3', partition_spec = 'bucket(4, id)') AS SELECT * FROM truth_v3 WHERE id <= 1000;
+
+statement ok
+INSERT INTO ew.ews.w_v3 SELECT * FROM truth_v3 WHERE id > 1000;
+
+# DuckDB's catalog lists the tables it has seen; a fresh attach sees the ones engineered-wood created
+statement ok
+DETACH ice;
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+query TIII
+SELECT t, truth_minus_ice, ice_minus_truth, ice_rows FROM (
+  SELECT 'w_types' AS t, (SELECT count(*) FROM (SELECT * FROM truth EXCEPT ALL SELECT * FROM ice.ews.w_types)) AS truth_minus_ice,
+         (SELECT count(*) FROM (SELECT * FROM ice.ews.w_types EXCEPT ALL SELECT * FROM truth)) AS ice_minus_truth, (SELECT count(*) FROM ice.ews.w_types) AS ice_rows
+  UNION ALL SELECT 'w_part', (SELECT count(*) FROM (SELECT * FROM truth_part EXCEPT ALL SELECT * FROM ice.ews.w_part)), (SELECT count(*) FROM (SELECT * FROM ice.ews.w_part EXCEPT ALL SELECT * FROM truth_part)), (SELECT count(*) FROM ice.ews.w_part)
+  UNION ALL SELECT 'w_trunc', (SELECT count(*) FROM (SELECT * FROM truth_part EXCEPT ALL SELECT * FROM ice.ews.w_trunc)), (SELECT count(*) FROM (SELECT * FROM ice.ews.w_trunc EXCEPT ALL SELECT * FROM truth_part)), (SELECT count(*) FROM ice.ews.w_trunc)
+  UNION ALL SELECT 'w_v3', (SELECT count(*) FROM (SELECT * FROM truth_v3 EXCEPT ALL SELECT * FROM ice.ews.w_v3)), (SELECT count(*) FROM (SELECT * FROM ice.ews.w_v3 EXCEPT ALL SELECT * FROM truth_v3)), (SELECT count(*) FROM ice.ews.w_v3)
+) ORDER BY t;
+----
+w_part	0	0	2000
+w_trunc	0	0	2000
+w_types	0	0	3000
+w_v3	0	0	2000
+
+# three data files, so the bounds decide which DuckDB reads
+query I
+SELECT count(*) FROM iceberg_metadata('ice.ews.w_types');
+----
+3
+
+query TII
+SELECT name, truth, ice FROM (
+  SELECT 's = emoji' AS name, (SELECT count(*) FROM truth WHERE s = '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀2502') AS truth, (SELECT count(*) FROM ice.ews.w_types WHERE s = '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀2502') AS ice
+  UNION ALL SELECT 's = ä', (SELECT count(*) FROM truth WHERE s = 'ääääääääääääääää2501'), (SELECT count(*) FROM ice.ews.w_types WHERE s = 'ääääääääääääääää2501')
+  UNION ALL SELECT 's = é', (SELECT count(*) FROM truth WHERE s = 'abcdefghijklmnoé2500'), (SELECT count(*) FROM ice.ews.w_types WHERE s = 'abcdefghijklmnoé2500')
+  UNION ALL SELECT 's > ä', (SELECT count(*) FROM truth WHERE s > 'äääääääääääääääá'), (SELECT count(*) FROM ice.ews.w_types WHERE s > 'äääääääääääääääá')
+  UNION ALL SELECT 'i32 > 2500', (SELECT count(*) FROM truth WHERE i32 > 2500), (SELECT count(*) FROM ice.ews.w_types WHERE i32 > 2500)
+  UNION ALL SELECT 'i8 = 12', (SELECT count(*) FROM truth WHERE i8 = 12), (SELECT count(*) FROM ice.ews.w_types WHERE i8 = 12)
+  UNION ALL SELECT 'f32 isnan', (SELECT count(*) FROM truth WHERE isnan(f32)), (SELECT count(*) FROM ice.ews.w_types WHERE isnan(f32))
+  UNION ALL SELECT 'f64 > 600', (SELECT count(*) FROM truth WHERE f64 > 600), (SELECT count(*) FROM ice.ews.w_types WHERE f64 > 600)
+  UNION ALL SELECT 'd9 < -500', (SELECT count(*) FROM truth WHERE d9 < -500), (SELECT count(*) FROM ice.ews.w_types WHERE d9 < -500)
+  UNION ALL SELECT 'dt < 1970', (SELECT count(*) FROM truth WHERE dt < DATE '1970-01-01'), (SELECT count(*) FROM ice.ews.w_types WHERE dt < DATE '1970-01-01')
+  UNION ALL SELECT 'ts < 1970', (SELECT count(*) FROM truth WHERE ts < TIMESTAMP '1970-01-01'), (SELECT count(*) FROM ice.ews.w_types WHERE ts < TIMESTAMP '1970-01-01')
+  UNION ALL SELECT 'tstz', (SELECT count(*) FROM truth WHERE tstz > TIMESTAMPTZ '2020-04-01 00:00:00+00'), (SELECT count(*) FROM ice.ews.w_types WHERE tstz > TIMESTAMPTZ '2020-04-01 00:00:00+00')
+  UNION ALL SELECT 'part id', (SELECT count(*) FROM truth_part WHERE id IN (1, 77, 1999)), (SELECT count(*) FROM ice.ews.w_part WHERE id IN (1, 77, 1999))
+  UNION ALL SELECT 'part day', (SELECT count(*) FROM truth_part WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-02-02'), (SELECT count(*) FROM ice.ews.w_part WHERE ts >= TIMESTAMP '2024-02-01' AND ts < TIMESTAMP '2024-02-02')
+  UNION ALL SELECT 'trunc like', (SELECT count(*) FROM truth_part WHERE name LIKE 'n1%'), (SELECT count(*) FROM ice.ews.w_trunc WHERE name LIKE 'n1%')
+  UNION ALL SELECT 'v3 tsn', (SELECT count(*) FROM truth_v3 WHERE tsn >= TIMESTAMP_NS '2030-06-01 20:00:00.000000007'), (SELECT count(*) FROM ice.ews.w_v3 WHERE tsn >= TIMESTAMP_NS '2030-06-01 20:00:00.000000007')
+) ORDER BY name;
+----
+d9 < -500	399	399
+dt < 1970	140	140
+f32 isnan	30	30
+f64 > 600	330	330
+i32 > 2500	500	500
+i8 = 12	230	230
+part day	24	24
+part id	3	3
+s = emoji	1	1
+s = ä	1	1
+s = é	1	1
+s > ä	1500	1500
+trunc like	939	939
+ts < 1970	8	8
+tstz	816	816
+v3 tsn	1521	1521
+
+# v3 row lineage: engineered-wood assigned every row an id (first-row-id per snapshot)
+query IIII
+SELECT min(_row_id), max(_row_id), count(DISTINCT _row_id), count(*) FROM ice.ews.w_v3;
+----
+0	1999	2000	2000
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. What engineered-wood cannot do yet is refused, not done partly. An Iceberg table offers no row identity, so the
+#    host refuses UPDATE / DELETE before the provider is asked (row-level changes wait for engineered-wood #956).
+# ---------------------------------------------------------------------------------------------------------
+statement error
+DELETE FROM ew.ews.w_part WHERE id = 1;
+----
+requires a table with a primary key or unique index
+
+statement error
+UPDATE ew.ews.w_part SET name = 'x' WHERE id = 1;
+----
+requires a table with a primary key or unique index
+
+query I
+SELECT count(*) FROM ew.ews.w_part;
+----
+2000
