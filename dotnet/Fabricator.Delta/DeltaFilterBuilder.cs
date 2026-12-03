@@ -35,8 +35,20 @@ internal sealed class DeltaFilterBuilder
 {
     private readonly IReadOnlyList<object?> _values;
     private readonly bool _exact;
+    private readonly System.Func<string, object, LiteralValue?>? _typedLit;
 
     public DeltaFilterBuilder(IReadOnlyList<object?> values) : this(values, exact: false) { }
+
+    /// <summary>
+    /// With <paramref name="typedLit"/>, a provider whose expressions bind a literal to the COLUMN's type (Iceberg's)
+    /// maps the constants this class keeps out (temporal, binary) itself, knowing the column: (column, value) to a
+    /// literal, or null to fall back to the default mapping. Delta does not pass one.
+    /// </summary>
+    public DeltaFilterBuilder(IReadOnlyList<object?> values, System.Func<string, object, LiteralValue?> typedLit)
+        : this(values, exact: false)
+    {
+        _typedLit = typedLit;
+    }
 
     private DeltaFilterBuilder(IReadOnlyList<object?> values, bool exact)
     {
@@ -123,7 +135,7 @@ internal sealed class DeltaFilterBuilder
             return null;
         }
         var value = _values[idx];
-        if (value is null || Lit(value, _exact) is not { } lit)
+        if (value is null || (_typedLit?.Invoke(col, value) ?? Lit(value, _exact)) is not { } lit)
         {
             return null; // null constant (host emits is_null separately) or unmappable type
         }
@@ -167,7 +179,8 @@ internal sealed class DeltaFilterBuilder
         var lits = new List<LiteralValue>(idxs.Count);
         foreach (var i in idxs)
         {
-            if (i < 0 || i >= _values.Count || _values[i] is not { } v || Lit(v, _exact) is not { } lit)
+            if (i < 0 || i >= _values.Count || _values[i] is not { } v
+                || (_typedLit?.Invoke(col, v) ?? Lit(v, _exact)) is not { } lit)
             {
                 return null;
             }

@@ -112,7 +112,22 @@ internal sealed class IcebergTableBinding : ITableBinding
     public ArrowSchema Schema { get; }
 
     public IReadOnlyList<string> RowIdColumns() => Array.Empty<string>();
-    public IReadOnlyList<VirtualColumn> VirtualColumns() => Array.Empty<VirtualColumn>();
+    // engineered-wood's metadata columns, filled by its reader (MetadataColumns): queryable by name, not in SELECT *.
+    // _partition is left out: its type is the table's partition type, which a time-travel reference may change.
+    private static readonly NestedField[] MetaFields =
+    {
+        MetadataColumns.FilePath, MetadataColumns.RowPosition, MetadataColumns.SpecId, MetadataColumns.RowId,
+        MetadataColumns.LastUpdatedSequenceNumber,
+    };
+
+    private static readonly ArrowSchema MetaArrow = IcebergArrowSchema.ToArrowSchema(new IceSchema(0, MetaFields));
+
+    public IReadOnlyList<VirtualColumn> VirtualColumns() => new[]
+    {
+        new VirtualColumn("_file", "VARCHAR"), new VirtualColumn("_pos", "BIGINT"),
+        new VirtualColumn("_spec_id", "INTEGER"), new VirtualColumn("_row_id", "BIGINT"),
+        new VirtualColumn("_last_updated_sequence_number", "BIGINT"),
+    };
     public IReadOnlyList<NdvEntry> ColumnNdv() => Array.Empty<NdvEntry>();
     public string? TableComment() => null;
 
@@ -141,7 +156,7 @@ internal sealed class IcebergTableBinding : ITableBinding
         Predicate? predicate = null;
         try
         {
-            predicate = new DeltaFilterBuilder(values).Build(spec?.Filter);
+            predicate = new DeltaFilterBuilder(values, TypedLiteral).Build(spec?.Filter);
         }
         catch (Exception e) when (e is NotSupportedException or ArgumentException or InvalidOperationException)
         {
@@ -158,7 +173,8 @@ internal sealed class IcebergTableBinding : ITableBinding
                 names.Add(c);
             }
         }
-        var readFields = plan.Schema.Fields.Where(f => names.Contains(f.Name)).ToList();
+        var readFields = plan.Schema.Fields.Where(f => names.Contains(f.Name))
+                             .Concat(MetaFields.Where(f => names.Contains(f.Name))).ToList();
         if (readFields.Count == 0)
         {
             // count(*): one column to carry the row count
@@ -179,8 +195,27 @@ internal sealed class IcebergTableBinding : ITableBinding
                                                                  readNames.Count));
     }
 
+    // The constants the Delta builder keeps out, as engineered-wood's Iceberg binder takes them for the column's type
+    // (IcebergLiterals): a date as DateOnly, a timestamp with or without a zone as a DateTimeOffset at offset zero (a
+    // zone-less one is its wall-clock reading as UTC), fixed and binary as bytes. Nanosecond timestamps stay out: the
+    // host's constant arrives as a DateTimeOffset, whose 100 ns tick would round the bound, and a rounded bound can
+    // prune a file that holds a match.
+    private LiteralValue? TypedLiteral(string column, object value)
+    {
+        var field = _schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.Ordinal));
+        return (field?.Type, value) switch
+        {
+            (DateType, DateTime d) when d.TimeOfDay == TimeSpan.Zero => (LiteralValue?)LiteralValue.Of(DateOnly.FromDateTime(d)),
+            (TimestampType, DateTime d) => LiteralValue.Of(new DateTimeOffset(d.Ticks, TimeSpan.Zero)),
+            (TimestamptzType, DateTimeOffset o) => LiteralValue.Of(o.ToUniversalTime()),
+            (FixedType or BinaryType, byte[] b) => LiteralValue.Of(b),
+            _ => null,
+        };
+    }
+
     private Field Field(string name) =>
         Schema.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal))
+        ?? MetaArrow.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal))
         ?? throw new InvalidOperationException($"ewiceberg: {_table.Identifier} has no column '{name}'");
 
     // A new scan each time: TableScan's builder methods change the scan they are called on.

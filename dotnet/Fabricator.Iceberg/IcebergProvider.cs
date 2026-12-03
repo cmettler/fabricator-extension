@@ -31,6 +31,10 @@ namespace Fabricator.Iceberg;
 /// (<c>SECRET</c>), <c>sigv4_region</c> (default the secret's region, else us-east-1) and <c>sigv4_service</c>
 /// (default s3). <c>tls_verify false</c> accepts a self-signed certificate (the test rig).</item>
 /// <item>without it: a file-system (Hadoop layout) catalog rooted at the ATTACH path.</item>
+/// <item><c>moved_from '&lt;location&gt;'</c> instead: a read-only catalog over a local copy, at the ATTACH path, of a
+/// warehouse other engines wrote under <c>&lt;location&gt;</c> (like DuckDB's <c>allow_moved_paths</c>): every
+/// absolute location in the tables' metadata under it is read from the copy (<see cref="CorpusCatalog"/>). For
+/// engineered-wood's corpora of tables written by Spark, iceberg-rust and iceberg-go.</item>
 /// </list>
 /// <para>Data and metadata files are read through DuckDB's own file system, so DuckDB's secrets apply.
 /// Read-only in this slice.</para>
@@ -59,6 +63,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
     private readonly string _warehouse;
     private readonly string _kind;
     private readonly HttpMessageHandler? _handler;
+    private readonly string? _movedFrom;
 
     public IcebergCatalog(string connectionString, string? optionsJson)
     {
@@ -107,8 +112,20 @@ internal sealed class IcebergCatalog : IProviderCatalog
             {
                 throw new ArgumentException("ewiceberg: the ATTACH path is the warehouse location of a file-system catalog");
             }
-            Register(_warehouse);
-            _catalog = new FileSystemCatalog(_resolver, StorageLocation.Parse(_warehouse));
+            string? movedFrom = Get(options, "moved_from");
+            if (movedFrom is not null)
+            {
+                // One registration relocates every absolute location under the recorded warehouse onto the copy.
+                _movedFrom = movedFrom.TrimEnd('/');
+                _resolver.Register(StorageLocation.Parse(_movedFrom),
+                                   TableFileSystems.Create(AmbientOpener.Current, _warehouse, outlivesThisCall: true));
+                _catalog = new CorpusCatalog(_warehouse, _movedFrom, _resolver);
+            }
+            else
+            {
+                Register(_warehouse);
+                _catalog = new FileSystemCatalog(_resolver, StorageLocation.Parse(_warehouse));
+            }
         }
     }
 
@@ -118,6 +135,11 @@ internal sealed class IcebergCatalog : IProviderCatalog
     /// </summary>
     internal StorageResolver Register(string location)
     {
+        // Under the relocated warehouse: already reachable, and a longer prefix registered here would win over it.
+        if (_movedFrom is not null && location.StartsWith(_movedFrom, StringComparison.Ordinal))
+        {
+            return _resolver;
+        }
         string root = Root(location);
         lock (_gate)
         {
