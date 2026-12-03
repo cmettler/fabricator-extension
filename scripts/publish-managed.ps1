@@ -49,6 +49,9 @@ param(
     # driver. Published by default for now, so it can be tried without a separate step; no automated gate runs it
     # (every test needs a driver and a server). ProviderRegistry discovers it by the Fabricator*.dll glob.
     [switch]$ExcludeAdbc,
+    # Opt-in: the EXPERIMENTAL ewiceberg provider (Fabricator.Iceberg, docs/iceberg-provider.md §0), an Iceberg catalog
+    # that does everything through engineered-wood to validate it against DuckDB's iceberg extension. Not a product.
+    [switch]$IncludeIceberg,
     # Wipe the output dir first. Needed after MOVING a PackageReference between assemblies that publish into
     # it — see the clean block below for the measurement; the failure is silent and only the service tier
     # catches it.
@@ -151,6 +154,12 @@ Publish-Project $functionsProj "Fabricator.Functions"
 if (-not $ExcludeAdbc) {
     $adbcProj = Join-Path $PSScriptRoot "../dotnet/Fabricator.Adbc/Fabricator.Adbc.csproj" | Resolve-Path
     Publish-Project $adbcProj "Fabricator.Adbc"
+}
+
+# The ewiceberg experiment (see -IncludeIceberg): nothing else references it, so this is what ships it.
+if ($IncludeIceberg) {
+    $icebergProj = Join-Path $PSScriptRoot "../dotnet/Fabricator.Iceberg/Fabricator.Iceberg.csproj" | Resolve-Path
+    Publish-Project $icebergProj "Fabricator.Iceberg"
 }
 
 # Optional third provider: Fabricator.DeltaRs (delta-rs via delta-dotnet). Published into the SAME fabricator/

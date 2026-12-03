@@ -29,6 +29,11 @@
          already does for the SqlServer and AnalysisServices providers. -->
     <ProjectReference Include="..\Fabricator.Bridge\Fabricator.Bridge.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- The ewiceberg experiment (docs/iceberg-provider.md §0) reuses the host file system and the filter
+         translation instead of copying them. -->
+    <InternalsVisibleTo Include="Fabricator.Iceberg" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Fabric REST API: OneLake lakehouse table discovery (FabricLakehouse) — DuckDB's azure glob cannot
