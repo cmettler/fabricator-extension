@@ -271,6 +271,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
         var id = Id(schemaName, tableName);
         try
         {
+            if (!createTable && StagedMergeOf(txnId) is { } merge)
+            {
+                return merge.StageInsert(_catalog, id, data); // a MERGE INTO's INSERT action: committed with the others
+            }
             if (createTable)
             {
                 if (replace && _catalog.TableExistsAsync(id).GetAwaiter().GetResult())
@@ -338,6 +342,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
         var id = Id(schemaName, tableName);
         try
         {
+            if (StagedMergeOf(AmbientTransaction.Current) is { } merge)
+            {
+                return merge.StageDelete(_catalog, id, keys);
+            }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
             return IcebergKeyDml.Delete(_catalog, table.Resolver ?? Register(table.Metadata.Location), id, keys);
         }
@@ -352,6 +360,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
         var id = Id(schemaName, tableName);
         try
         {
+            if (StagedMergeOf(AmbientTransaction.Current) is { } merge)
+            {
+                return merge.StageUpdate(_catalog, id, setColumnCount, data);
+            }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
             return IcebergKeyDml.Update(_catalog, table.Resolver ?? Register(table.Metadata.Location), id,
                                         setColumnCount, data);
@@ -363,7 +375,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
     }
 
     // RETURNING (ABI v98; the capability below). DELETE / UPDATE take the rowid route, so they need identifier fields.
-    public string CapabilitiesJson => "{\"dml_returning\":true}";
+    // merge_single_commit: the host marks a MERGE INTO with two or more writing actions buffered (see BeginTransaction).
+    public string CapabilitiesJson => "{\"dml_returning\":true,\"merge_single_commit\":true}";
 
     public IArrowArrayStream ExecuteDeleteReturning(IReadOnlyList<string> schemaPath, string tableName,
                                                     IArrowArrayStream keys)
@@ -501,17 +514,66 @@ internal sealed class IcebergCatalog : IProviderCatalog
     public void AlterTable(AlterTableSpec spec, string schemaName, string tableName, Field? column) =>
         throw NotYet("ALTER TABLE");
 
-    // No transaction state: each statement reads the current snapshot (or its AT) and each write commits by itself.
+    // Transactions: each statement reads the current snapshot (or its AT) and each write commits by itself, with ONE
+    // exception: a MERGE INTO with two or more writing actions in an autocommit statement. The host marks it buffered
+    // (capability merge_single_commit: a second, explicit begin for the statement's transaction), its actions are
+    // staged, and the commit runs them as ONE engineered-wood MERGE (IcebergKeyDml.StagedMerge): one snapshot, nothing
+    // written when any action fails. Inside a user's transaction the mark is ignored: its later statements must see the
+    // MERGE's rows, so the actions commit one by one there, as before.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TxnState> _txns = new();
+
+    private sealed class TxnState : IDisposable
+    {
+        public TxnState(bool isExplicit) => Explicit = isExplicit;
+
+        public bool Explicit { get; }
+        public IcebergKeyDml.StagedMerge? Merge { get; set; }
+
+        public void Dispose() => Merge?.Dispose();
+    }
+
+    private IcebergKeyDml.StagedMerge? StagedMergeOf(long txn) =>
+        _txns.TryGetValue(txn, out var state) ? state.Merge : null;
+
     public void BeginTransaction(bool isExplicit)
     {
+        long txn = AmbientTransaction.Current;
+        if (isExplicit && _txns.TryGetValue(txn, out var known))
+        {
+            if (!known.Explicit)
+            {
+                lock (known)
+                {
+                    known.Merge ??= new IcebergKeyDml.StagedMerge();
+                }
+            }
+            return;
+        }
+        if (_txns.TryRemove(txn, out var stale))
+        {
+            stale.Dispose();
+        }
+        _txns[txn] = new TxnState(isExplicit);
     }
 
     public void CommitTransaction()
     {
+        if (!_txns.TryRemove(AmbientTransaction.Current, out var state))
+        {
+            return;
+        }
+        using (state)
+        {
+            state.Merge?.Commit(_catalog, t => t.Resolver ?? Register(t.Metadata.Location));
+        }
     }
 
     public void RollbackTransaction()
     {
+        if (_txns.TryRemove(AmbientTransaction.Current, out var state))
+        {
+            state.Dispose();
+        }
     }
 
     public void Dispose()

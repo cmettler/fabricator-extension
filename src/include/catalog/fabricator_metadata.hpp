@@ -88,6 +88,10 @@ struct FabricatorCapabilities {
 	//! (an INSERT beside an UPDATE or DELETE) run as concurrent pipelines instead of one after the other — which
 	//! otherwise buffers every row of all but the first action before any is written.
 	bool concurrent_merge_actions = false;
+	//! The provider commits a MERGE INTO's actions as ONE change when the host marks the statement's transaction
+	//! buffered, so the host marks it for every MERGE INTO with two or more writing actions and no RETURNING (not only
+	//! where a virtual rowid needs it). ewiceberg reports it: the actions become one engineered-wood MergeAsync.
+	bool merge_single_commit = false;
 	//! The provider reads files through a filesystem DuckDB 2.0's ExternalFileCache does not treat as remote
 	//! (it caches only its own fixed prefix list), so the host turns on the GLOBAL `cache_local_files` and raises
 	//! the cache's block size for such files to the remote one at ATTACH, each unless the user set it

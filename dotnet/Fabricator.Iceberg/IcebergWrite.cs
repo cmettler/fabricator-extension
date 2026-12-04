@@ -232,7 +232,7 @@ internal static class IcebergWrite
         }
     }
 
-    private static IArrowArray ConformArray(IArrowArray array, A.IArrowType target, string name)
+    internal static IArrowArray ConformArray(IArrowArray array, A.IArrowType target, string name)
     {
         var data = array.Data;
         var source = data.DataType;

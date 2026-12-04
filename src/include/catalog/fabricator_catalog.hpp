@@ -103,6 +103,10 @@ public:
 	bool ConcurrentMergeActions() const {
 		return concurrent_merge_actions_;
 	}
+	//! Capability `merge_single_commit` (see FabricatorCapabilities).
+	bool MergeSingleCommit() const {
+		return merge_single_commit_;
+	}
 	//! Whether a table entry may reuse its first bind-time describe (capability `bind_schema_cacheable`).
 	bool BindSchemaCacheable() const {
 		return bind_schema_cacheable_;
@@ -278,6 +282,7 @@ private:
 	//! action has written anything.
 	bool dml_returning_ = false;
 	bool concurrent_merge_actions_ = false;
+	bool merge_single_commit_ = false;
 	//! Capability `schema_by_name`: a schema discovery did not return is asked for by name (ABI v100).
 	bool schema_by_name_ = false;
 	bool supports_nested_schemas_ = false;

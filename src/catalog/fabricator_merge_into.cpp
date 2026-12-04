@@ -211,7 +211,14 @@ PhysicalOperator &FabricatorCatalog::PlanMergeInto(ClientContext &context, Physi
 	// Server, and forcing there COST a capability — a 2-action merge into a SQL Server EXTERNAL table was
 	// refused by the pre-existing "storage-side DML cannot roll back with an explicit transaction" guard,
 	// which the forced mark trips. Gating on the identity KIND removes that without naming any provider.
-	const bool force_buffered = rowid_actions >= 2 && entry.HasVirtualRowId();
+	//
+	// A provider that commits a buffered MERGE as ONE change (capability `merge_single_commit`) gets the mark for
+	// EVERY merge with two or more writing actions, for atomicity rather than renumbering: without it each action
+	// commits by itself (ewiceberg: UPDATE + DELETE + INSERT made three snapshots, and an action that failed left the
+	// earlier ones committed). Not with RETURNING, whose rows are read back from each action's own commit. The
+	// provider honours the mark only where it can (ewiceberg: an autocommit statement, not a user's transaction).
+	const bool force_buffered = (rowid_actions >= 2 && entry.HasVirtualRowId()) ||
+	                            (writing_actions >= 2 && MergeSingleCommit() && !op.return_chunk);
 
 	map<MergeActionCondition, vector<unique_ptr<MergeIntoOperator>>> actions;
 	for (auto &condition_entry : op.actions) {

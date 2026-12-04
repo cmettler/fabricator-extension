@@ -39,7 +39,7 @@ namespace Fabricator.Iceberg;
 /// cardinality violation), with different ones the UPDATE is refused, since its result would depend on an order
 /// nobody chose.</para>
 /// </remarks>
-internal static class IcebergKeyDml
+internal static partial class IcebergKeyDml
 {
     private static readonly ILogger Log = FabricatorLog.CreateLogger("Fabricator.Iceberg");
 
@@ -339,34 +339,7 @@ internal static class IcebergKeyDml
     private static void RefuseDuplicates(IceTable table, StorageResolver resolver, IReadOnlyList<NestedField> keyColumns,
                                          HashSet<KeyTuple> keys)
     {
-        var scan = new TableScan(table.Metadata, resolver);
-        if (LeadFilter(keyColumns, keys) is { } filter)
-        {
-            scan = scan.Filter(filter);
-        }
-        var plan = scan.PlanFilesAsync().AsTask().GetAwaiter().GetResult();
-        var readFields = keyColumns.Select(k => plan.Schema.Fields.First(f => f.Id == k.Id)).ToList();
-        var readSchema = new IceSchema(plan.Schema.SchemaId, readFields);
-        long rows = 0;
-        foreach (var batch in new IcebergTableReader(table.Metadata, resolver).ReadAsync(plan, readSchema)
-                     .ToBlockingEnumerable())
-        {
-            using (batch)
-            {
-                for (int r = 0; r < batch.Length; r++)
-                {
-                    var values = new object?[keyColumns.Count];
-                    for (int c = 0; c < keyColumns.Count; c++)
-                    {
-                        values[c] = Scalar(batch.Column(c), r, keyColumns[c].Name);
-                    }
-                    if (keys.Contains(new KeyTuple(values)))
-                    {
-                        rows++;
-                    }
-                }
-            }
-        }
+        long rows = CountKeys(table, resolver, keyColumns, keys).Values.Sum(n => (long)n);
         if (rows > keys.Count)
         {
             throw new InvalidOperationException(

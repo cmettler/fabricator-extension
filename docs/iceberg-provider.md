@@ -293,8 +293,8 @@ duplicate DELETE; the MERGE setting only the first assigned column fails at the 
 
 **DuckDB's MERGE INTO** works on such a table (measured: update, delete and insert in one statement, right result), but
 the host lowers it to its rowid operations, so it commits THREE snapshots (update, delete, insert), not one: not
-atomic, and a reader can see the steps. One snapshot needs a MERGE shortcut from the host to `MergeAsync`. Not built:
-identifier fields inside a struct.
+atomic, and a reader can see the steps. One snapshot needs a MERGE shortcut from the host to `MergeAsync`: built, §0f.
+Not built: identifier fields inside a struct.
 
 **RETURNING (built 2026-12-04).** `ewiceberg` declares `dml_returning`, so DELETE / UPDATE / INSERT / MERGE INTO ...
 RETURNING are planned. The host sends a RETURNING statement down the rowid route always, so DELETE and UPDATE need
@@ -311,6 +311,51 @@ VARCHAR there, rightly. Measured: verify_ewiceberg_dml 698 (each returned value 
 an UPDATE and an INSERT with RETURNING, and a MERGE INTO ... RETURNING `merge_action` by the compound key, each equal
 to what DuckDB returns for the local table. Mutants: the DELETE's rows read from the new snapshot, the UPDATE's from
 the old one, both caught.
+
+## 0f. MERGE INTO as one snapshot (2026-12-04)
+
+DuckDB runs a MERGE INTO as one operator per action, and on a fabricator catalog each action is the host's own DML
+(the rowid DELETE / UPDATE, the bulk INSERT), so on `ewiceberg` every action committed by itself: an UPDATE + DELETE +
+INSERT made THREE snapshots, a reader could see the steps, and an action that failed left the earlier ones committed.
+Now it is ONE engineered-wood `MergeAsync`.
+
+**How.** A new capability, `merge_single_commit`: the provider commits a buffered MERGE as one change. The host already
+had the mechanism for Delta (a MERGE with two row-addressing actions marks its transaction buffered, mid-statement, by
+a second `BeginTransaction(explicit)`, because a Delta rowid is a position another action can shift); with the
+capability it marks every MERGE INTO with two or more writing actions and no RETURNING. `ewiceberg` reads the second,
+explicit begin of an autocommit statement's transaction as that mark, and its rowid DELETE / UPDATE and its bulk INSERT
+then STAGE their rows instead of committing (as copies in the table's Arrow types: the host frees its buffers when each
+action's call returns). The transaction's commit runs them as one `MergeAsync` by the identifier fields: the source is
+every staged row with a column naming its action, a DELETE is `WHEN MATCHED AND action = n THEN DELETE`, an UPDATE
+`WHEN MATCHED AND action = n THEN UPDATE SET c = source.c` (its own columns: two UPDATE actions may set different
+ones), the INSERTs `WHEN NOT MATCHED AND action = n THEN INSERT`; columns an action does not carry are NULL in its rows.
+INSERT actions alone are one append. A refusal at the commit fails the statement with nothing written.
+
+**⚠ What one MERGE by key cannot do, and is therefore refused.** DuckDB matched by the statement's ON condition, which
+need not be the identifier fields. An INSERT of a row whose key a target row already holds would, in one MERGE by
+that key, MATCH that row: no clause would apply and the row would be dropped without a word. It is refused (Iceberg
+does not enforce identifier fields, so the three-snapshot path wrote a second row with that key). Also refused, as for
+a single statement: keys that name more rows than DuckDB selected, and one row changed by two actions. The checks read
+the snapshot current at the commit; what is left is the window between them and the commit.
+
+**⚠ Not in a user's transaction.** Inside BEGIN ... COMMIT every `ewiceberg` statement commits by itself, and the
+statements after the MERGE must read its rows, so there the mark is ignored and the actions commit one by one, as
+before. Not with RETURNING either (the host does not mark it: the returned rows are read back from each action's own
+commit).
+
+**Measured.** The probe first: on a 20-row v3 table an UPDATE + DELETE + INSERT added one snapshot where it had added
+three, and DuckDB's extension read the same rows. `test/verify_ewiceberg_dml.test` is 777 now (GENERATED as before).
+In all four variants (the merge-on-read ones now also with `write.merge.mode` = merge-on-read, so there the rowid route
+and MERGE INTO write deletion vectors or position deletes too) two MERGE INTO statements, an UPDATE + DELETE + INSERT
+whose source reads the target, and a DELETE + two UPDATEs on different columns, one of them WHEN NOT MATCHED BY
+SOURCE; after each the table equals the local DuckDB table through `ewiceberg` and through DuckDB's extension, and
+exactly ONE snapshot was added. A table of its own: the existing-key INSERT is refused at the commit, the DELETE of the
+same statement is not applied, no snapshot; two UPDATE actions on different columns plus an INSERT, one snapshot; two
+INSERT actions, one append; in a user's transaction two snapshots and the same result. Mutants, each caught: the
+capability off (the first snapshot count reads 3), the existing-key check off (the MERGE that must be refused
+succeeds), every MATCHED clause given the first action's tag (the first comparison with the local table). verify_ewiceberg
+231 and the corpus 638 unchanged; the host change is a capability no shipped provider declares, and the hermetic tier on
+that build is unchanged (103/103, 13617). STILL NO EW DEFECT.
 
 ## 1. What engineered-wood has
 

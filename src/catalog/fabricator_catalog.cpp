@@ -265,6 +265,7 @@ void FabricatorCatalog::LoadCatalog(ClientContext &context) {
 		parallel_table_open_ = caps.parallel_table_open;
 		dml_returning_ = caps.dml_returning;
 		concurrent_merge_actions_ = caps.concurrent_merge_actions;
+		merge_single_commit_ = caps.merge_single_commit;
 		schema_by_name_ = caps.schema_by_name;
 		default_schema_ = caps.default_schema;
 		pushdown_boundary_ = caps.pushdown_boundary;
@@ -285,6 +286,7 @@ void FabricatorCatalog::LoadCatalog(ClientContext &context) {
 		parallel_table_open_ = false;
 		dml_returning_ = false;
 		concurrent_merge_actions_ = false;
+		merge_single_commit_ = false;
 		schema_by_name_ = false;
 		default_schema_.clear();
 		pushdown_boundary_.clear();
