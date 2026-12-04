@@ -56,7 +56,7 @@ statement ok
 ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/fconst' AS n (TYPE fabricator, PROVIDER 'delta', READ_ONLY true);
 
 query I
-SELECT count(*) FROM (SELECT * FROM c.main.t EXCEPT ALL SELECT * FROM truth UNION ALL SELECT * FROM truth EXCEPT ALL SELECT * FROM c.main.t);
+SELECT count(*) FROM ((SELECT * FROM c.main.t EXCEPT ALL SELECT * FROM truth) UNION ALL (SELECT * FROM truth EXCEPT ALL SELECT * FROM c.main.t));
 ----
 0
 
