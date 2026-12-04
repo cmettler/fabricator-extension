@@ -9,6 +9,7 @@
 #include "fabricator_storage.hpp"
 
 #include "fabricator/clr_host.hpp"
+#include "fabricator/json_text.hpp"
 #include "catalog/fabricator_catalog.hpp"
 #include "catalog/fabricator_transaction.hpp"
 #include "fabricator_secret.hpp"
@@ -81,31 +82,7 @@ static string RedactConnectionString(const string &conn) {
 
 // Minimal JSON-string escaping for ATTACH option keys/values (mirrors fabricator_secret.cpp's EscapeJson).
 static string EscapeJsonOption(const string &s) {
-	string out;
-	out.reserve(s.size() + 8);
-	for (char c : s) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			out += c;
-			break;
-		}
-	}
-	return out;
+	return fabricator::JsonEscaped(s);
 }
 
 static unique_ptr<Catalog> FabricatorAttach(optional_ptr<StorageExtensionInfo> storage_info, ClientContext &context,

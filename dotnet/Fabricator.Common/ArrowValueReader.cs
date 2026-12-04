@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // See LICENSE in the project root for license information.
 
+using System.Data.SqlTypes;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 
@@ -34,8 +35,19 @@ public static class ArrowValueReader
             UInt64Array a => a.GetValue(index),
             FloatArray a => a.GetValue(index),
             DoubleArray a => a.GetValue(index),
-            Decimal128Array a => a.GetValue(index),
-            Decimal256Array a => a.GetValue(index),
+            // ⚠ NOT a.GetValue: Arrow's decimal conversion CUTS a fraction it cannot hold without a word, so a
+            // DECIMAL(38,18) constant came back with its last nine digits gone and a pushed `d = <it>` pruned the
+            // file that held the row (found 2026-12-03, fixed in 0.2.16). A value System.Decimal cannot hold
+            // EXACTLY is an unsupported value here, which every filter caller already reads as "do not push".
+            Decimal128Array a => TryGetExactDecimal(a, index, out decimal m)
+                ? m
+                : throw new NotSupportedException(
+                    $"fabricator: the DECIMAL value {a.GetSqlDecimal(index)} has no exact System.Decimal form"),
+            Decimal256Array a => a.TryGetSqlDecimal(index, out SqlDecimal? wide) && wide is { } w
+                                 && TryGetExactDecimal(w, out decimal m256)
+                ? m256
+                : throw new NotSupportedException(
+                    $"fabricator: the DECIMAL value {a.GetString(index)} has no exact System.Decimal form"),
             StringArray a => a.GetString(index),
             LargeStringArray a => a.GetString(index),
             BinaryArray a => a.GetBytes(index).ToArray(),
@@ -85,6 +97,62 @@ public static class ArrowValueReader
     }
 
     /// <summary>
+    /// A DECIMAL as a <see cref="decimal"/> when it is exactly one, else as a <see cref="SqlDecimal"/>, which
+    /// holds all 38 digits. For callers that hand the value ON (a SQL Server parameter, SqlBulkCopy, an Arrow
+    /// builder), where refusing would fail a statement that has a lossless route.
+    /// </summary>
+    public static object ReadDecimal(Decimal128Array a, int index) =>
+        TryGetExactDecimal(a, index, out decimal m) ? m : a.GetSqlDecimal(index)!.Value;
+
+    /// <summary>
+    /// Whether the DECIMAL at <paramref name="index"/> is EXACTLY a <see cref="decimal"/>, and that value.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>⚠ Arrow's own <c>GetValue</c> does not answer this.</b> It throws for a value beyond about 7.9e28
+    /// and, worse, TRUNCATES a fraction that does not fit the 96-bit mantissa: DECIMAL(38,18)
+    /// 12345678901234567890.123456789012345678 reads as 12345678901234567890.123456789. A filter constant read that
+    /// way pruned the file holding the row; a CTAS into SQL Server stored the cut value.</para>
+    /// <para>A type of precision 28 or less always fits (its unscaled value is below 10^28 &lt; 2^96), so only the
+    /// wide types take the exact check.</para>
+    /// </remarks>
+    public static bool TryGetExactDecimal(Decimal128Array a, int index, out decimal value)
+    {
+        if (((Decimal128Type)a.Data.DataType).Precision <= 28)
+        {
+            value = a.GetValue(index)!.Value;
+            return true;
+        }
+        return TryGetExactDecimal(a.GetSqlDecimal(index)!.Value, out value);
+    }
+
+    /// <summary>Whether <paramref name="v"/> is EXACTLY a <see cref="decimal"/> (a 96-bit mantissa and a scale of
+    /// at most 28, after dropping trailing zeros), and that value.</summary>
+    public static bool TryGetExactDecimal(SqlDecimal v, out decimal value)
+    {
+        value = default;
+        if (v.IsNull)
+        {
+            return false;
+        }
+        if (v.Scale > 28)
+        {
+            // trailing fractional zeros cost nothing; any other digit beyond the 28th place does not fit
+            var cut = SqlDecimal.AdjustScale(v, 28 - v.Scale, fRound: false);
+            if (!(cut == v).IsTrue)
+            {
+                return false;
+            }
+            v = cut;
+        }
+        if (v.Data[3] != 0)
+        {
+            return false; // the unscaled value needs more than 96 bits
+        }
+        value = v.Value; // exact: SqlDecimal converts when mantissa and scale both fit
+        return true;
+    }
+
+    /// <summary>
     /// Like <see cref="ReadScalar"/> but with NESTED support: a STRUCT value is returned as a
     /// <c>Dictionary&lt;string, object?&gt;</c> (child name → value, recursive) — DEEP-COPIED, so the source
     /// batch may be disposed afterwards. Kept separate from <see cref="ReadScalar"/> on purpose: the filter
@@ -129,6 +197,10 @@ public static class ArrowValueReader
                 items[i] = ReadScalarDeep(slice, i);
             }
             return items;
+        }
+        if (array is Decimal128Array d)
+        {
+            return ReadDecimal(d, index); // a value written back: keep every digit (SqlDecimal when needed)
         }
         return ReadScalar(array, index);
     }

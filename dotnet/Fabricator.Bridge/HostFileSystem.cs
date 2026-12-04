@@ -427,6 +427,13 @@ internal static unsafe class HostFs
         {
             throw new InvalidOperationException("host_query is unavailable (the host did not register it)");
         }
+        if (sql.Contains('\0'))
+        {
+            // The text crosses as a C string, which ends at the first NUL: the host would run only what precedes it.
+            // A value holding one belongs in `parameters`.
+            throw new ArgumentException(
+                "fabricator: SQL text for the host contains a NUL character, which cannot cross to DuckDB", nameof(sql));
+        }
         int n = inputs?.Count ?? 0;
         var sqlPtr = Marshal.StringToCoTaskMemUTF8(sql);
         var cstream = CArrowArrayStream.Create();

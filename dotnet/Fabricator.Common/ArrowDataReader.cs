@@ -150,7 +150,10 @@ public sealed class ArrowDataReader : DbDataReader
             case UInt64Array a: return a.GetValue(index);
             case FloatArray a: return a.GetValue(index);
             case DoubleArray a: return a.GetValue(index);
-            case Decimal128Array a: return a.GetValue(index);
+            // ⚠ a SqlDecimal where System.Decimal cannot hold the value exactly: SqlBulkCopy takes it as a SQL
+            // type (its digits reach the server whole). Arrow's GetValue silently CUT such a fraction, and a
+            // CTAS into SQL Server stored the cut value.
+            case Decimal128Array a: return ArrowValueReader.ReadDecimal(a, index);
             case Decimal256Array a: return a.GetString(index);
             case Date32Array a: return a.GetDateTime(index);
             case Date64Array a: return a.GetDateTime(index);
@@ -219,7 +222,13 @@ public sealed class ArrowDataReader : DbDataReader
     public override long GetInt64(int ordinal) => (long)GetValue(ordinal);
     public override float GetFloat(int ordinal) => (float)GetValue(ordinal);
     public override double GetDouble(int ordinal) => (double)GetValue(ordinal);
-    public override decimal GetDecimal(int ordinal) => (decimal)GetValue(ordinal);
+    public override decimal GetDecimal(int ordinal) => GetValue(ordinal) switch
+    {
+        decimal d => d,
+        System.Data.SqlTypes.SqlDecimal s => throw new OverflowException(
+            $"Fabricator: the DECIMAL value {s} has no exact System.Decimal form; read it with GetValue (a SqlDecimal)"),
+        var other => (decimal)other,
+    };
     public override string GetString(int ordinal) => (string)GetValue(ordinal);
     public override DateTime GetDateTime(int ordinal) => (DateTime)GetValue(ordinal);
     public override Guid GetGuid(int ordinal) => (Guid)GetValue(ordinal);

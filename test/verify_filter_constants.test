@@ -1,0 +1,620 @@
+# name: test/verify_filter_constants.test
+# description: Filter constants the host cannot hand over as they are, on the three Delta read routes (hermetic).
+#              Fixed in 0.2.16; on 0.2.15 every route but the native file scan failed here:
+#              - a string with a control character (chr(1)) or a NUL: the scan spec is JSON that crosses the ABI as
+#                a C string, and its escaper passed both raw (invalid JSON; a NUL cut the spec in half);
+#              - the NUL again on the native engine's host-query route (fabricator_file_scan = false), where the
+#                filter is applied EXACTLY and not re-applied: the literal keeps its NUL, spelled chr(0);
+#              - a DECIMAL beyond System.Decimal: Arrow's conversion threw above ~7.9e28 and silently CUT a fraction
+#                beyond ~28 digits, so the codec engine pushed `d18 = <the cut value>`, pruned the file that held
+#                the row and answered 0 rows (the row with the cut value sits in another file on purpose).
+#              Every answer is the expected row list, the same for each route and for a plain DuckDB copy.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+# one root, written through the codec engine; read by the codec engine (c) and the native engine (n)
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/fconst' AS c (TYPE fabricator, PROVIDER 'delta', native_read false, native_write false, READ_ONLY false);
+
+statement ok
+CREATE TABLE c.main.t (k INTEGER, s VARCHAR, d18 DECIMAL(38,18), d0 DECIMAL(38,0), d30 DECIMAL(38,30));
+
+statement ok
+CREATE TABLE truth (k INTEGER, s VARCHAR, d18 DECIMAL(38,18), d0 DECIMAL(38,0), d30 DECIMAL(38,30));
+
+# one INSERT per row: one file per row, so a wrongly pruned file loses exactly its row
+statement ok
+INSERT INTO c.main.t VALUES (1, 'a' || chr(0) || 'b', 1::DECIMAL(38,18), 1::DECIMAL(38,0), 1.5::DECIMAL(38,30));
+
+statement ok
+INSERT INTO truth VALUES (1, 'a' || chr(0) || 'b', 1::DECIMAL(38,18), 1::DECIMAL(38,0), 1.5::DECIMAL(38,30));
+
+statement ok
+INSERT INTO c.main.t VALUES (2, 'ab', 12345678901234567890.123456789012345678::DECIMAL(38,18), 10000000000000000000000000000000000000::DECIMAL(38,0), 1.123456789012345678901234567891::DECIMAL(38,30));
+
+statement ok
+INSERT INTO truth VALUES (2, 'ab', 12345678901234567890.123456789012345678::DECIMAL(38,18), 10000000000000000000000000000000000000::DECIMAL(38,0), 1.123456789012345678901234567891::DECIMAL(38,30));
+
+statement ok
+INSERT INTO c.main.t VALUES (3, chr(1), 12345678901234567890.123456789000000000::DECIMAL(38,18), 99999999999999999999999999999999999999::DECIMAL(38,0), 1.123456789012345678901234567890::DECIMAL(38,30));
+
+statement ok
+INSERT INTO truth VALUES (3, chr(1), 12345678901234567890.123456789000000000::DECIMAL(38,18), 99999999999999999999999999999999999999::DECIMAL(38,0), 1.123456789012345678901234567890::DECIMAL(38,30));
+
+statement ok
+INSERT INTO c.main.t VALUES (4, 'x' || chr(9) || 'y' || chr(31), -12345678901234567890.123456789012345678::DECIMAL(38,18), -10000000000000000000000000000000000000::DECIMAL(38,0), NULL::DECIMAL(38,30));
+
+statement ok
+INSERT INTO truth VALUES (4, 'x' || chr(9) || 'y' || chr(31), -12345678901234567890.123456789012345678::DECIMAL(38,18), -10000000000000000000000000000000000000::DECIMAL(38,0), NULL::DECIMAL(38,30));
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/fconst' AS n (TYPE fabricator, PROVIDER 'delta', READ_ONLY true);
+
+query I
+SELECT count(*) FROM (SELECT * FROM c.main.t EXCEPT ALL SELECT * FROM truth UNION ALL SELECT * FROM truth EXCEPT ALL SELECT * FROM c.main.t);
+----
+0
+
+# ---- truth
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d30 = 1.5::DECIMAL(38,30);
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d30 = 1.123456789012345678901234567891::DECIMAL(38,30);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d30 = 1.123456789012345678901234567890::DECIMAL(38,30);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM truth WHERE d30 < 1.2::DECIMAL(38,30);
+----
+[2, 3]
+
+# ---- codec
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d30 = 1.5::DECIMAL(38,30);
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d30 = 1.123456789012345678901234567891::DECIMAL(38,30);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d30 = 1.123456789012345678901234567890::DECIMAL(38,30);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM c.main.t WHERE d30 < 1.2::DECIMAL(38,30);
+----
+[2, 3]
+
+# ---- native file scan
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.5::DECIMAL(38,30);
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.123456789012345678901234567891::DECIMAL(38,30);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.123456789012345678901234567890::DECIMAL(38,30);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 < 1.2::DECIMAL(38,30);
+----
+[2, 3]
+
+# ---- native host query
+statement ok
+SET fabricator_file_scan = false;
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.5::DECIMAL(38,30);
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.123456789012345678901234567891::DECIMAL(38,30);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 = 1.123456789012345678901234567890::DECIMAL(38,30);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM n.main.t WHERE d30 < 1.2::DECIMAL(38,30);
+----
+[2, 3]
+
+statement ok
+RESET fabricator_file_scan;
+
+# ---- DML through the codec engine with the same constants: the scan behind it must find exactly its rows
+statement ok
+CREATE TABLE c.main.u AS SELECT * FROM truth;
+
+statement ok
+INSERT INTO c.main.u SELECT k + 10, s, d18, d0, d30 FROM truth;
+
+query I
+DELETE FROM c.main.u WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+2
+
+query I
+DELETE FROM c.main.u WHERE s = 'a' || chr(0) || 'b';
+----
+2
+
+query I
+UPDATE c.main.u SET d18 = 98765432109876543210.987654321098765432::DECIMAL(38,18), d0 = d0 - 1 WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+2
+
+query IIII
+SELECT k, d18::VARCHAR, d0::VARCHAR, s = chr(1) FROM c.main.u ORDER BY k;
+----
+3	98765432109876543210.987654321098765432	99999999999999999999999999999999999998	true
+4	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000	false
+13	98765432109876543210.987654321098765432	99999999999999999999999999999999999998	true
+14	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000	false
+
+# ---- the same DML through the native engine, one file per row (0.2.15: 0 rows affected on both engines)
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/fconst_n' AS nw (TYPE fabricator, PROVIDER 'delta', READ_ONLY false);
+
+statement ok
+CREATE TABLE nw.main.u (k INTEGER, s VARCHAR, d18 DECIMAL(38,18), d0 DECIMAL(38,0), d30 DECIMAL(38,30));
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 0, s, d18, d0, d30 FROM truth WHERE k = 1;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 0, s, d18, d0, d30 FROM truth WHERE k = 2;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 0, s, d18, d0, d30 FROM truth WHERE k = 3;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 0, s, d18, d0, d30 FROM truth WHERE k = 4;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 10, s, d18, d0, d30 FROM truth WHERE k = 1;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 10, s, d18, d0, d30 FROM truth WHERE k = 2;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 10, s, d18, d0, d30 FROM truth WHERE k = 3;
+
+statement ok
+INSERT INTO nw.main.u SELECT k + 10, s, d18, d0, d30 FROM truth WHERE k = 4;
+
+query I
+DELETE FROM nw.main.u WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+2
+
+query I
+DELETE FROM nw.main.u WHERE s = 'a' || chr(0) || 'b';
+----
+2
+
+query I
+UPDATE nw.main.u SET d18 = 98765432109876543210.987654321098765432::DECIMAL(38,18), d0 = d0 - 1 WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+2
+
+query I
+UPDATE nw.main.u SET d30 = 0 WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18) AND d18 < 0;
+----
+2
+
+query IIIII
+SELECT k, d18::VARCHAR, d0::VARCHAR, s = chr(1), d30 FROM nw.main.u ORDER BY k;
+----
+3	98765432109876543210.987654321098765432	99999999999999999999999999999999999998	true	1.123456789012345678901234567890
+4	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000	false	0.000000000000000000000000000000
+13	98765432109876543210.987654321098765432	99999999999999999999999999999999999998	true	1.123456789012345678901234567890
+14	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000	false	0.000000000000000000000000000000

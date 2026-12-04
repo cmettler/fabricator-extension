@@ -79,7 +79,18 @@ public sealed class ColumnAppender
             case ArrowTypeId.Decimal128:
             {
                 var b = new Decimal128Array.Builder((Decimal128Type)type);
-                return new ColumnAppender(o => b.Append(Convert.ToDecimal(o)), () => b.AppendNull(), () => b.Build());
+                // a SqlDecimal is how a reader hands over a value beyond System.Decimal (DbDataReaderArrowStream)
+                return new ColumnAppender(o =>
+                {
+                    if (o is System.Data.SqlTypes.SqlDecimal s)
+                    {
+                        b.Append(s);
+                    }
+                    else
+                    {
+                        b.Append(Convert.ToDecimal(o));
+                    }
+                }, () => b.AppendNull(), () => b.Build());
             }
             case ArrowTypeId.Date32:
             {

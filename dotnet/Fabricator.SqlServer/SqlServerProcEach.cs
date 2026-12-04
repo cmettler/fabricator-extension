@@ -133,7 +133,7 @@ internal sealed class SqlServerProcEach : IInOutFunctionBinding
         {
             var pn = $"@p{c}";
             sb.Append(c > 0 ? ", " : " ").Append('@').Append(_procParamNames[c]).Append('=').Append(pn);
-            sqlParams.Add(new SqlParameter(pn, ArrowValueReader.ReadScalar(chunk.Column(c), row) ?? (object)DBNull.Value));
+            sqlParams.Add(new SqlParameter(pn, SqlServerCatalog.ParameterValue(chunk.Column(c), row) ?? (object)DBNull.Value));
         }
         sb.Append(";\nSELECT ");
         for (int c = 0; c < cols; c++)

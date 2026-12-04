@@ -175,7 +175,12 @@ internal static class TSql
 {
     public static string Identifier(string name) => "[" + name.Replace("]", "]]") + "]";
 
-    public static string Unicode(string value) => "N'" + value.Replace("'", "''") + "'";
+    /// <summary>An <c>N'…'</c> literal. ⚠ A NUL is spelled <c>NCHAR(0)</c> outside the quotes: SQL Server reads a
+    /// raw one in the batch text as its end ("Unclosed quotation mark"). Under the binary collation the emitter
+    /// compares with, the NUL stays significant.</summary>
+    public static string Unicode(string value) => value.Contains('\0')
+        ? "(" + string.Join(" + NCHAR(0) + ", value.Split('\0').Select(p => "N'" + p.Replace("'", "''") + "'")) + ")"
+        : "N'" + value.Replace("'", "''") + "'";
 
     public static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);
 

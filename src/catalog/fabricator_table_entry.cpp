@@ -9,6 +9,7 @@
 #include "catalog/fabricator_table_entry.hpp"
 
 #include "fabricator/arrow_ingest.hpp"
+#include "fabricator/json_text.hpp"
 #include "fabricator/clr_host.hpp"
 #include "fabricator/fabricator_file_scan.hpp"
 #include "catalog/fabricator_catalog.hpp"
@@ -178,29 +179,7 @@ private:
 	}
 
 	static void JsonStr(const string &s, string &out) {
-		out += '"';
-		for (char c : s) {
-			switch (c) {
-			case '"':
-				out += "\\\"";
-				break;
-			case '\\':
-				out += "\\\\";
-				break;
-			case '\n':
-				out += "\\n";
-				break;
-			case '\r':
-				out += "\\r";
-				break;
-			case '\t':
-				out += "\\t";
-				break;
-			default:
-				out += c;
-			}
-		}
-		out += '"';
+		fabricator::AppendJsonQuoted(s, out);
 	}
 
 	// A DuckDB double-quoted identifier ("col", with any embedded " doubled) for the native SQL WHERE.

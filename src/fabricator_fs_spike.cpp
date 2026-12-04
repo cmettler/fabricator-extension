@@ -9,6 +9,7 @@
 #include "fabricator_fs_spike.hpp"
 
 #include "fabricator/clr_host.hpp"
+#include "fabricator/json_text.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/storage/caching_mode.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -161,15 +162,7 @@ void HostFreeStr(char *str) {
 
 // Escape a path for a JSON string value (backslash + quote; control chars are not expected in paths).
 std::string JsonEscape(const std::string &s) {
-	std::string out;
-	out.reserve(s.size() + 8);
-	for (char c : s) {
-		if (c == '\\' || c == '"') {
-			out.push_back('\\');
-		}
-		out.push_back(c);
-	}
-	return out;
+	return fabricator::JsonEscaped(s);
 }
 
 int32_t HostFsGlob(FabricatorHandle opener, const char *pattern, char **out_json, char **err) {

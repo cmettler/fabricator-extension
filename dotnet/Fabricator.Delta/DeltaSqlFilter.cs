@@ -135,6 +135,8 @@ internal static class DeltaSqlFilter
         float v => v.ToString("R", CultureInfo.InvariantCulture),
         double v => v.ToString("R", CultureInfo.InvariantCulture),
         decimal v => v.ToString(CultureInfo.InvariantCulture),
+        // ⚠ a NUL cannot stand inside the literal: this SQL reaches DuckDB as a C string, which ends there
+        string v when v.Contains('\0') => "(" + string.Join(" || chr(0) || ", v.Split('\0').Select(p => "'" + p.Replace("'", "''") + "'")) + ")",
         string v => "'" + v.Replace("'", "''") + "'",
         _ => null, // temporal / GUID / binary: not pushed (DuckDB re-applies regardless)
     };

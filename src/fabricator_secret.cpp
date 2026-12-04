@@ -13,6 +13,7 @@
 #include "fabricator_secret.hpp"
 
 #include "fabricator/clr_host.hpp"
+#include "fabricator/json_text.hpp"
 #include "catalog/fabricator_metadata.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
@@ -138,31 +139,7 @@ bool IsKnownSecret(ClientContext &context, const string &secret_name) {
 // Minimal JSON-string escaping for secret values. Handles the JSON-special chars;
 // non-ASCII UTF-8 passes through unchanged (valid JSON).
 static string EscapeJson(const string &s) {
-	string out;
-	out.reserve(s.size() + 8);
-	for (char c : s) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			out += c;
-			break;
-		}
-	}
-	return out;
+	return fabricator::JsonEscaped(s);
 }
 
 // A secret's PROVIDER is not in its secret_map, and `CREATE SECRET (TYPE azure, PROVIDER credential_chain)` has

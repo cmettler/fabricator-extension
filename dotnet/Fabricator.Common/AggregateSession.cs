@@ -337,7 +337,8 @@ public sealed class AggregateSession : IAggregateSession
             case Decimal128Array a:
             {
                 var b = new Decimal128Array.Builder((Decimal128Type)a.Data.DataType).Reserve(rows.Count);
-                foreach (var r in rows) { var v = a.GetValue(r); if (v is null) b.AppendNull(); else b.Append(v.Value); }
+                // the 16 bytes as they are: GetValue would cut a value beyond System.Decimal
+                foreach (var r in rows) { if (a.IsNull(r)) b.AppendNull(); else b.Append(a.GetBytes(r)); }
                 return b.Build();
             }
             case NullArray:

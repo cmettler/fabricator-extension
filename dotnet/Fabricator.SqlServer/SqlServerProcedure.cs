@@ -114,7 +114,7 @@ internal sealed class SqlServerProcedure : ICatalogTableFunction
             for (int c = 0; c < fields.Count; c++)
             {
                 var pn = $"@p{c}";
-                argParams.Add(new SqlParameter(pn, ArrowValueReader.ReadScalar(_args!.Column(c), 0) ?? (object)DBNull.Value));
+                argParams.Add(new SqlParameter(pn, SqlServerCatalog.ParameterValue(_args!.Column(c), 0) ?? (object)DBNull.Value));
                 assignments.Add($"@{fields[c].Name} = {pn}");
             }
 

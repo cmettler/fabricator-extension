@@ -17,6 +17,7 @@
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/exception.hpp"
+#include "fabricator/json_text.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -61,36 +62,7 @@ inline std::string PartitionColumnsArg(
 
 // Minimal JSON string escape for the WITH-options JSON (keys/values are option names + constant text).
 inline std::string EscapeJsonString(const std::string &s) {
-	std::string out;
-	out.reserve(s.size() + 2);
-	for (char c : s) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			if (static_cast<unsigned char>(c) < 0x20) {
-				char buf[8];
-				snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)(unsigned char)c);
-				out += buf;
-			} else {
-				out += c;
-			}
-		}
-	}
-	return out;
+	return fabricator::JsonEscaped(s);
 }
 
 // The TEXT of ONE table-option value, as both `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET (...)`

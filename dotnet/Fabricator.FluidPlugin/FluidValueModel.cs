@@ -387,6 +387,28 @@ internal static class FluidValueModel
 
     private static bool IsJsonZero(JsonElement e) => e.TryGetDouble(out var d) && d == 0d;
 
+    /// <summary>A DECIMAL as Fluid's number (a System.Decimal), refused when it has no exact one.</summary>
+    /// <remarks>⚠ Not <c>GetValue</c> alone: Arrow's conversion CUTS a fraction System.Decimal cannot hold (a
+    /// DECIMAL(38,18) value lost its last nine digits), which here is a wrong number spliced into a statement.
+    /// A precision of 28 or less always fits.</remarks>
+    private static object Decimal(Decimal128Array a, int index)
+    {
+        if (((Decimal128Type)a.Data.DataType).Precision <= 28)
+        {
+            return a.GetValue(index)!.Value;
+        }
+        var s = a.GetSqlDecimal(index)!.Value;
+        if (s.Scale > 28)
+        {
+            var cut = System.Data.SqlTypes.SqlDecimal.AdjustScale(s, 28 - s.Scale, fRound: false);
+            if ((cut == s).IsTrue)
+            {
+                s = cut; // only trailing zeros were dropped
+            }
+        }
+        return s.Scale <= 28 && s.Data[3] == 0 ? s.Value : Unrepresentable(s.ToString(), "a DECIMAL value");
+    }
+
     /// <summary>
     /// A CLR double on its way into a template, refused when Fluid's DECIMAL number model cannot hold it.
     /// </summary>
@@ -463,7 +485,7 @@ internal static class FluidValueModel
             case UInt64Array a: return a.GetValue(index);
             case FloatArray a: return Number(a.GetValue(index)!.Value, "a REAL value");
             case DoubleArray a: return Number(a.GetValue(index)!.Value, "a DOUBLE value");
-            case Decimal128Array a: return a.GetValue(index);
+            case Decimal128Array a: return Decimal(a, index);
             case Decimal256Array a: return a.GetValue(index);
             case StringArray a: return a.GetString(index);
             case LargeStringArray a: return a.GetString(index);

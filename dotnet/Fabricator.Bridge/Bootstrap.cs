@@ -927,8 +927,21 @@ public static unsafe class Bootstrap
             IArrowArrayStream? values = filterValues is null
                 ? null
                 : CArrowArrayStreamImporter.ImportArrayStream(filterValues);
-
-            OwnedStreamExport.Export(session.Scan(spec, values), outStream);
+            IArrowArrayStream rows;
+            try
+            {
+                // ⚠ The result stream releases the filter constants too, for a provider that never reads them. Their
+                // producer belongs to the host scan's global state; released any later (by the finalizer, after the
+                // query is gone) the release ran on freed memory and ended the process (0xC0000005 in
+                // ImportedArrowArrayStream.Finalize, seen after a failed scan in 0.2.15).
+                rows = new FilterValuesOwningStream(session.Scan(spec, values), values);
+            }
+            catch
+            {
+                values?.Dispose(); // while the host's producer is still alive
+                throw;
+            }
+            OwnedStreamExport.Export(rows, outStream);
             return FabricatorStatus.Ok;
         }
         catch (Exception ex)

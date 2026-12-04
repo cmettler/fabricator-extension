@@ -5,6 +5,7 @@
 #include "fabricator/fabricator_onelake_fs.hpp"
 
 #include "fabricator/clr_host.hpp"
+#include "fabricator/json_text.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/file_opener.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -23,31 +24,7 @@ const char *const kScheme = "onelake://";
 
 // Minimal JSON-string escaping (matches the managed side's expectations for secret field values).
 std::string EscapeJson(const std::string &s) {
-	std::string out;
-	out.reserve(s.size() + 8);
-	for (char c : s) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			out += c;
-			break;
-		}
-	}
-	return out;
+	return fabricator::JsonEscaped(s);
 }
 
 // Resolve the azure secret matching `path` from the opener → its fields as a JSON object. "{}" if there is no

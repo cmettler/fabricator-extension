@@ -1842,11 +1842,22 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         var result = new List<SqlParameter>(fields.Count);
         for (int i = 0; i < fields.Count; i++)
         {
-            var value = parameters.Column(i).Length == 0 ? null : ArrowValueReader.ReadScalar(parameters.Column(i), 0);
+            var value = parameters.Column(i).Length == 0 ? null : ParameterValue(parameters.Column(i), 0);
             result.Add(MakeParameter("@" + fields[i].Name, value));
         }
         return result;
     }
+
+    /// <summary>
+    /// An Arrow value for a SQL Server PARAMETER: <see cref="ArrowValueReader.ReadScalar"/>, except that a DECIMAL
+    /// System.Decimal cannot hold exactly binds as a <see cref="System.Data.SqlTypes.SqlDecimal"/> (all 38 digits)
+    /// instead of being refused. ⚠ Before 0.2.16 such a value was CUT to its first ~28 digits, so a pushed
+    /// `d = &lt;38-digit constant&gt;` matched other rows or none, and the exact DELETE/UPDATE shortcut acted on them.
+    /// </summary>
+    internal static object? ParameterValue(IArrowArray array, int index) =>
+        array is Decimal128Array d && !d.IsNull(index)
+            ? ArrowValueReader.ReadDecimal(d, index)
+            : ArrowValueReader.ReadScalar(array, index);
 
     /// <summary>
     /// One rule for turning a CLR value into a <see cref="SqlParameter"/>. See
@@ -4646,7 +4657,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                 var values = new List<object?>(batch.ColumnCount);
                 for (int i = 0; i < batch.ColumnCount; i++)
                 {
-                    values.Add(ArrowValueReader.ReadScalar(batch.Column(i), 0));
+                    values.Add(ParameterValue(batch.Column(i), 0));
                 }
                 return values;
             }

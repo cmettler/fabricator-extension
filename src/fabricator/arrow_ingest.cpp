@@ -9,6 +9,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/printer.hpp"
 #include "fabricator/arrow_ingest.hpp"
+#include "fabricator/json_text.hpp"
 
 #include "fabricator/arrow_produce.hpp"
 #include "fabricator/clr_host.hpp"
@@ -577,29 +578,7 @@ BindInfo ArrowStreamGetBindInfo(TableFunctionGetBindInfoInput &input) { // 2.0: 
 
 // Minimal JSON string escaping for column names embedded in the scan spec.
 static void JsonEscape(const string &s, string &out) {
-	out += '"';
-	for (char c : s) {
-		switch (c) {
-		case '"':
-			out += "\\\"";
-			break;
-		case '\\':
-			out += "\\\\";
-			break;
-		case '\n':
-			out += "\\n";
-			break;
-		case '\r':
-			out += "\\r";
-			break;
-		case '\t':
-			out += "\\t";
-			break;
-		default:
-			out += c;
-		}
-	}
-	out += '"';
+	fabricator::AppendJsonQuoted(s, out);
 }
 
 // Builds the projection spec `{"columns":["a","b"]}` for a catalog scan: the set of
@@ -2365,7 +2344,8 @@ static string BuildScanSpec(const ArrowStreamBindData &bind_data, const vector<c
 	const string &native_filter = !live_filter_sql.empty() ? live_filter_sql : bind_data.native_filter_sql;
 	if (!native_filter.empty()) {
 		json += ",\"native_filter\":";
-		JsonEscape(native_filter, json);
+		// a NUL inside a literal would end the SQL the managed side hands back to DuckDB as a C string
+		JsonEscape(fabricator::NulFreeSqlLiterals(native_filter), json);
 	}
 	// TOP (n) is only safe with no pushed filter: a best-effort filter returns a
 	// superset, so limiting before exact (DuckDB) filtering could drop valid rows. ⚠ That includes a live filter

@@ -29,6 +29,8 @@ public sealed class DbDataReaderArrowStream : IArrowArrayStream
     private readonly DbCommand _command;
     private readonly DbDataReader _reader;
     private readonly IArrowType[] _columnTypes;
+    // Per column: read the provider-specific value (a SqlDecimal) instead of GetValue — see the constructor.
+    private readonly bool[] _wideDecimal;
     private readonly int _batchSize;
     private readonly bool _ownsConnection;
     private readonly bool _ownsReader;
@@ -61,6 +63,26 @@ public sealed class DbDataReaderArrowStream : IArrowArrayStream
             _columnTypes[i] = fields[i].DataType;
         }
         Schema = new Schema(fields, metadata: null);
+
+        // ⚠ A DECIMAL wider than 28 digits is read as the provider's SqlDecimal: SqlDataReader.GetValue converts
+        // to System.Decimal and fails ("Conversion overflows.") for any value beyond it, so a decimal(38,0) column
+        // holding 10^37 could not be read at all. Only where the provider offers one; another provider (ADOMD)
+        // keeps GetValue.
+        _wideDecimal = new bool[_columnTypes.Length];
+        for (int i = 0; i < _columnTypes.Length; i++)
+        {
+            if (_columnTypes[i] is Decimal128Type { Precision: > 28 })
+            {
+                try
+                {
+                    _wideDecimal[i] = reader.GetProviderSpecificFieldType(i) == typeof(System.Data.SqlTypes.SqlDecimal);
+                }
+                catch (NotSupportedException)
+                {
+                    _wideDecimal[i] = false;
+                }
+            }
+        }
     }
 
     public Schema Schema { get; }
@@ -95,8 +117,8 @@ public sealed class DbDataReaderArrowStream : IArrowArrayStream
             }
             for (int i = 0; i < appenders.Length; i++)
             {
-                var value = _reader[i];
-                if (value is null or DBNull)
+                var value = _wideDecimal[i] ? _reader.GetProviderSpecificValue(i) : _reader[i];
+                if (value is null or DBNull or System.Data.SqlTypes.INullable { IsNull: true })
                 {
                     appenders[i].AppendNull();
                 }

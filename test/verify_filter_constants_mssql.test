@@ -1,0 +1,329 @@
+# name: test/verify_filter_constants_mssql.test
+# description: Values the host cannot hand over as they are, against SQL Server, with and without remote pushdown.
+#              Fixed in 0.2.16; on 0.2.15:
+#              - a string constant with a control character or a NUL failed the scan (the scan spec is JSON that
+#                crosses the ABI as a C string; its escaper passed both raw), and with remote pushdown the NUL went
+#                raw into the T-SQL, where SQL Server ends the batch ("Unclosed quotation mark");
+#              - a DECIMAL(38) value beyond System.Decimal could not be READ ("Conversion overflows."), a CTAS with
+#                one failed in complete_bulk, and one with more than ~28 significant digits was silently CUT: the
+#                CTAS stored the cut value, and without remote pushdown `DELETE ... WHERE d18 = <38 digits>`
+#                deleted the row holding the cut value instead of the matching one.
+#              The NUL is ignorable in this database's (non-binary) nvarchar comparisons, so 'ab' stands beside
+#              'a' || chr(0) || 'b' everywhere: a predicate that leaned on the server's comparison would take both.
+# group: [fabricator]
+
+require fabricator
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS rp (TYPE fabricator, remote_pushdown 'true');
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS cp (TYPE fabricator, remote_pushdown 'false');
+
+statement ok
+SELECT fabricator_exec('rp', 'DROP TABLE IF EXISTS dbo.fcx_t; DROP TABLE IF EXISTS dbo.fcx_d; DROP TABLE IF EXISTS dbo.fcx_w; DROP TABLE IF EXISTS dbo.fcx_w2; CREATE TABLE dbo.fcx_t (k INT PRIMARY KEY, s NVARCHAR(20) NULL, d18 DECIMAL(38,18) NULL, d0 DECIMAL(38,0) NULL); INSERT INTO dbo.fcx_t VALUES (1, N''a'' + NCHAR(0) + N''b'', 1, 1), (2, N''ab'', 12345678901234567890.123456789012345678, 10000000000000000000000000000000000000), (3, NCHAR(1), 12345678901234567890.123456789000000000, 99999999999999999999999999999999999999), (4, N''x'' + NCHAR(9) + N''y'' + NCHAR(31), -12345678901234567890.123456789012345678, -10000000000000000000000000000000000000);', refresh_cache := true);
+
+statement ok
+SELECT fabricator_refresh_cache('cp');
+
+# ---- reading the values back (0.2.15: Conversion overflows)
+query IIIT
+SELECT k, length(s), d18::VARCHAR, d0::VARCHAR FROM rp.dbo.fcx_t ORDER BY k;
+----
+1	3	1.000000000000000000	1
+2	2	12345678901234567890.123456789012345678	10000000000000000000000000000000000000
+3	1	12345678901234567890.123456789000000000	99999999999999999999999999999999999999
+4	4	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000
+
+query IIIT
+SELECT k, length(s), d18::VARCHAR, d0::VARCHAR FROM cp.dbo.fcx_t ORDER BY k;
+----
+1	3	1.000000000000000000	1
+2	2	12345678901234567890.123456789012345678	10000000000000000000000000000000000000
+3	1	12345678901234567890.123456789000000000	99999999999999999999999999999999999999
+4	4	-12345678901234567890.123456789012345678	-10000000000000000000000000000000000000
+
+# ---- filters, remote pushdown
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM rp.dbo.fcx_t WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+# ---- filters, classic pushdown
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s = 'a' || chr(0) || 'b';
+----
+[1]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s = 'ab';
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s = chr(1);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s IN ('a' || chr(0) || 'b', chr(1));
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s = 'x' || chr(9) || 'y' || chr(31);
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s > 'a';
+----
+[1, 2, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE s < 'a' || chr(0) || 'c';
+----
+[1, 3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 > 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 < 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 >= -12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+[1, 2, 3, 4]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 IN (12345678901234567890.123456789012345678::DECIMAL(38,18), 1);
+----
+[1, 2]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d18 = 12345678901234567890.123456789012345677::DECIMAL(38,18);
+----
+NULL
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d0 = 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[2]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d0 > 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d0 < 0;
+----
+[4]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d0 = 99999999999999999999999999999999999999::DECIMAL(38,0);
+----
+[3]
+
+query I
+SELECT list(k ORDER BY k) FROM cp.dbo.fcx_t WHERE d0 BETWEEN 1 AND 10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+[1, 2]
+
+# ---- writing: a CTAS keeps every digit and the NUL (0.2.15: the fraction cut, or complete_bulk failed)
+statement ok
+CREATE TABLE rp.dbo.fcx_w AS SELECT * FROM (VALUES (1, 'a' || chr(0) || 'b', 12345678901234567890.123456789012345678::DECIMAL(38,18)), (2, chr(1), -12345678901234567890.123456789012345678::DECIMAL(38,18)), (3, 'ab', 12345678901234567890.123456789000000000::DECIMAL(38,18))) v(k, s, d18);
+
+statement ok
+CREATE TABLE rp.dbo.fcx_w2 AS SELECT * FROM (VALUES (1, 10000000000000000000000000000000000000::DECIMAL(38,0)), (2, -99999999999999999999999999999999999999::DECIMAL(38,0))) v(k, d0);
+
+query IIIT
+SELECT k, n, nul, d18 FROM fabricator_query('rp', 'SELECT k, LEN(s) AS n, CASE WHEN s = N''a'' + NCHAR(0) + N''b'' COLLATE Latin1_General_100_BIN2 THEN 1 ELSE 0 END AS nul, CAST(d18 AS varchar(60)) AS d18 FROM dbo.fcx_w') ORDER BY k;
+----
+1	3	1	12345678901234567890.123456789012345678
+2	1	0	-12345678901234567890.123456789012345678
+3	2	0	12345678901234567890.123456789000000000
+
+query IT
+SELECT k, d0 FROM fabricator_query('rp', 'SELECT k, CAST(d0 AS varchar(60)) AS d0 FROM dbo.fcx_w2') ORDER BY k;
+----
+1	10000000000000000000000000000000000000
+2	-99999999999999999999999999999999999999
+
+statement ok
+SELECT fabricator_refresh_cache('cp');
+
+statement ok
+INSERT INTO cp.dbo.fcx_w VALUES (4, 'x' || chr(0), 98765432109876543210.987654321098765432::DECIMAL(38,18));
+
+query IT
+SELECT k, d18::VARCHAR FROM cp.dbo.fcx_w WHERE s = 'x' || chr(0);
+----
+4	98765432109876543210.987654321098765432
+
+# ---- DML: exactly the rows the predicate names
+statement ok
+SELECT fabricator_exec('rp', 'DROP TABLE IF EXISTS dbo.fcx_d; CREATE TABLE dbo.fcx_d (k INT PRIMARY KEY, s NVARCHAR(20) NULL, d18 DECIMAL(38,18) NULL, d0 DECIMAL(38,0) NULL); INSERT INTO dbo.fcx_d VALUES (1, N''a'' + NCHAR(0) + N''b'', 1, 1), (2, N''ab'', 12345678901234567890.123456789012345678, 10000000000000000000000000000000000000), (3, NCHAR(1), 12345678901234567890.123456789000000000, 99999999999999999999999999999999999999), (4, N''x'' + NCHAR(9) + N''y'' + NCHAR(31), -12345678901234567890.123456789012345678, -10000000000000000000000000000000000000);', refresh_cache := true);
+
+query I
+DELETE FROM rp.dbo.fcx_d WHERE s = 'a' || chr(0) || 'b';
+----
+1
+
+query I
+DELETE FROM rp.dbo.fcx_d WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+1
+
+query I
+UPDATE rp.dbo.fcx_d SET d18 = 98765432109876543210.987654321098765432::DECIMAL(38,18), d0 = d0 - 1 WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+1
+
+query I
+DELETE FROM rp.dbo.fcx_d WHERE d0 = -10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+1
+
+query IIT
+SELECT k, s = chr(1), d18::VARCHAR || '/' || d0::VARCHAR FROM rp.dbo.fcx_d ORDER BY k;
+----
+3	true	98765432109876543210.987654321098765432/99999999999999999999999999999999999998
+
+statement ok
+SELECT fabricator_exec('cp', 'DROP TABLE IF EXISTS dbo.fcx_d; CREATE TABLE dbo.fcx_d (k INT PRIMARY KEY, s NVARCHAR(20) NULL, d18 DECIMAL(38,18) NULL, d0 DECIMAL(38,0) NULL); INSERT INTO dbo.fcx_d VALUES (1, N''a'' + NCHAR(0) + N''b'', 1, 1), (2, N''ab'', 12345678901234567890.123456789012345678, 10000000000000000000000000000000000000), (3, NCHAR(1), 12345678901234567890.123456789000000000, 99999999999999999999999999999999999999), (4, N''x'' + NCHAR(9) + N''y'' + NCHAR(31), -12345678901234567890.123456789012345678, -10000000000000000000000000000000000000);', refresh_cache := true);
+
+query I
+DELETE FROM cp.dbo.fcx_d WHERE s = 'a' || chr(0) || 'b';
+----
+1
+
+query I
+DELETE FROM cp.dbo.fcx_d WHERE d18 = 12345678901234567890.123456789012345678::DECIMAL(38,18);
+----
+1
+
+query I
+UPDATE cp.dbo.fcx_d SET d18 = 98765432109876543210.987654321098765432::DECIMAL(38,18), d0 = d0 - 1 WHERE d18 = 12345678901234567890.123456789000000000::DECIMAL(38,18);
+----
+1
+
+query I
+DELETE FROM cp.dbo.fcx_d WHERE d0 = -10000000000000000000000000000000000000::DECIMAL(38,0);
+----
+1
+
+query IIT
+SELECT k, s = chr(1), d18::VARCHAR || '/' || d0::VARCHAR FROM cp.dbo.fcx_d ORDER BY k;
+----
+3	true	98765432109876543210.987654321098765432/99999999999999999999999999999999999998
+
+statement ok
+SELECT fabricator_exec('rp', 'DROP TABLE dbo.fcx_t; DROP TABLE dbo.fcx_d; DROP TABLE dbo.fcx_w; DROP TABLE dbo.fcx_w2');
