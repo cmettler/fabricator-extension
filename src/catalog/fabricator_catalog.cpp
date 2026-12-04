@@ -1060,7 +1060,12 @@ static optional_ptr<PhysicalOperator> TryPlanUpdateWhere(ClientContext &context,
 	string filter_json;
 	vector<Value> constants;
 	string why;
-	if (!FabricatorSerializeExactFilter(*get, *filters, filter_json, constants, false, nullptr, &why)) {
+	// Strings are exact where the provider says it compares them as DuckDB does (the DELETE gate's rule). This
+	// passed a fixed false. No shipped provider noticed: SQL Server's ordinary tables report false (collation) and
+	// its external tables offer no predicate UPDATE, Delta offers none. A provider that compares bytes (the
+	// ewiceberg experiment) had every UPDATE with a string predicate sent to the rowid path, which it has not got.
+	if (!FabricatorSerializeExactFilter(*get, *filters, filter_json, constants, entry.DmlCapabilities().exact_strings,
+	                                    nullptr, &why)) {
 		DmlTrace(context, "rowid path: the predicate does not render exactly: " + why);
 		return nullptr;
 	}
