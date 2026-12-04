@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -15,7 +15,7 @@ Spark, iceberg-rust and iceberg-go wrote read in §0c: no engineered-wood defect
 - Conditions: its own assembly `Fabricator.Iceberg`, in the payload only on request (like `-IncludeDeltaRs`);
   `ATTACH ... (TYPE fabricator, PROVIDER 'ewiceberg')`; suites behind an environment variable, outside the required
   tiers; nothing in the README while it is an experiment; row-level UPDATE/DELETE refused with a precise message
-  until EW #956 (only deletes that cover whole files go through); an exit decision once the comparison suites are
+  until EW #956 (only deletes that cover whole files go through; #956 landed as #1107, wired in §0d); an exit decision once the comparison suites are
   green and the findings reported: keep as opt-in or remove.
 - If a better catalog than RustFS's is needed (v3), it goes into `docker/docker-compose.yml`.
 
@@ -194,7 +194,7 @@ settled), so it takes a column-aware hook that only `ewiceberg` passes: a date a
 Nanosecond timestamps stay out (the host's constant is a `DateTimeOffset`, whose 100 ns tick would round the bound, and
 a rounded bound can prune a file that holds a match). Delta is unchanged.
 
-**Found in fabricator, not in engineered-wood (also in the released 0.2.15, not fixed here):**
+**Found in fabricator, not in engineered-wood (in the released 0.2.15; FIXED in 0.2.16, docs/value-crossings.md, which also records the silent DECIMAL truncation they led to):**
 1. A string constant holding a NUL byte breaks the scan: the host renders it raw into `native_filter`, the spec crosses
    the ABI as a C string and ends at the NUL, so the JSON is cut (`Expected end of string ... $.native_filter`).
    Delta's codec engine (`native_read false`), `ewiceberg` and SQL Server with `remote_pushdown 'false'` fail that way;
@@ -211,6 +211,48 @@ counts, and the metadata/lineage columns as an md5 over the writer's values. Gat
 tier; no container needed (local files), but network for DuckDB's extension; run from the repository root. Control:
 with DATE literals shifted ten years back it fails at `t_bucket`'s `dt = '1990-04-04'` (0 instead of 1).
 
+## 0d. Row-level DELETE and UPDATE through engineered-wood (2026-12-04, EW `294110d4`)
+
+Engineered-wood's main gained row-level DELETE and UPDATE for Iceberg (#1107: copy-on-write and merge-on-read, as Spark
+4.1 with Iceberg 1.12 runs them), RowDelta conflict validation (#1105), and writers for deletion vectors (v3) and
+file-scoped position deletes (v2). MERGE is on its branch `feat/iceberg-merge-1108`, not in main yet. The experiment
+takes EW `294110d4` (on `exp/iceberg-ew` only; the release line stays on `63a3ea26`). For Delta that range brings docs,
+a deletion-vector sizing change and `RowDeleteMode`'s move to `EngineeredWood.TableFormat` (two `using`s); the option
+records we construct are unchanged.
+
+**How it is wired.** `ewiceberg` answers the host's predicate DML (ABI v93/v94, `ITableBinding.DeleteWhere` /
+`UpdateWhere`). The host hands a DELETE or UPDATE over when every predicate node and every SET value renders exactly
+(a SET value: a constant, a column, integer `+ - *`). The binding builds engineered-wood's predicate with the same
+column-typed literals the scan uses (`DeltaFilterBuilder.BuildExact` with the typed hook) and calls
+`IcebergTable.DeleteAsync` / `UpdateAsync`. The mode and the isolation level are the table's
+(`WITH ("write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read')`, default copy-on-write,
+serializable), as Spark reads them; each statement commits a snapshot of its own, like an INSERT, and a DuckDB
+ROLLBACK does not undo it. Two things of ours came with it:
+
+1. **The host's UPDATE gate passed a fixed `exact_strings = false`** to the exact serializer, where the DELETE gate
+   reads the provider's flag. So every UPDATE with a string predicate went to the rowid path. It reads the flag now.
+   SQL Server is unchanged: its ordinary tables report `false` (collation), and its external tables offer no
+   predicate UPDATE; Delta offers none at all.
+2. **A DELETE engineered-wood answers without a count** (Spark's metadata-only delete: the filter covers whole files,
+   which are removed unread, `RowsAffected` null) is counted by us: the live rows the removed files held in the
+   snapshot the DELETE replaced (a file's record count, less its deletes where it has some). Exact also when the commit
+   was retried over a concurrent one.
+
+**Measured.** `test/verify_ewiceberg_dml.test` (210 assertions, GENERATED by `scripts/gen_ewiceberg_dml_test.py`; gated
+like the other ewiceberg suites): format v2 and v3, each copy-on-write and merge-on-read, ten statements over a table
+of three files (a DELETE of a whole file, DELETEs of some rows, one with OR, one on a date range, one matching
+nothing; UPDATEs with integer arithmetic, of a string and a decimal, of a date, to NULL, and one that moves rows to
+another group). After every statement the table equals a local DuckDB table that ran the same statement, read through
+`ewiceberg` AND through DuckDB's iceberg extension, which so reads the deletion vectors and position-delete files
+engineered-wood wrote; every reported count is DuckDB's; in v3 every surviving row keeps its `_row_id`.
+**No engineered-wood defect.** Control: our whole-file count replaced by 0 fails at the first DELETE (0 instead of 100).
+
+**Not handed over, so refused** (the rowid path, and an Iceberg table offers no row identity): a predicate or SET value
+the host does not render exactly, such as a function (`id % 2`, `upper(s)`) and, measured, a TIMESTAMP or TIMESTAMPTZ
+constant (the strict serializer keeps them out; DATE goes through). The refusal is the host's generic
+"requires a table with a primary key or unique index", which names the wrong cause for this table. Not built: MERGE
+(engineered-wood's branch), RETURNING, row identity from `_file` / `_pos` for the rest.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:
@@ -226,7 +268,7 @@ sequence number, the snapshot's own schema; rows by field id with renames, promo
 mapping; v3 deletion vectors and v2 position and equality deletes applied. Writing: `IcebergDataFileWriter` (field ids,
 metrics as Iceberg Java computes them, every transform, partition fan-out), fast append, overwrite and delete of whole
 files by a filter, conflict validation, partition evolution, typed defaults, `UpgradeFormatVersion`. Catalogs:
-file system (Hadoop layout), in-memory, REST (OAuth2, basic, none; not SigV4). Not there: row-level DML (#956 open;
+file system (Hadoop layout), in-memory, REST (OAuth2, basic, none; not SigV4). Not there (as of 2026-11-27; row-level DELETE / UPDATE landed since, §0d): row-level DML (#956 open;
 `RowDelta` takes delete files it does not produce), variant/geo writes, Puffin statistics, encryption. EW's README
 still calls Iceberg experimental and "not a conformant writer", and parts of its `known-issues.md` contradict the code
 (they still say delete files are not applied): trust the code, the closed issues and the interop tests (#1066).
@@ -254,7 +296,7 @@ What phase 0 delivered (merged 2026-11-25/26):
 | 0 | #953 (#586) | safe and lossless metadata, oracles (**closed**) |
 | 1 | #954 | a correct v1-v3 READER: transforms, delete matching by sequence number, DVs, defaults, schema per snapshot (**closed**) |
 | 2 | #955 | v2 + v3 WRITER and append, REST catalog (**closed** 2026-12-02/03) |
-| 3 | #956 | row-level DML: deletion vectors (v3), position deletes (v2), copy-on-write |
+| 3 | #956 | row-level DML: deletion vectors (v3), position deletes (v2), copy-on-write (DELETE / UPDATE landed as #1107, §0d; MERGE on a branch) |
 | 4 | #957 | maintenance and breadth |
 | 5 | #958 | niche v3 features |
 | UniForm | #490 | after phase 2: an Iceberg snapshot generated from each Delta commit |
