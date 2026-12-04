@@ -309,10 +309,15 @@ internal sealed class IcebergCatalog : IProviderCatalog
         }
     }
 
-    private void Create(TableIdentifier id, ArrowSchema columns, IReadOnlyList<string>? partitionColumns, string? optionsJson)
+    private void Create(TableIdentifier id, ArrowSchema columns, IReadOnlyList<string>? partitionColumns, string? optionsJson,
+                        IReadOnlyList<string>? identifierFields = null)
     {
         var options = ReadOptions(optionsJson);
-        var schema = IcebergWrite.ToIcebergSchema(columns);
+        // the identifier fields: the PRIMARY KEY, or for a CREATE TABLE AS the identifier_fields option
+        identifierFields ??= Get(options, "identifier_fields") is { } named
+            ? named.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : null;
+        var schema = IcebergWrite.ToIcebergSchema(columns, identifierFields);
         var spec = IcebergWrite.ToSpec(schema, partitionColumns, Get(options, "partition_spec"));
         var properties = new Dictionary<string, string>(StringComparer.Ordinal);
         if (Get(options, "format_version") is { } version)
@@ -326,16 +331,35 @@ internal sealed class IcebergCatalog : IProviderCatalog
         _catalog.CreateTableAsync(id, schema, spec, null, null, properties).GetAwaiter().GetResult();
     }
 
+    // The rowid path: the host evaluated the statement itself and hands over the identifier-field values of the rows
+    // to change (a table without identifier fields never gets here: it declares no row identity).
     public long ExecuteDelete(string schemaName, string tableName, IArrowArrayStream keys)
     {
-        keys.Dispose();
-        throw NotYet("a DELETE whose predicate has no exact form (only exact predicates are handed over)");
+        var id = Id(schemaName, tableName);
+        try
+        {
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            return IcebergKeyDml.Delete(_catalog, table.Resolver ?? Register(table.Metadata.Location), id, keys);
+        }
+        finally
+        {
+            keys.Dispose();
+        }
     }
 
     public long ExecuteUpdate(string schemaName, string tableName, int setColumnCount, IArrowArrayStream data)
     {
-        data.Dispose();
-        throw NotYet("an UPDATE whose predicate or SET values have no exact form (only exact ones are handed over)");
+        var id = Id(schemaName, tableName);
+        try
+        {
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            return IcebergKeyDml.Update(_catalog, table.Resolver ?? Register(table.Metadata.Location), id,
+                                        setColumnCount, data);
+        }
+        finally
+        {
+            data.Dispose();
+        }
     }
 
     public IArrowArrayStream InsertReturning(string schemaName, string tableName, IArrowArrayStream rows)
@@ -354,7 +378,13 @@ internal sealed class IcebergCatalog : IProviderCatalog
         {
             return;
         }
-        Create(id, columns, partitionColumns, optionsJson);
+        // PRIMARY KEY -> the schema's identifier fields (one comma-separated group of 0-based column indices)
+        var keyNames = string.IsNullOrEmpty(primaryKey)
+            ? null
+            : primaryKey.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                .Select(i => columns.FieldsList[int.Parse(i, System.Globalization.CultureInfo.InvariantCulture)].Name)
+                .ToList();
+        Create(id, columns, partitionColumns, optionsJson, keyNames);
     }
 
     public void DropTable(string schemaName, string tableName, bool ifExists)

@@ -114,7 +114,9 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
 
     public ArrowSchema Schema { get; }
 
-    public IReadOnlyList<string> RowIdColumns() => Array.Empty<string>();
+    // The table's identifier fields (Iceberg's primary key, not enforced): the host's rowid path collects their values
+    // for whatever DuckDB itself evaluated, and IcebergKeyDml changes those rows (refusing keys that name more rows).
+    public IReadOnlyList<string> RowIdColumns() => IcebergKeyDml.IdentifierColumns(_schema);
     // engineered-wood's metadata columns, filled by its reader (MetadataColumns): queryable by name, not in SELECT *.
     // _partition is left out: its type is the table's partition type, which a time-travel reference may change.
     private static readonly NestedField[] MetaFields =
@@ -203,18 +205,9 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
     // zone-less one is its wall-clock reading as UTC), fixed and binary as bytes. Nanosecond timestamps stay out: the
     // host's constant arrives as a DateTimeOffset, whose 100 ns tick would round the bound, and a rounded bound can
     // prune a file that holds a match.
-    private LiteralValue? TypedLiteral(string column, object value)
-    {
-        var field = _schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.Ordinal));
-        return (field?.Type, value) switch
-        {
-            (DateType, DateTime d) when d.TimeOfDay == TimeSpan.Zero => (LiteralValue?)LiteralValue.Of(DateOnly.FromDateTime(d)),
-            (TimestampType, DateTime d) => LiteralValue.Of(new DateTimeOffset(d.Ticks, TimeSpan.Zero)),
-            (TimestamptzType, DateTimeOffset o) => LiteralValue.Of(o.ToUniversalTime()),
-            (FixedType or BinaryType, byte[] b) => LiteralValue.Of(b),
-            _ => null,
-        };
-    }
+    private LiteralValue? TypedLiteral(string column, object value) =>
+        IcebergKeyDml.Typed(_schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.Ordinal))?.Type,
+                            value);
 
     private Field Field(string name) =>
         Schema.FieldsList.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.Ordinal))
@@ -349,7 +342,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
                      _table.Identifier, predicate, result.SnapshotId, result.Mode, result.RowsAffected);
         // null: the filter matched every row of every file it planned, and engineered-wood removed those files
         // without reading them, as Spark does
-        return result.RowsAffected ?? RowsOfRemovedFiles(result.Table.Metadata, result.SnapshotId);
+        return result.RowsAffected ?? IcebergKeyDml.RowsOfRemovedFiles(result.Table.Metadata, result.SnapshotId, _resolver);
     }
 
     public long UpdateWhere(IReadOnlyList<SetAssignment> set, FilterNode? filter, IArrowArrayStream? filterValues)
@@ -399,39 +392,6 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
             default:
                 throw new NotSupportedException($"ewiceberg: a SET value '{node.Op}' is not supported");
         }
-    }
-
-    // The rows a whole-file DELETE removed: the live rows, in the snapshot it replaced, of each data file that snapshot
-    // held and this one does not (a file's record count, less its deletes when it has any). Exact also when the
-    // commit was retried over a concurrent one, which a count of the filter over the old snapshot would not be.
-    private long RowsOfRemovedFiles(TableMetadata metadata, long snapshotId)
-    {
-        var snapshot = metadata.Snapshots.First(s => s.SnapshotId == snapshotId);
-        if (snapshot.ParentSnapshotId is not long parentId)
-        {
-            return 0;
-        }
-        var kept = new TableScan(metadata, _resolver).UseSnapshot(snapshotId).PlanFilesAsync().AsTask()
-            .GetAwaiter().GetResult().Tasks.Select(t => t.File.FilePath).ToHashSet(StringComparer.Ordinal);
-        var before = new TableScan(metadata, _resolver).UseSnapshot(parentId).PlanFilesAsync().AsTask()
-            .GetAwaiter().GetResult();
-        var positions = new IceSchema(before.Schema.SchemaId, new[] { MetadataColumns.RowPosition });
-        var reader = new IcebergTableReader(metadata, _resolver);
-        long rows = 0;
-        foreach (var task in before.Tasks.Where(t => !kept.Contains(t.File.FilePath)))
-        {
-            if (task.Deletes.Count == 0)
-            {
-                rows += task.File.RecordCount;
-                continue;
-            }
-            foreach (var batch in reader.ReadAsync(task, positions).ToBlockingEnumerable())
-            {
-                rows += batch.Length;
-                batch.Dispose();
-            }
-        }
-        return rows;
     }
 
     public void Dispose()

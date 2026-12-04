@@ -26,13 +26,32 @@ internal static class IcebergWrite
 {
     // ---- Arrow -> Iceberg (CREATE TABLE) ----
 
-    public static IceSchema ToIcebergSchema(ArrowSchema arrow)
+    public static IceSchema ToIcebergSchema(ArrowSchema arrow, IReadOnlyList<string>? identifierFields = null)
     {
         int next = 1;
         // Top-level ids first (1..n), as Iceberg Java assigns them; nested ids after.
         var ids = arrow.FieldsList.Select(_ => next++).ToList();
-        var fields = arrow.FieldsList.Select((f, i) => new NestedField(ids[i], f.Name, ToIcebergType(f, ref next), !f.IsNullable)).ToList();
-        return new IceSchema(0, fields);
+        var keys = new HashSet<string>(identifierFields ?? System.Array.Empty<string>(), StringComparer.Ordinal);
+        foreach (var name in keys.Where(k => !arrow.FieldsList.Any(f => f.Name == k)))
+        {
+            throw new ArgumentException($"ewiceberg: identifier field '{name}' is not a column of the table");
+        }
+        // An identifier field is required (the spec's rule; a PRIMARY KEY is NOT NULL anyway).
+        var fields = arrow.FieldsList.Select((f, i) => new NestedField(ids[i], f.Name, ToIcebergType(f, ref next),
+                                                                       !f.IsNullable || keys.Contains(f.Name))).ToList();
+        var identifierIds = new List<int>();
+        foreach (var field in fields.Where(f => keys.Contains(f.Name)))
+        {
+            // The spec: a primitive, not float or double (equality of those is not a row's identity).
+            if (field.Type is not PrimitiveType || field.Type is FloatType or DoubleType)
+            {
+                throw new ArgumentException(
+                    $"ewiceberg: column '{field.Name}' ({field.Type}) cannot be an identifier field: Iceberg takes a " +
+                    "primitive that is not float or double");
+            }
+            identifierIds.Add(field.Id);
+        }
+        return new IceSchema(0, fields, identifierIds.Count == 0 ? null : identifierIds);
     }
 
     private static IcebergType ToIcebergType(Field field, ref int next)

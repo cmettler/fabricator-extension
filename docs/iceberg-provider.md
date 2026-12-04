@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -247,11 +247,45 @@ another group). After every statement the table equals a local DuckDB table that
 engineered-wood wrote; every reported count is DuckDB's; in v3 every surviving row keeps its `_row_id`.
 **No engineered-wood defect.** Control: our whole-file count replaced by 0 fails at the first DELETE (0 instead of 100).
 
-**Not handed over, so refused** (the rowid path, and an Iceberg table offers no row identity): a predicate or SET value
+**Not handed over, so refused** (the rowid path; since §0e only on a table WITHOUT identifier fields, which has no row identity): a predicate or SET value
 the host does not render exactly, such as a function (`id % 2`, `upper(s)`) and, measured, a TIMESTAMP or TIMESTAMPTZ
 constant (the strict serializer keeps them out; DATE goes through). The refusal is the host's generic
 "requires a table with a primary key or unique index", which names the wrong cause for this table. Not built: MERGE
 (engineered-wood's branch), RETURNING, row identity from `_file` / `_pos` for the rest.
+
+## 0e. Identifier fields as the row identity: the rowid route (2026-12-04)
+
+Iceberg has no identity (auto-increment) column. Its primary key is the schema's **identifier fields**
+(`identifier-field-ids`): one or more columns that together identify a row, each required, primitive, not `float` or
+`double`, not inside a list or map, and **not enforced**. `ewiceberg` now reports them as the table's row identity
+(top-level ones; a table with one inside a struct keeps none). So what the host cannot hand over exactly (a function in
+the WHERE or a SET value, a TIMESTAMP constant, §0d) takes the host's rowid route: DuckDB evaluates the statement
+itself and hands over the key of every row to change and, for an UPDATE, its new values. `IcebergKeyDml` turns the keys
+into engineered-wood's filter (`key IN (...)`, an OR of ANDs for a compound key) and calls `DeleteAsync` /
+`UpdateAsync`: one snapshot, in the table's mode at its isolation level, as the predicate route. An UPDATE's values
+become one `CASE` per assigned column, rows with equal values sharing a branch (`CASE WHEN key IN (...) THEN v ...`);
+more than 1000 different values in one column is refused (that is MERGE, engineered-wood #1108).
+
+**Setting them.** `CREATE TABLE ... PRIMARY KEY (a, b)` writes them; a CREATE TABLE AS takes
+`WITH (identifier_fields = 'id')`; a table Spark gave `SET IDENTIFIER FIELDS` has them already.
+
+**⚠ Not enforced, so checked.** Two rows can share a key, and both would be changed although DuckDB selected one.
+Before any change the rows the keys name are counted in the current snapshot; more rows than keys and the statement is
+refused with nothing changed. What is left is the window between that count and the commit, in which another writer
+could add a row with a selected key.
+
+**Measured.** `test/verify_ewiceberg_dml.test` is 278 now (GENERATED as before). The four variants get
+`identifier_fields = 'id'` and three more statements by the rowid route (a DELETE with a function, an UPDATE with
+`upper()`, an UPDATE with a value per row in two columns), each compared with the local table through `ewiceberg` and
+DuckDB's extension. A table with a compound PRIMARY KEY (v3, merge-on-read updates): a function over both key columns,
+a DELETE on a timestamp range, an UPDATE of a TIMESTAMPTZ column. A duplicate key refused for a DELETE and an UPDATE,
+nothing changed. A table without identifier fields still refuses and is still served by the predicate route. Mutants:
+the duplicate check off fails at the duplicate DELETE; every CASE branch given the first group's value fails at the
+first per-row UPDATE.
+
+**Still refused:** an UPDATE storing a value into a TIMESTAMP (without zone) column: engineered-wood's documented limit
+(its evaluator has no cast to `timestamp_ntz`, and there is no zone-less timestamp literal); TIMESTAMPTZ works. Not
+built: identifier fields inside a struct, RETURNING, MERGE.
 
 ## 1. What engineered-wood has
 
