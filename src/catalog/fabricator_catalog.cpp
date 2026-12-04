@@ -266,6 +266,8 @@ void FabricatorCatalog::LoadCatalog(ClientContext &context) {
 		dml_returning_ = caps.dml_returning;
 		concurrent_merge_actions_ = caps.concurrent_merge_actions;
 		merge_single_commit_ = caps.merge_single_commit;
+		partition_transforms_ = caps.partition_transforms;
+		strict_defaults_ = caps.strict_defaults;
 		schema_by_name_ = caps.schema_by_name;
 		default_schema_ = caps.default_schema;
 		pushdown_boundary_ = caps.pushdown_boundary;
@@ -287,6 +289,8 @@ void FabricatorCatalog::LoadCatalog(ClientContext &context) {
 		dml_returning_ = false;
 		concurrent_merge_actions_ = false;
 		merge_single_commit_ = false;
+		partition_transforms_ = false;
+		strict_defaults_ = false;
 		schema_by_name_ = false;
 		default_schema_.clear();
 		pushdown_boundary_.clear();
@@ -685,9 +689,15 @@ PhysicalOperator &FabricatorCatalog::PlanCreateTableAs(ClientContext &context, P
 		info.column_types.push_back(col.Type());
 	}
 	info.replace = op.info->base->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT;
-	info.partition_columns = fabricator::PartitionColumnsArg(create_info.partition_keys); // native PARTITIONED BY
 	info.sort_columns = fabricator::PartitionColumnsArg(create_info.sort_keys);           // native SORTED BY (→ CLUSTER BY)
 	info.options_json = fabricator::TableOptionsArg(create_info.options);                 // WITH (key='value', ...)
+	if (partition_transforms_) {
+		// native PARTITIONED BY as terms, in the options (capability partition_transforms)
+		info.options_json =
+		    fabricator::WithPartitionTerms(info.options_json, create_info.options, create_info.partition_keys);
+	} else {
+		info.partition_columns = fabricator::PartitionColumnsArg(create_info.partition_keys); // native PARTITIONED BY
+	}
 	info.handle = handle_;
 	info.schema_entry = &op.schema.Cast<FabricatorSchemaEntry>();
 	info.parallel = FabricatorParallelWrite(context, &plan);

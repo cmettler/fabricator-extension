@@ -136,6 +136,20 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
     public IReadOnlyList<NdvEntry> ColumnNdv() => Array.Empty<NdvEntry>();
     public string? TableComment() => null;
 
+    // The write-defaults, as constants DuckDB puts in for VALUES (..., DEFAULT) (IcebergDefaults.DuckDbText).
+    public IReadOnlyDictionary<string, string>? ColumnDefaults()
+    {
+        Dictionary<string, string>? defaults = null;
+        foreach (var field in _schema.Fields)
+        {
+            if (IcebergDefaults.DuckDbText(field) is { } text)
+            {
+                (defaults ??= new Dictionary<string, string>(StringComparer.Ordinal))[field.Name] = text;
+            }
+        }
+        return defaults;
+    }
+
     // The snapshot summary's total-records (costing only).
     public long? ApproximateRowCount() =>
         _snapshot?.Summary is { } summary && summary.TryGetValue("total-records", out var total)

@@ -357,6 +357,80 @@ succeeds), every MATCHED clause given the first action's tag (the first comparis
 231 and the corpus 638 unchanged; the host change is a capability no shipped provider declares, and the hermetic tier on
 that build is unchanged (103/103, 13617). STILL NO EW DEFECT.
 
+## 0g. Column defaults, ALTER TABLE, partition transforms (2026-12-04)
+
+**Measured first** (the user asked how they stand). Engineered-wood reads both of Iceberg's defaults the way DuckDB's
+extension writes them: `CREATE TABLE ... DEFAULT` (initial- and write-default), `ADD COLUMN ... DEFAULT` (the rows
+already there read the initial-default), `SET DEFAULT` / `DROP DEFAULT` (write-default only). It also reads a table
+DuckDB repartitioned with writes from both engines before and after. The gaps were `ewiceberg`'s own:
+- An INSERT whose column list leaves a column out failed on every table ("the rows have no column"). The suites only
+  ever inserted whole rows.
+- `VALUES (..., DEFAULT)` stored NULL instead of the write-default. `ewiceberg` reported no defaults, so DuckDB's
+  binder put NULL in: **wrong values** on every table another engine wrote with defaults.
+- `CREATE TABLE ... DEFAULT` dropped the default without a word.
+- ALTER TABLE was refused entirely.
+- Transforms worked only through `WITH (partition_spec)`. The host refused them in PARTITIONED BY, with a message
+  about Delta.
+- Partition fields were named `id_bucket` and `s_trunc`, where Iceberg Java and DuckDB use `id_bucket_4` and
+  `s_trunc_2`.
+
+**Built** (user: "bau 1 bis 4").
+
+1. **Defaults** (`IcebergDefaults.cs`).
+   - `CREATE TABLE ... DEFAULT` becomes the write-default; in v3 it is the initial-default too, as DuckDB's extension
+     and Iceberg Java's `AddColumn` write them.
+   - A v2 table gets the write-default only. DuckDB's extension reads and applies that, although it refuses to create
+     one (spec, Java and engineered-wood all allow it).
+   - The literal is read per type: decimal scale and precision checked; timestamps to the nanosecond; BLOB in DuckDB's
+     `\xHH` form. A TIMESTAMPTZ must name its offset, because DuckDB would read it in the session's time zone, which
+     the provider does not know.
+   - The write-defaults are reported to DuckDB as constants (`ColumnDefaults`), so `VALUES (..., DEFAULT)` uses them.
+   - A column an INSERT leaves out gets its write-default from `ewiceberg` (`IcebergWrite.Conform`), else NULL; a
+     required column with neither is refused. INSERT ... RETURNING and a MERGE INTO's INSERT conform the same way.
+2. **ALTER TABLE** (`IcebergAlter.cs`), through engineered-wood's `SchemaUpdate`, `PartitionSpecUpdate` and
+   `PropertiesUpdate`. Each statement is one metadata commit with retries; no data file is rewritten.
+   - ADD COLUMN, with or without DEFAULT. A DEFAULT is the initial- and the write-default and needs v3: refused on v2,
+     with what to do instead.
+   - SET / DROP DEFAULT change the write-default only; the initial-default stays.
+   - DROP COLUMN and RENAME COLUMN, with IF [NOT] EXISTS.
+   - Type promotion. A change that is not one is refused with Iceberg Java's message.
+   - DROP NOT NULL; RENAME TO.
+   - `SET (format_version = '3')` is an upgrade.
+   - `SET (identifier_fields = 'id')` gives the table its row identity, so the rowid route (§0e) works on a table
+     created without one.
+   - SET / RESET of Iceberg properties (with a dot); unknown option names are refused.
+   - Refused: SET NOT NULL (Iceberg Java refuses it), a change of a field inside a struct (`SchemaUpdate` names
+     top-level columns), SORTED BY, comments.
+   - SET PARTITIONED BY replaces the default spec. Fields not listed are removed; new ones are added with Java's
+     names; fields that stay keep their place, so `(b, a)` over `(a, b)` changes nothing. The same list again commits
+     nothing; RESET PARTITIONED BY makes an unpartitioned spec. Data files keep the spec they were written with.
+3. **Host** (capabilities, which no shipped provider declares; `ewiceberg` declares both):
+   - `partition_transforms`: a native PARTITIONED BY reaches the provider as terms, a column as a quoted identifier
+     and a transform as `bucket(4, "id")`. For CREATE TABLE [AS] they go in the options JSON as `partitioned_by`, with
+     no partition columns; for SET PARTITIONED BY, in the alter doc's `columns`. For the other providers nothing
+     changes, except that their refusal no longer names Delta.
+   - `strict_defaults`: a CREATE TABLE DEFAULT that is not a constant is refused rather than left out. Leaving it out
+     stays the general rule, for SQL Server, where the server applies its own.
+   - `ewiceberg`'s CREATE TABLE also refuses an unknown option now; a typo such as `fromat_version` used to be
+     ignored.
+4. **Suite** `test/verify_ewiceberg_ddl.test` (377 assertions, gated like the others; run twice in a row, green both
+   times).
+   - What is stored comes from the REST catalog's metadata: initial- and write-default per field, the partition
+     specs, the format version, the identifier field ids.
+   - What the rows hold is read through `ewiceberg` and through DuckDB's extension, with tables and ALTERs made from
+     both sides.
+   - ⚠ The metadata must come from the catalog, not the bucket. A DROP leaves the earlier table's metadata.json files
+     behind, and their versions can be higher: the first draft read the newest file and failed on its second run.
+   - ⚠ DuckDB's extension listed a column renamed through `ewiceberg` under its old name in `duckdb_columns()` for the
+     rest of the session, while its reads bound the new name.
+   - Mutants, each caught: the write-defaults not reported (`VALUES (..., DEFAULT)` NULL again), a left-out column given NULL instead of its write-default, no initial-default on CREATE (the metadata check), `partition_transforms` off (a CREATE ... PARTITIONED BY a transform refused), `strict_defaults` off (`DEFAULT now()` dropped without a word, as before), ADD COLUMN without its default, SET PARTITIONED BY keeping the old fields. `verify_ewiceberg` 231, `verify_ewiceberg_dml` 777 and the corpus 638 are
+     unchanged; the hermetic tier on the host build 103/103 - 13617, identical to the floor (fx-v2-pick at this host build, its payload the release line's).
+
+**Not reachable from DuckDB:** engineered-wood #1121 (MERGE with schema evolution). DuckDB has no
+`MERGE WITH SCHEMA EVOLUTION` (measured: a parser error), so no statement asks for `MergeOptions.MergeSchema`.
+
+STILL NO EW DEFECT.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:

@@ -198,7 +198,9 @@ typedef struct FabricatorVTable {
 	// the managed provider settings store (see docs/settings-architecture.md), not passed here.
 	// `partition_columns` (nullable): comma-separated column names from a native CREATE TABLE ... PARTITIONED BY
 	// clause (empty/NULL => none). Providers that don't partition (SQL Server / DAX) ignore it; the Delta provider
-	// records them as the table's partition columns (data files then laid out by partition on write).
+	// records them as the table's partition columns (data files then laid out by partition on write). A provider
+	// with the capability `partition_transforms` gets NO partition columns: its PARTITIONED BY arrives as terms in
+	// `options_json` under `partitioned_by` (`bucket(4, "id"), day("ts"), "s"`; same for begin_bulk).
 	// `sort_columns` (nullable): comma-separated column names from a native CREATE TABLE ... SORTED BY clause. The
 	// SQL Server provider maps them to a Fabric Warehouse / Synapse WITH (CLUSTER BY (cols)) layout (ignored on box
 	// SQL Server and by the Delta / DAX providers).

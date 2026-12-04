@@ -285,8 +285,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
             var resolver = Register(table.Metadata.Location);
-            var target = EngineeredWood.Iceberg.Data.IcebergArrowSchema.ToArrowSchema(table.Metadata.Schemas
-                .First(s => s.SchemaId == table.Metadata.CurrentSchemaId));
+            var target = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
             long rows = 0;
             async IAsyncEnumerable<RecordBatch> Counted()
             {
@@ -313,16 +312,39 @@ internal sealed class IcebergCatalog : IProviderCatalog
         }
     }
 
+    // The options a CREATE TABLE takes: Iceberg table properties as they are spelled (with a dot: write.*, commit.*), and
+    // these. partitioned_by is the host's: a native PARTITIONED BY for a provider that takes transforms
+    // (capability partition_transforms).
+    private static readonly HashSet<string> CreateOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "format_version", "partition_spec", "partitioned_by", "identifier_fields",
+    };
+
     private void Create(TableIdentifier id, ArrowSchema columns, IReadOnlyList<string>? partitionColumns, string? optionsJson,
-                        IReadOnlyList<string>? identifierFields = null)
+                        IReadOnlyList<string>? identifierFields = null, string? defaults = null)
     {
         var options = ReadOptions(optionsJson);
+        foreach (var key in options.Keys.Where(k => !k.Contains('.') && !CreateOptions.Contains(k)))
+        {
+            throw new ArgumentException(
+                $"ewiceberg: unknown table option '{key}' (format_version, partition_spec, identifier_fields, or an " +
+                "Iceberg table property with a dot, such as write.delete.mode)");
+        }
+        if (Get(options, "partitioned_by") is not null && Get(options, "partition_spec") is not null)
+        {
+            throw new ArgumentException("ewiceberg: both PARTITIONED BY and WITH (partition_spec = ...): give one");
+        }
+        int formatVersion = Get(options, "format_version") is { } fv
+            ? int.Parse(fv, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture)
+            : TableMetadata.DefaultFormatVersion;
         // the identifier fields: the PRIMARY KEY, or for a CREATE TABLE AS the identifier_fields option
         identifierFields ??= Get(options, "identifier_fields") is { } named
             ? named.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             : null;
-        var schema = IcebergWrite.ToIcebergSchema(columns, identifierFields);
-        var spec = IcebergWrite.ToSpec(schema, partitionColumns, Get(options, "partition_spec"));
+        var schema = IcebergWrite.ToIcebergSchema(columns, identifierFields, IcebergDefaults.ParseCreateDefaults(defaults),
+                                                  formatVersion);
+        var spec = IcebergWrite.ToSpec(schema, partitionColumns,
+                                       Get(options, "partitioned_by") ?? Get(options, "partition_spec"));
         var properties = new Dictionary<string, string>(StringComparer.Ordinal);
         if (Get(options, "format_version") is { } version)
         {
@@ -376,7 +398,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
 
     // RETURNING (ABI v98; the capability below). DELETE / UPDATE take the rowid route, so they need identifier fields.
     // merge_single_commit: the host marks a MERGE INTO with two or more writing actions buffered (see BeginTransaction).
-    public string CapabilitiesJson => "{\"dml_returning\":true,\"merge_single_commit\":true}";
+    // partition_transforms: PARTITIONED BY / SET PARTITIONED BY arrive as terms (bucket(4, "id")); strict_defaults:
+    // a CREATE TABLE DEFAULT that is not a constant is refused by the host, not left out (Iceberg stores constants).
+    public string CapabilitiesJson =>
+        "{\"dml_returning\":true,\"merge_single_commit\":true,\"partition_transforms\":true,\"strict_defaults\":true}";
 
     public IArrowArrayStream ExecuteDeleteReturning(IReadOnlyList<string> schemaPath, string tableName,
                                                     IArrowArrayStream keys)
@@ -421,11 +446,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
             var resolver = table.Resolver ?? Register(table.Metadata.Location);
             var schema = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
-            var target = EngineeredWood.Iceberg.Data.IcebergArrowSchema.ToArrowSchema(schema);
             var outSchema = IcebergKeyDml.HostSchema(schema);
             async IAsyncEnumerable<RecordBatch> Kept()
             {
-                await foreach (var b in IcebergWrite.Conform(rows, target).ConfigureAwait(false))
+                await foreach (var b in IcebergWrite.Conform(rows, schema).ConfigureAwait(false))
                 {
                     var all = Enumerable.Range(0, b.Length).ToArray();
                     appended.Add(new RecordBatch(outSchema,
@@ -478,7 +502,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
             : primaryKey.Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(i => columns.FieldsList[int.Parse(i, System.Globalization.CultureInfo.InvariantCulture)].Name)
                 .ToList();
-        Create(id, columns, partitionColumns, optionsJson, keyNames);
+        Create(id, columns, partitionColumns, optionsJson, keyNames, defaults);
     }
 
     public void DropTable(string schemaName, string tableName, bool ifExists)
@@ -511,8 +535,9 @@ internal sealed class IcebergCatalog : IProviderCatalog
         _catalog.DropNamespaceAsync(ns).GetAwaiter().GetResult();
     }
 
+    // ALTER TABLE through engineered-wood's SchemaUpdate, PartitionSpecUpdate and PropertiesUpdate (IcebergAlter).
     public void AlterTable(AlterTableSpec spec, string schemaName, string tableName, Field? column) =>
-        throw NotYet("ALTER TABLE");
+        IcebergAlter.Apply(_catalog, Id(schemaName, tableName), spec, column);
 
     // Transactions: each statement reads the current snapshot (or its AT) and each write commits by itself, with ONE
     // exception: a MERGE INTO with two or more writing actions in an autocommit statement. The host marks it buffered

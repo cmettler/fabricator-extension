@@ -92,6 +92,16 @@ struct FabricatorCapabilities {
 	//! buffered, so the host marks it for every MERGE INTO with two or more writing actions and no RETURNING (not only
 	//! where a virtual rowid needs it). ewiceberg reports it: the actions become one engineered-wood MergeAsync.
 	bool merge_single_commit = false;
+	//! The provider partitions by transforms (Iceberg: bucket, truncate, year/month/day/hour, identity, void), so the
+	//! host hands it a native PARTITIONED BY as TERMS rather than refusing anything but a plain column: CREATE TABLE
+	//! [AS] puts them in the options JSON as `partitioned_by` (and no partition_columns), SET PARTITIONED BY as the
+	//! `columns` of the alter doc. A term is a column as a double-quoted identifier, or name(args) with each argument
+	//! an integer or a quoted column (fabricator_partition_util.hpp, PartitionTermText). ewiceberg reports it.
+	bool partition_transforms = false;
+	//! The provider stores every column DEFAULT it is given, and stores constants only, so a CREATE TABLE DEFAULT that
+	//! is not a constant is REFUSED by the host rather than left out of the defaults arg (the general rule, which
+	//! leaves a server to apply its own). ewiceberg reports it (an Iceberg default is a single value).
+	bool strict_defaults = false;
 	//! The provider reads files through a filesystem DuckDB 2.0's ExternalFileCache does not treat as remote
 	//! (it caches only its own fixed prefix list), so the host turns on the GLOBAL `cache_local_files` and raises
 	//! the cache's block size for such files to the remote one at ATTACH, each unless the user set it

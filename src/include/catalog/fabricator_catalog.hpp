@@ -107,6 +107,14 @@ public:
 	bool MergeSingleCommit() const {
 		return merge_single_commit_;
 	}
+	//! Capability `partition_transforms` (see FabricatorCapabilities).
+	bool PartitionTransforms() const {
+		return partition_transforms_;
+	}
+	//! Capability `strict_defaults` (see FabricatorCapabilities).
+	bool StrictDefaults() const {
+		return strict_defaults_;
+	}
 	//! Whether a table entry may reuse its first bind-time describe (capability `bind_schema_cacheable`).
 	bool BindSchemaCacheable() const {
 		return bind_schema_cacheable_;
@@ -283,6 +291,8 @@ private:
 	bool dml_returning_ = false;
 	bool concurrent_merge_actions_ = false;
 	bool merge_single_commit_ = false;
+	bool partition_transforms_ = false;
+	bool strict_defaults_ = false;
 	//! Capability `schema_by_name`: a schema discovery did not return is asked for by name (ABI v100).
 	bool schema_by_name_ = false;
 	bool supports_nested_schemas_ = false;

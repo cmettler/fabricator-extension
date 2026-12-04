@@ -23,6 +23,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 
 #include <string>
@@ -43,8 +44,8 @@ inline std::string PartitionColumnsArg(
 		}
 		if (k->GetExpressionType() != duckdb::ExpressionType::COLUMN_REF) {
 			throw duckdb::NotImplementedException(
-			    "fabricator: PARTITIONED BY accepts plain column names only, not \"%s\". Delta partitions by a "
-			    "column's value; to partition by a derived value, compute it as a column (e.g. year(ts) AS ts_year "
+			    "fabricator: PARTITIONED BY accepts plain column names only, not \"%s\": this catalog partitions by "
+			    "a column's value. To partition by a derived value, compute it as a column (e.g. year(ts) AS ts_year "
 			    "in the SELECT) and partition by that, or cluster with SORTED BY",
 			    k->ToString());
 		}
@@ -58,6 +59,91 @@ inline std::string PartitionColumnsArg(
 		out += col;
 	}
 	return out;
+}
+
+// A column name as a double-quoted identifier ("" for a quote), the spelling of a column in a partition term.
+inline std::string QuotedPartitionColumn(const std::string &name) {
+	std::string out = "\"";
+	for (char c : name) {
+		out += c;
+		if (c == '"') {
+			out += '"';
+		}
+	}
+	return out + "\"";
+}
+
+// ONE PARTITIONED BY key as a term, for a provider that partitions by transforms (capability partition_transforms):
+// a column as a quoted identifier, a transform as name(args) with each argument an integer constant or a quoted
+// column — `bucket(4, "id")`, `day("ts")`, `"s"`. The provider knows the transforms; the host only spells them.
+inline std::string PartitionTermText(const duckdb::ParsedExpression &key) {
+	if (key.GetExpressionType() == duckdb::ExpressionType::COLUMN_REF) {
+		return QuotedPartitionColumn(
+		    key.Cast<duckdb::ColumnRefExpression>().GetColumnName().GetIdentifierName());
+	}
+	if (key.GetExpressionType() == duckdb::ExpressionType::FUNCTION) {
+		auto &fn = key.Cast<duckdb::FunctionExpression>();
+		std::string out = fn.FunctionName().GetIdentifierName() + "(";
+		bool first = true;
+		for (auto &arg : fn.GetArguments()) {
+			const duckdb::ParsedExpression &e = arg.GetExpression();
+			if (!first) {
+				out += ", ";
+			}
+			first = false;
+			if (e.GetExpressionType() == duckdb::ExpressionType::COLUMN_REF) {
+				out += QuotedPartitionColumn(e.Cast<duckdb::ColumnRefExpression>().GetColumnName().GetIdentifierName());
+				continue;
+			}
+			if (e.GetExpressionType() == duckdb::ExpressionType::VALUE_CONSTANT) {
+				auto &text = e.Cast<duckdb::ConstantExpression>().GetLiteral().text;
+				bool digits = !text.empty();
+				for (char c : text) {
+					digits = digits && c >= '0' && c <= '9';
+				}
+				if (digits) {
+					out += text;
+					continue;
+				}
+			}
+			throw duckdb::NotImplementedException(
+			    "fabricator: a PARTITIONED BY transform takes a column and integer constants, not \"%s\"",
+			    key.ToString());
+		}
+		return out + ")";
+	}
+	throw duckdb::NotImplementedException(
+	    "fabricator: PARTITIONED BY takes a column or a transform of one (bucket(4, id), day(ts), ...), not \"%s\"",
+	    key.ToString());
+}
+
+// The options JSON of a CREATE TABLE [AS] with the PARTITIONED BY terms added as `partitioned_by` (", "-joined), for
+// a provider that partitions by transforms. A user's own `partitioned_by` option is refused: the key is the host's.
+inline std::string WithPartitionTerms(
+    const std::string &options_json,
+    const duckdb::case_insensitive_map_t<duckdb::unique_ptr<duckdb::ParsedExpression>> &options,
+    const duckdb::vector<duckdb::unique_ptr<duckdb::ParsedExpression>> &keys) {
+	if (options.count("partitioned_by")) {
+		throw duckdb::BinderException("table option \"partitioned_by\" is reserved: use PARTITIONED BY (...)");
+	}
+	std::string terms;
+	for (auto &k : keys) {
+		if (!k) {
+			continue;
+		}
+		if (!terms.empty()) {
+			terms += ", ";
+		}
+		terms += PartitionTermText(*k);
+	}
+	if (terms.empty()) {
+		return options_json;
+	}
+	std::string entry = "\"partitioned_by\":\"" + fabricator::JsonEscaped(terms) + "\"";
+	if (options_json.empty()) {
+		return "{" + entry + "}";
+	}
+	return options_json.substr(0, options_json.size() - 1) + "," + entry + "}";
 }
 
 // Minimal JSON string escape for the WITH-options JSON (keys/values are option names + constant text).

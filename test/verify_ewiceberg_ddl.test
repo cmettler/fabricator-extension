@@ -1,0 +1,652 @@
+# name: test/verify_ewiceberg_ddl.test
+# description: EXPERIMENT (docs/iceberg-provider.md §0g): column defaults, ALTER TABLE and partition transforms through
+#              `ewiceberg`, i.e. engineered-wood's SchemaUpdate, PartitionSpecUpdate and PropertiesUpdate. What is
+#              stored is read from the table's metadata.json (initial-default and write-default per field, the
+#              partition specs), what the rows hold through ewiceberg AND through DuckDB's own iceberg extension, both
+#              ways (tables and ALTERs from either side). Needs what verify_ewiceberg.test needs (the iceberg rig, an
+#              -IncludeIceberg payload, network for DuckDB's extensions, FABRICATOR_EWICEBERG=1). Re-runnable: tables
+#              are dropped first.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require httpfs
+
+require icu
+
+require json
+
+require-env FABRICATOR_EWICEBERG
+
+# the test runner gives each run an empty home, so the extensions are installed here (from the network)
+statement ok
+INSTALL avro FROM core;
+
+statement ok
+INSTALL iceberg FROM core;
+
+statement ok
+LOAD iceberg;
+
+statement ok
+CREATE SECRET ice9100 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123', REGION 'us-east-1', ENDPOINT 'localhost:9100', URL_STYLE 'path', USE_SSL false, SCOPE 's3://warehouse');
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.ewdml;
+
+statement ok
+ATTACH 'warehouse' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'http://localhost:8181');
+
+statement ok
+SET TimeZone = 'UTC';
+
+# The table's current metadata, as the REST catalog loads it (not the newest metadata.json in the bucket: a DROP
+# leaves an earlier table's files behind, and their versions can be higher).
+statement ok
+CREATE MACRO ice_meta(t) AS TABLE SELECT json->'$.metadata' AS json FROM read_json_objects('http://localhost:8181/v1/namespaces/ewdml/tables/' || t);
+
+# The fields of the current schema, with their defaults as stored.
+statement ok
+CREATE MACRO ice_fields(t) AS TABLE WITH s AS (SELECT unnest(json_extract(json, '$.schemas[*]')) AS s, json->>'$."current-schema-id"' AS cur FROM ice_meta(t)) SELECT (f->>'id')::INT AS id, f->>'name' AS name, f->>'type' AS type, f->>'required' AS required, f->>'initial-default' AS initial_default, f->>'write-default' AS write_default FROM (SELECT unnest(json_extract(s, '$.fields[*]')) AS f FROM s WHERE s->>'$."schema-id"' = cur);
+
+# The partition specs, the default marked.
+statement ok
+CREATE MACRO ice_specs(t) AS TABLE WITH s AS (SELECT unnest(json_extract(json, '$."partition-specs"[*]')) AS s, json->>'$."default-spec-id"' AS d FROM ice_meta(t)) SELECT (s->>'$."spec-id"')::INT AS spec_id, (s->>'$."spec-id"' = d)::VARCHAR AS is_default, array_to_string(json_extract_string(s, '$.fields[*].name'), ', ') AS names, array_to_string(json_extract_string(s, '$.fields[*].transform'), ', ') AS transforms FROM s;
+
+# Format version, identifier field ids, one property.
+statement ok
+CREATE MACRO ice_table(t) AS TABLE WITH s AS (SELECT unnest(json_extract(json, '$.schemas[*]')) AS s, json->>'$."current-schema-id"' AS cur, json FROM ice_meta(t)) SELECT (json->>'$."format-version"')::INT AS format_version, json_extract_string(s, '$."identifier-field-ids"[*]') AS identifier_ids, json->>'$.properties."write.delete.mode"' AS delete_mode FROM s WHERE s->>'$."schema-id"' = cur;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_def;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_def2;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_bad;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_plain;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_key;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_duck;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_alt;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_up;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_up2;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_part;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_ctas;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_pice;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewdml.ddl_merge;
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. CREATE TABLE ... DEFAULT: each default becomes the field's write-default, in v3 its initial-default too
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_def (id INTEGER, v INTEGER DEFAULT 7, n BIGINT DEFAULT -3, s VARCHAR DEFAULT 'it''s', d DATE DEFAULT DATE '2026-01-02', ts TIMESTAMP DEFAULT TIMESTAMP '2026-01-02 03:04:05.123456', tz TIMESTAMPTZ DEFAULT '2026-01-02 03:04:05+02', m DECIMAL(10,2) DEFAULT 1.5, b BOOLEAN DEFAULT true, bl BLOB DEFAULT '\xAB\x01z'::BLOB, dbl DOUBLE DEFAULT 2.25) WITH (format_version = '3');
+
+query ITTT
+SELECT id, name, initial_default, write_default FROM ice_fields('ddl_def') ORDER BY id;
+----
+1	id	NULL	NULL
+2	v	7	7
+3	n	-3	-3
+4	s	it's	it's
+5	d	2026-01-02	2026-01-02
+6	ts	2026-01-02T03:04:05.123456	2026-01-02T03:04:05.123456
+7	tz	2026-01-02T01:04:05+00:00	2026-01-02T01:04:05+00:00
+8	m	1.50	1.50
+9	b	true	true
+10	bl	AB017A	AB017A
+11	dbl	2.25	2.25
+
+# An INSERT that leaves the columns out, one that says DEFAULT, and one through DuckDB's extension: the same row
+statement ok
+INSERT INTO ew.ewdml.ddl_def (id) VALUES (1);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_def VALUES (2, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT);
+
+statement ok
+INSERT INTO ice.ewdml.ddl_def (id) VALUES (3);
+
+query IIITTTTTTTR
+SELECT * FROM ew.ewdml.ddl_def ORDER BY id;
+----
+1	7	-3	it's	2026-01-02	2026-01-02 03:04:05.123456	2026-01-02 01:04:05+00	1.50	true	\xAB\x01z	2.25
+2	7	-3	it's	2026-01-02	2026-01-02 03:04:05.123456	2026-01-02 01:04:05+00	1.50	true	\xAB\x01z	2.25
+3	7	-3	it's	2026-01-02	2026-01-02 03:04:05.123456	2026-01-02 01:04:05+00	1.50	true	\xAB\x01z	2.25
+
+query II
+SELECT (SELECT count(*) FROM (FROM ew.ewdml.ddl_def EXCEPT ALL FROM ice.ewdml.ddl_def)), (SELECT count(*) FROM (FROM ice.ewdml.ddl_def EXCEPT ALL FROM ew.ewdml.ddl_def));
+----
+0	0
+
+# Format version 2 takes a write-default only (a non-null initial-default is a v3 thing); DuckDB's extension reads it
+statement ok
+CREATE TABLE ew.ewdml.ddl_def2 (id INTEGER, v INTEGER DEFAULT 7);
+
+query ITT
+SELECT id, initial_default, write_default FROM ice_fields('ddl_def2') ORDER BY id;
+----
+1	NULL	NULL
+2	NULL	7
+
+statement ok
+INSERT INTO ew.ewdml.ddl_def2 (id) VALUES (1);
+
+statement ok
+INSERT INTO ice.ewdml.ddl_def2 (id) VALUES (2);
+
+query II
+SELECT * FROM ice.ewdml.ddl_def2 ORDER BY id;
+----
+1	7
+2	7
+
+# Refused, nothing created: a default that is not a constant (the host refuses it for this catalog instead of
+# leaving it out), a TIMESTAMPTZ without its offset, more decimal places than the scale
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER, t TIMESTAMP DEFAULT now());
+----
+is not a constant
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER, t TIMESTAMPTZ DEFAULT '2026-01-02 03:04:05');
+----
+names no offset
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER, m DECIMAL(4,1) DEFAULT 1.25);
+----
+more decimal places
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'ice' AND table_name = 'ddl_bad';
+----
+0
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. INSERT with a column list: a column left out is NULL without a default, and a required one is refused
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_plain (id INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_plain (id) VALUES (1);
+
+query II
+SELECT * FROM ice.ewdml.ddl_plain;
+----
+1	NULL
+
+statement ok
+CREATE TABLE ew.ewdml.ddl_key (id INTEGER PRIMARY KEY, w INTEGER) WITH (format_version = '3');
+
+statement error
+INSERT INTO ew.ewdml.ddl_key (w) VALUES (1);
+----
+is required and has no default
+
+# A table DuckDB's extension created with a default: VALUES (..., DEFAULT) through ewiceberg is that default (it
+# stored NULL before ewiceberg reported the write-defaults to DuckDB)
+statement ok
+CREATE TABLE ice.ewdml.ddl_duck (id INTEGER, v INTEGER DEFAULT 7) WITH ('format-version' = '3');
+
+statement ok
+INSERT INTO ew.ewdml.ddl_duck VALUES (1, DEFAULT);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_duck (id) VALUES (2);
+
+statement ok
+INSERT INTO ice.ewdml.ddl_duck (id) VALUES (3);
+
+query II
+SELECT * FROM ice.ewdml.ddl_duck ORDER BY id;
+----
+1	7
+2	7
+3	7
+
+# DuckDB's extension adds a column with a default: the old rows read it (its initial-default) through ewiceberg too
+statement ok
+ALTER TABLE ice.ewdml.ddl_duck ADD COLUMN w INTEGER DEFAULT 5;
+
+statement ok
+SELECT fabricator_refresh_cache('ew');
+
+query III
+SELECT * FROM ew.ewdml.ddl_duck ORDER BY id;
+----
+1	7	5
+2	7	5
+3	7	5
+
+query I
+SELECT count(*) FROM ew.ewdml.ddl_duck WHERE w = 5;
+----
+3
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. ALTER TABLE through ewiceberg: columns and defaults (engineered-wood's SchemaUpdate)
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_alt (id INTEGER, v INTEGER) WITH (format_version = '3');
+
+statement ok
+INSERT INTO ew.ewdml.ddl_alt VALUES (1, 10), (2, 20);
+
+# ADD COLUMN ... DEFAULT: initial-default (the rows already there) and write-default
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ADD COLUMN w INTEGER DEFAULT 5;
+
+query TTT
+SELECT name, initial_default, write_default FROM ice_fields('ddl_alt') WHERE name = 'w';
+----
+w	5	5
+
+query III
+SELECT * FROM ice.ewdml.ddl_alt ORDER BY id;
+----
+1	10	5
+2	20	5
+
+# SET DEFAULT changes the write-default only; DuckDB's VALUES (..., DEFAULT) sees the new one
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ALTER COLUMN w SET DEFAULT 6;
+
+statement ok
+INSERT INTO ew.ewdml.ddl_alt (id, v) VALUES (3, 30);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_alt VALUES (4, 40, DEFAULT);
+
+# DROP DEFAULT: new rows NULL, the old rows keep the initial-default
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ALTER COLUMN w DROP DEFAULT;
+
+statement ok
+INSERT INTO ew.ewdml.ddl_alt (id, v) VALUES (5, 50);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_alt VALUES (6, 60, DEFAULT);
+
+query TTT
+SELECT name, initial_default, write_default FROM ice_fields('ddl_alt') WHERE name = 'w';
+----
+w	5	NULL
+
+query III
+SELECT * FROM ew.ewdml.ddl_alt ORDER BY id;
+----
+1	10	5
+2	20	5
+3	30	6
+4	40	6
+5	50	NULL
+6	60	NULL
+
+query II
+SELECT (SELECT count(*) FROM (FROM ew.ewdml.ddl_alt EXCEPT ALL FROM ice.ewdml.ddl_alt)), (SELECT count(*) FROM (FROM ice.ewdml.ddl_alt EXCEPT ALL FROM ew.ewdml.ddl_alt));
+----
+0	0
+
+# IF NOT EXISTS / IF EXISTS, rename, type promotion, drop; refused: a type change that is no promotion, SET NOT NULL
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ADD COLUMN IF NOT EXISTS w INTEGER;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt RENAME COLUMN v TO v2;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ALTER COLUMN v2 TYPE BIGINT;
+
+statement error
+ALTER TABLE ew.ewdml.ddl_alt ALTER COLUMN v2 TYPE VARCHAR;
+----
+Cannot change column type
+
+statement error
+ALTER TABLE ew.ewdml.ddl_alt ALTER COLUMN w SET NOT NULL;
+----
+SET NOT NULL is not supported
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt ADD COLUMN gone VARCHAR;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt DROP COLUMN gone;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_alt DROP COLUMN IF EXISTS gone;
+
+query TTT
+SELECT name, type, initial_default FROM ice_fields('ddl_alt') ORDER BY id;
+----
+id	int	NULL
+v2	long	NULL
+w	int	5
+
+# DuckDB's extension, by the new names and types
+query IIIT
+SELECT id, v2, w, typeof(v2) FROM ice.ewdml.ddl_alt ORDER BY id;
+----
+1	10	5	BIGINT
+2	20	5	BIGINT
+3	30	6	BIGINT
+4	40	6	BIGINT
+5	50	NULL	BIGINT
+6	60	NULL	BIGINT
+
+query III
+SELECT * FROM ew.ewdml.ddl_alt ORDER BY id;
+----
+1	10	5
+2	20	5
+3	30	6
+4	40	6
+5	50	NULL
+6	60	NULL
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. v2 -> v3, table properties, identifier fields, RENAME (PropertiesUpdate, SchemaUpdate)
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_up (id INTEGER NOT NULL, v INTEGER);
+
+statement ok
+INSERT INTO ew.ewdml.ddl_up VALUES (1, 10);
+
+# a default for the rows already there needs v3
+statement error
+ALTER TABLE ew.ewdml.ddl_up ADD COLUMN w INTEGER DEFAULT 5;
+----
+needs format version 3
+
+# no identifier fields yet: an UPDATE that only the rowid route can do is refused
+statement error
+UPDATE ew.ewdml.ddl_up SET v = length(CAST(v AS VARCHAR)) + 9 WHERE id = 1;
+----
+primary key
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_up SET (format_version = '3', "write.delete.mode" = 'merge-on-read');
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_up ADD COLUMN w INTEGER DEFAULT 5;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_up SET (identifier_fields = 'id');
+
+query ITT
+FROM ice_table('ddl_up');
+----
+3	[1]	merge-on-read
+
+statement ok
+UPDATE ew.ewdml.ddl_up SET v = length(CAST(v AS VARCHAR)) + 9 WHERE id = 1;
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_up RESET ("write.delete.mode");
+
+query ITT
+FROM ice_table('ddl_up');
+----
+3	[1]	NULL
+
+statement error
+ALTER TABLE ew.ewdml.ddl_up SET (bogus = '1');
+----
+unknown table option 'bogus'
+
+statement error
+ALTER TABLE ew.ewdml.ddl_up RESET (format_version);
+----
+cannot be reset
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_up RENAME TO ddl_up2;
+
+query III
+SELECT * FROM ice.ewdml.ddl_up2;
+----
+1	11	5
+
+query III
+SELECT * FROM ew.ewdml.ddl_up2;
+----
+1	11	5
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. Partition transforms: PARTITIONED BY and SET PARTITIONED BY (PartitionSpecUpdate), Iceberg Java's field names
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_part (id INTEGER, ts TIMESTAMP, s VARCHAR, "My Col" INTEGER) PARTITIONED BY (bucket(4, id), day(ts), truncate(2, s), "My Col");
+
+query ITTT
+FROM ice_specs('ddl_part') ORDER BY spec_id;
+----
+0	true	id_bucket_4, ts_day, s_trunc_2, My Col	bucket[4], day, truncate[2], identity
+
+statement ok
+INSERT INTO ew.ewdml.ddl_part SELECT i, TIMESTAMP '2026-01-01' + INTERVAL (i) HOUR, 's' || i, i % 3 FROM range(0, 300) r(i);
+
+# a new default spec; the old files keep theirs
+statement ok
+ALTER TABLE ew.ewdml.ddl_part SET PARTITIONED BY (month(ts), "s");
+
+query ITTT
+FROM ice_specs('ddl_part') ORDER BY spec_id;
+----
+0	false	id_bucket_4, ts_day, s_trunc_2, My Col	bucket[4], day, truncate[2], identity
+1	true	ts_month, s	month, identity
+
+statement ok
+INSERT INTO ew.ewdml.ddl_part SELECT i, TIMESTAMP '2026-01-01' + INTERVAL (i) HOUR, 's' || i, i % 3 FROM range(300, 600) r(i);
+
+statement ok
+INSERT INTO ice.ewdml.ddl_part SELECT i, TIMESTAMP '2026-01-01' + INTERVAL (i) HOUR, 's' || i, i % 3 FROM range(600, 900) r(i);
+
+# the files of both specs, from both engines, through both readers
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_part;
+----
+900	404550
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_part;
+----
+900	404550
+
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_part WHERE id = 650;
+----
+1	650
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_part WHERE id = 650;
+----
+1	650
+
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_part WHERE ts >= TIMESTAMP '2026-01-20';
+----
+444	300810
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_part WHERE ts >= TIMESTAMP '2026-01-20';
+----
+444	300810
+
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_part WHERE s = 's777';
+----
+1	777
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_part WHERE s = 's777';
+----
+1	777
+
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_part WHERE "My Col" = 1;
+----
+300	134850
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_part WHERE "My Col" = 1;
+----
+300	134850
+
+# the same spec again: nothing changes; RESET: an unpartitioned spec
+statement ok
+ALTER TABLE ew.ewdml.ddl_part SET PARTITIONED BY (month(ts), "s");
+
+query I
+SELECT count(*) FROM ice_specs('ddl_part');
+----
+2
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_part RESET PARTITIONED BY;
+
+query ITTT
+FROM ice_specs('ddl_part') ORDER BY spec_id;
+----
+0	false	id_bucket_4, ts_day, s_trunc_2, My Col	bucket[4], day, truncate[2], identity
+1	false	ts_month, s	month, identity
+2	true	(empty)	(empty)
+
+# CREATE TABLE AS ... PARTITIONED BY a transform
+statement ok
+CREATE TABLE ew.ewdml.ddl_ctas PARTITIONED BY (month(ts)) AS SELECT i AS id, TIMESTAMP '2026-01-01' + INTERVAL (i) DAY AS ts FROM range(100) r(i);
+
+query ITTT
+FROM ice_specs('ddl_ctas');
+----
+0	true	ts_month	month
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_ctas WHERE ts < TIMESTAMP '2026-02-01';
+----
+31	465
+
+# a table DuckDB's extension partitioned, repartitioned through ewiceberg
+statement ok
+CREATE TABLE ice.ewdml.ddl_pice (id INTEGER, ts TIMESTAMP) PARTITIONED BY (day(ts));
+
+statement ok
+INSERT INTO ice.ewdml.ddl_pice SELECT i, TIMESTAMP '2026-03-01' + INTERVAL (i) HOUR FROM range(0, 100) r(i);
+
+statement ok
+ALTER TABLE ew.ewdml.ddl_pice SET PARTITIONED BY (bucket(2, id));
+
+statement ok
+INSERT INTO ew.ewdml.ddl_pice SELECT i, TIMESTAMP '2026-03-01' + INTERVAL (i) HOUR FROM range(100, 200) r(i);
+
+query ITTT
+FROM ice_specs('ddl_pice') ORDER BY spec_id;
+----
+0	false	ts_day	day
+1	true	id_bucket_2	bucket[2]
+
+query II
+SELECT count(*), sum(id) FROM ice.ewdml.ddl_pice WHERE id >= 50 AND ts < TIMESTAMP '2026-03-06';
+----
+70	5915
+
+query II
+SELECT count(*), sum(id) FROM ew.ewdml.ddl_pice WHERE id >= 50 AND ts < TIMESTAMP '2026-03-06';
+----
+70	5915
+
+# Refused: both spellings at once, a transform without its number, an unknown transform, a constant, an unknown option
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER) PARTITIONED BY (id) WITH (partition_spec = 'bucket(2, id)');
+----
+give one
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER) PARTITIONED BY (bucket(id));
+----
+bucket(n, column)
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER) PARTITIONED BY (nosuch(id));
+----
+unknown partition transform
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER) PARTITIONED BY ('id');
+----
+takes a column or a transform
+
+statement error
+CREATE TABLE ew.ewdml.ddl_bad (id INTEGER) WITH (fromat_version = '3');
+----
+unknown table option 'fromat_version'
+
+# ---------------------------------------------------------------------------------------------------------
+# 6. A MERGE INTO's INSERT that leaves columns out: their write-defaults, in the one engineered-wood MERGE (§0f)
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CREATE TABLE ew.ewdml.ddl_merge (id INTEGER PRIMARY KEY, v INTEGER DEFAULT 7, s VARCHAR DEFAULT 'new') WITH (format_version = '3');
+
+statement ok
+INSERT INTO ew.ewdml.ddl_merge VALUES (1, 1, 'a'), (2, 2, 'b');
+
+statement ok
+SET VARIABLE snaps_before = (SELECT count(*) FROM iceberg_snapshots('ice.ewdml.ddl_merge'));
+
+query I
+MERGE INTO ew.ewdml.ddl_merge USING (SELECT * FROM (VALUES (1), (3)) t(id)) src ON ddl_merge.id = src.id WHEN MATCHED THEN UPDATE SET v = 100 WHEN NOT MATCHED THEN INSERT (id) VALUES (src.id);
+----
+2
+
+query III
+SELECT * FROM ice.ewdml.ddl_merge ORDER BY id;
+----
+1	100	a
+2	2	b
+3	7	new
+
+query I
+SELECT count(*) - getvariable('snaps_before') FROM iceberg_snapshots('ice.ewdml.ddl_merge');
+----
+1
+
+# ---------------------------------------------------------------------------------------------------------
+# 7. INSERT ... RETURNING with a column list: the rows as stored, write-defaults included
+# ---------------------------------------------------------------------------------------------------------
+query III
+INSERT INTO ew.ewdml.ddl_merge (id) VALUES (4) RETURNING *;
+----
+4	7	new
+
+query III
+SELECT * FROM ice.ewdml.ddl_merge WHERE id = 4;
+----
+4	7	new

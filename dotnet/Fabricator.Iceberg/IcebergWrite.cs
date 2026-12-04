@@ -26,7 +26,12 @@ internal static class IcebergWrite
 {
     // ---- Arrow -> Iceberg (CREATE TABLE) ----
 
-    public static IceSchema ToIcebergSchema(ArrowSchema arrow, IReadOnlyList<string>? identifierFields = null)
+    /// <param name="defaults">The CREATE's DEFAULTs by column index (the literal's text; null = DEFAULT NULL, none).
+    /// Each becomes the field's write-default, and in format version 3 its initial-default too, as DuckDB's iceberg
+    /// extension and Iceberg Java's AddColumn write them (a non-null initial-default needs v3).</param>
+    public static IceSchema ToIcebergSchema(ArrowSchema arrow, IReadOnlyList<string>? identifierFields = null,
+                                            IReadOnlyDictionary<int, string?>? defaults = null,
+                                            int formatVersion = TableMetadata.DefaultFormatVersion)
     {
         int next = 1;
         // Top-level ids first (1..n), as Iceberg Java assigns them; nested ids after.
@@ -39,6 +44,15 @@ internal static class IcebergWrite
         // An identifier field is required (the spec's rule; a PRIMARY KEY is NOT NULL anyway).
         var fields = arrow.FieldsList.Select((f, i) => new NestedField(ids[i], f.Name, ToIcebergType(f, ref next),
                                                                        !f.IsNullable || keys.Contains(f.Name))).ToList();
+        foreach (var (index, text) in defaults ?? new Dictionary<int, string?>())
+        {
+            if (text is null || index < 0 || index >= fields.Count)
+            {
+                continue;
+            }
+            var json = IcebergDefaults.Json(fields[index].Type, text, fields[index].Name);
+            fields[index] = fields[index] with { WriteDefault = json, InitialDefault = formatVersion >= 3 ? json : null };
+        }
         var identifierIds = new List<int>();
         foreach (var field in fields.Where(f => keys.Contains(f.Name)))
         {
@@ -52,6 +66,13 @@ internal static class IcebergWrite
             identifierIds.Add(field.Id);
         }
         return new IceSchema(0, fields, identifierIds.Count == 0 ? null : identifierIds);
+    }
+
+    /// <summary>The Iceberg type of one DuckDB column (nested ids are placeholders: a schema update assigns fresh ones).</summary>
+    public static IcebergType TypeOf(Field field)
+    {
+        int next = 1;
+        return ToIcebergType(field, ref next);
     }
 
     private static IcebergType ToIcebergType(Field field, ref int next)
@@ -118,66 +139,193 @@ internal static class IcebergWrite
         }
     }
 
-    // ---- partition specs: identity columns, or WITH (partition_spec='bucket(4, id), day(ts), name') ----
+    // ---- partition specs: PARTITIONED BY (bucket(4, id), day(ts), s), or WITH (partition_spec = '...') ----
 
+    /// <summary>
+    /// A partition spec from the terms of a CREATE TABLE: <paramref name="identityColumns"/> (the host's plain column
+    /// list), then the terms in <paramref name="specText"/> (the host's PARTITIONED BY for a provider that takes
+    /// transforms, or the WITH option). A term is a column, or a transform of one: <c>bucket(n, c)</c>,
+    /// <c>truncate(w, c)</c>, <c>year(c)</c>, <c>month(c)</c>, <c>day(c)</c>, <c>hour(c)</c>, <c>identity(c)</c>,
+    /// <c>void(c)</c>; a column is a bare name or a double-quoted one. Fields are named as Iceberg Java names them
+    /// (<c>c_bucket_4</c>, <c>c_trunc_2</c>, <c>c_day</c>, ...).
+    /// </summary>
     public static PartitionSpec ToSpec(IceSchema schema, IReadOnlyList<string>? identityColumns, string? specText)
     {
-        var terms = new List<(string Transform, int? Arg, string Column)>();
+        var terms = new List<(Transform Transform, string Column)>();
         foreach (var c in identityColumns ?? System.Array.Empty<string>())
         {
-            terms.Add(("identity", (int?)null, c));
+            terms.Add((Transform.Identity, c));
         }
-        foreach (var term in SplitTopLevel(specText ?? string.Empty))
-        {
-            int open = term.IndexOf('(');
-            if (open < 0)
-            {
-                terms.Add(("identity", (int?)null, term));
-                continue;
-            }
-            string name = term.Substring(0, open).Trim().ToLowerInvariant();
-            var args = term.Substring(open + 1, term.LastIndexOf(')') - open - 1).Split(',').Select(a => a.Trim()).ToList();
-            if (args.Count == 2)
-            {
-                terms.Add((name, (int?)int.Parse(args[0], NumberStyles.Integer, CultureInfo.InvariantCulture), args[1]));
-            }
-            else if (args.Count == 1)
-            {
-                terms.Add((name, (int?)null, args[0]));
-            }
-            else
-            {
-                throw new ArgumentException($"ewiceberg: cannot read the partition term '{term}'");
-            }
-        }
+        terms.AddRange(ParseTerms(specText));
         int fieldId = 1000;
         var fields = new List<PartitionField>();
-        foreach (var (transform, arg, column) in terms)
+        foreach (var (transform, column) in terms)
         {
             var source = schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.Ordinal))
                          ?? throw new ArgumentException($"ewiceberg: partition column '{column}' is not a column of the table");
-            (Transform t, string suffix) = transform switch
-            {
-                "identity" => (Transform.Identity, ""),
-                "bucket" => ((Transform)Transform.Bucket(arg ?? throw new ArgumentException("ewiceberg: bucket(n, column)")), "_bucket"),
-                "truncate" => (Transform.Truncate(arg ?? throw new ArgumentException("ewiceberg: truncate(w, column)")), "_trunc"),
-                "year" or "years" => (Transform.Year, "_year"),
-                "month" or "months" => (Transform.Month, "_month"),
-                "day" or "days" => (Transform.Day, "_day"),
-                "hour" or "hours" => (Transform.Hour, "_hour"),
-                _ => throw new ArgumentException($"ewiceberg: unknown partition transform '{transform}'"),
-            };
-            fields.Add(new PartitionField(source.Id, fieldId++, column + suffix, t));
+            fields.Add(new PartitionField(source.Id, fieldId++, JavaName(column, transform), transform));
         }
         return fields.Count == 0 ? PartitionSpec.Unpartitioned : new PartitionSpec(0, fields);
     }
 
+    /// <summary>The terms of a partition list (see <see cref="ToSpec"/>), in order.</summary>
+    public static List<(Transform Transform, string Column)> ParseTerms(string? text)
+    {
+        var terms = new List<(Transform, string)>();
+        foreach (var term in SplitTopLevel(text ?? string.Empty))
+        {
+            terms.Add(ParseTerm(term));
+        }
+        return terms;
+    }
+
+    /// <summary>One term (see <see cref="ToSpec"/>).</summary>
+    public static (Transform Transform, string Column) ParseTerm(string term)
+    {
+        int i = 0;
+        var (first, firstQuoted) = ReadName(term, ref i);
+        SkipBlanks(term, ref i);
+        if (i == term.Length)
+        {
+            return (Transform.Identity, first);
+        }
+        if (firstQuoted || term[i] != '(')
+        {
+            throw BadTerm(term);
+        }
+        i++;
+        var args = new List<(string Text, bool Quoted)>();
+        while (true)
+        {
+            SkipBlanks(term, ref i);
+            args.Add(ReadName(term, ref i));
+            SkipBlanks(term, ref i);
+            if (i < term.Length && term[i] == ',')
+            {
+                i++;
+                continue;
+            }
+            if (i < term.Length && term[i] == ')')
+            {
+                i++;
+                break;
+            }
+            throw BadTerm(term);
+        }
+        SkipBlanks(term, ref i);
+        if (i != term.Length)
+        {
+            throw BadTerm(term);
+        }
+        string name = first.ToLowerInvariant();
+        string column = args[^1].Text;
+        int? n = null;
+        if (args.Count == 2)
+        {
+            if (args[0].Quoted || !int.TryParse(args[0].Text, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed))
+            {
+                throw BadTerm(term);
+            }
+            n = parsed;
+        }
+        else if (args.Count != 1)
+        {
+            throw BadTerm(term);
+        }
+        Transform transform = (name, n) switch
+        {
+            ("identity", null) => Transform.Identity,
+            ("bucket", int buckets) => Transform.Bucket(buckets),
+            ("truncate", int width) => Transform.Truncate(width),
+            ("year" or "years", null) => Transform.Year,
+            ("month" or "months", null) => Transform.Month,
+            ("day" or "days", null) => Transform.Day,
+            ("hour" or "hours", null) => Transform.Hour,
+            ("void", null) => Transform.Void,
+            ("bucket" or "truncate", null) => throw new ArgumentException($"ewiceberg: {name}(n, column), not '{term}'"),
+            _ => throw new ArgumentException(
+                $"ewiceberg: unknown partition transform '{term}' (identity, bucket, truncate, year, month, day, hour, void)"),
+        };
+        return (transform, column);
+    }
+
+    /// <summary>A partition field's name as Iceberg Java's <c>UpdatePartitionSpec</c> and DuckDB's iceberg extension give it.</summary>
+    public static string JavaName(string column, Transform transform) => transform switch
+    {
+        IdentityTransform => column,
+        BucketTransform b => $"{column}_bucket_{b.NumBuckets.ToString(CultureInfo.InvariantCulture)}",
+        TruncateTransform w => $"{column}_trunc_{w.Width.ToString(CultureInfo.InvariantCulture)}",
+        YearTransform => column + "_year",
+        MonthTransform => column + "_month",
+        DayTransform => column + "_day",
+        HourTransform => column + "_hour",
+        VoidTransform => column + "_null",
+        _ => column + "_" + transform,
+    };
+
+    private static ArgumentException BadTerm(string term) =>
+        new($"ewiceberg: cannot read the partition term '{term}' (a column, or transform(column) / transform(n, column))");
+
+    private static void SkipBlanks(string s, ref int i)
+    {
+        while (i < s.Length && char.IsWhiteSpace(s[i]))
+        {
+            i++;
+        }
+    }
+
+    // A bare name (up to a blank, a comma or a parenthesis) or a double-quoted one ("" is a quote).
+    private static (string Text, bool Quoted) ReadName(string s, ref int i)
+    {
+        if (i < s.Length && s[i] == '"')
+        {
+            var name = new System.Text.StringBuilder();
+            i++;
+            while (i < s.Length)
+            {
+                if (s[i] == '"')
+                {
+                    if (i + 1 < s.Length && s[i + 1] == '"')
+                    {
+                        name.Append('"');
+                        i += 2;
+                        continue;
+                    }
+                    i++;
+                    return (name.ToString(), true);
+                }
+                name.Append(s[i++]);
+            }
+            throw new ArgumentException($"ewiceberg: an unclosed quote in the partition term '{s}'");
+        }
+        int start = i;
+        while (i < s.Length && !char.IsWhiteSpace(s[i]) && s[i] is not ('(' or ')' or ',' or '"'))
+        {
+            i++;
+        }
+        if (i == start)
+        {
+            throw BadTerm(s);
+        }
+        return (s.Substring(start, i - start), false);
+    }
+
+    // Splits at the commas outside parentheses and quotes.
     private static IEnumerable<string> SplitTopLevel(string text)
     {
         int depth = 0, start = 0;
+        bool quoted = false;
         for (int i = 0; i <= text.Length; i++)
         {
-            if (i == text.Length || (text[i] == ',' && depth == 0))
+            if (i < text.Length && text[i] == '"')
+            {
+                quoted = !quoted; // "" inside a quoted name toggles twice
+            }
+            else if (quoted && i < text.Length)
+            {
+                continue;
+            }
+            else if (i == text.Length || (text[i] == ',' && depth == 0))
             {
                 var part = text.Substring(start, i - start).Trim();
                 if (part.Length > 0)
@@ -201,11 +349,14 @@ internal static class IcebergWrite
 
     /// <summary>
     /// DuckDB's batches, each column brought to <paramref name="target"/>'s Arrow type (engineered-wood's reading of
-    /// the table's Iceberg type) and matched by name. A batch is released when the writer asks for the next one.
+    /// the table's Iceberg type) and matched by name. A column the rows leave out (an INSERT with a column list) gets
+    /// its write-default, else NULL (<see cref="IcebergDefaults.Missing"/>). A batch is released when the writer asks
+    /// for the next one.
     /// </summary>
-    public static async IAsyncEnumerable<RecordBatch> Conform(IArrowArrayStream data, ArrowSchema target,
+    public static async IAsyncEnumerable<RecordBatch> Conform(IArrowArrayStream data, IceSchema schema,
                                                               [EnumeratorCancellation] CancellationToken ct = default)
     {
+        var target = EngineeredWood.Iceberg.Data.IcebergArrowSchema.ToArrowSchema(schema);
         using (data)
         {
             while (await data.ReadNextRecordBatchAsync(ct).ConfigureAwait(false) is { } batch)
@@ -217,14 +368,13 @@ internal static class IcebergWrite
                         continue;
                     }
                     var columns = new List<IArrowArray>(target.FieldsList.Count);
-                    foreach (var field in target.FieldsList)
+                    for (int f = 0; f < target.FieldsList.Count; f++)
                     {
+                        var field = target.FieldsList[f];
                         int i = batch.Schema.GetFieldIndex(field.Name);
-                        if (i < 0)
-                        {
-                            throw new InvalidOperationException($"ewiceberg: the rows have no column '{field.Name}'");
-                        }
-                        columns.Add(ConformArray(batch.Column(i), field.DataType, field.Name));
+                        columns.Add(i < 0
+                            ? IcebergDefaults.Missing(schema.Fields[f], field.DataType, batch.Length)
+                            : ConformArray(batch.Column(i), field.DataType, field.Name));
                     }
                     yield return new RecordBatch(target, columns, batch.Length);
                 }

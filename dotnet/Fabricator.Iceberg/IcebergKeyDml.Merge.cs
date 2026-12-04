@@ -137,7 +137,7 @@ internal static partial class IcebergKeyDml
             try
             {
                 // Conform releases each of the host's batches when it moves on: the rows are copied before that.
-                foreach (var conformed in IcebergWrite.Conform(data, target).ToBlockingEnumerable())
+                foreach (var conformed in IcebergWrite.Conform(data, schema).ToBlockingEnumerable())
                 {
                     var all = Enumerable.Range(0, conformed.Length).ToArray();
                     var copy = new RecordBatch(target,

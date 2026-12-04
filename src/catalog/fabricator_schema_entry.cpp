@@ -4917,7 +4917,15 @@ optional_ptr<CatalogEntry> FabricatorSchemaEntry::CreateTable(CatalogTransaction
 			expr = &expr->Cast<CastExpression>().Child();
 		}
 		if (!expr || expr->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
-			continue; // literals only
+			// literals only; a provider that stores every default it is given (strict_defaults) must not see the
+			// column without one, so the statement is refused there
+			if (ParentCatalog().Cast<FabricatorCatalog>().StrictDefaults()) {
+				throw NotImplementedException(
+				    "fabricator: the DEFAULT of column \"%s\" is not a constant (%s); this catalog stores a constant "
+				    "default only",
+				    names[i], col.DefaultValue().ToString());
+			}
+			continue;
 		}
 		auto &val = expr->Cast<ConstantExpression>().GetLiteral();
 		if (!defaults_arg.empty()) {
@@ -4967,13 +4975,19 @@ optional_ptr<CatalogEntry> FabricatorSchemaEntry::CreateTable(CatalogTransaction
 
 	// Native CREATE TABLE ... PARTITIONED BY (cols): the column names (comma-separated) go to the provider
 	// (the Delta provider records them as partition columns; SQL Server / DAX ignore the arg).
-	string partition_arg = fabricator::PartitionColumnsArg(base.partition_keys);
+	// A provider that partitions by transforms (capability partition_transforms) gets the terms in the options
+	// instead (see below), and no partition columns.
+	const bool partition_terms = ParentCatalog().Cast<FabricatorCatalog>().PartitionTransforms();
+	string partition_arg = partition_terms ? string() : fabricator::PartitionColumnsArg(base.partition_keys);
 	// Native CREATE TABLE ... SORTED BY (cols): the SQL Server provider maps these to a Fabric Warehouse
 	// WITH (CLUSTER BY (cols)) layout (Delta / DAX ignore the arg).
 	string sort_arg = fabricator::PartitionColumnsArg(base.sort_keys);
 	// CREATE TABLE ... WITH (key='value', ...): a flat JSON object of provider options (v67) — the provider
 	// parses the keys it knows (Delta: per-table properties/write tuning) and REJECTS unknown ones.
 	string options_arg = fabricator::TableOptionsArg(base.options);
+	if (partition_terms) {
+		options_arg = fabricator::WithPartitionTerms(options_arg, base.options, base.partition_keys);
+	}
 
 	// A schema-only Arrow stream carries the column definitions to the backend. The text-column SQL type
 	// (mssql_ctas_text_type / mssql_default_varchar_length) is read C#-side from the provider settings store
@@ -5384,7 +5398,13 @@ void FabricatorSchemaEntry::Alter(CatalogTransaction transaction, AlterInfo &inf
 		auto &sp = table_info.Cast<SetPartitionedByInfo>();
 		request.kind = "set_partitioned_by";
 		request.has_columns = true;
+		// a provider that partitions by transforms gets each key as a term (capability partition_transforms)
+		const bool partition_terms = ParentCatalog().Cast<FabricatorCatalog>().PartitionTransforms();
 		for (auto &key : sp.partition_keys) {
+			if (partition_terms && key) {
+				request.columns.push_back(fabricator::PartitionTermText(*key));
+				continue;
+			}
 			if (!key || key->GetExpressionType() != ExpressionType::COLUMN_REF) {
 				throw NotImplementedException("fabricator: SET PARTITIONED BY accepts plain column names only");
 			}
