@@ -50,7 +50,26 @@ truth = duckdb.connect()
 truth.execute(SRC)
 truth.execute("CREATE TABLE t AS SELECT * FROM src")
 counts = [truth.execute(sql.format(t='t')).fetchone()[0] for _, sql in STEPS]
+# RETURNING (the rowid route): every returned value as text, so the expected rows are DuckDB's own rendering
+RET_STEPS = [
+    ("RETURNING: a DELETE", "DELETE FROM {t} WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR"),
+    ("RETURNING: an UPDATE (every column back, the new values)",
+     "UPDATE {t} SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR"),
+    ("RETURNING: an INSERT", "INSERT INTO {t} VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') "
+                            "RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR"),
+]
+
+
+def rendered(rows):
+    out = []
+    for row in rows:
+        out.append(chr(9).join('NULL' if v is None else str(v) for v in row))
+    return sorted(out)
+
+
+ret_rows = [rendered(truth.execute(sql.format(t='t')).fetchall()) for _, sql in RET_STEPS]
 final = truth.execute("SELECT count(*) FROM t").fetchone()[0]
+final_lineage = truth.execute("SELECT count(*) FROM t WHERE id <= 300").fetchone()[0]  # rows the lineage table knows
 
 L = []
 w = L.append
@@ -69,6 +88,19 @@ def stmt(sql):
     w("statement ok")
     w(sql + ";")
     w("")
+
+
+def dml_returning(what, sql, table, truth_table, ice_table, rows):
+    w(f"# {what}")
+    w("query " + "T" * len(rows[0].split(chr(9))) + " rowsort")
+    w(sql.format(t=table) + ";")
+    w("----")
+    for r in rows:
+        w(r)
+    w("")
+    stmt(sql.format(t=truth_table))
+    same(table, truth_table)
+    same(ice_table, truth_table)
 
 
 def dml(what, sql, table, truth_table, ice_table, count):
@@ -116,6 +148,8 @@ for name, opts in VARIANTS:
         stmt(f"CREATE TABLE lineage_{name} AS SELECT id, _row_id FROM {t}")
     for (what, sql), n in zip(STEPS, counts):
         dml(what, sql, t, tr, f"ice.ewdml.t_{name}", n)
+    for (what, sql), rows in zip(RET_STEPS, ret_rows):
+        dml_returning(what, sql, t, tr, f"ice.ewdml.t_{name}", rows)
     w("query I")
     w(f"SELECT count(*) FROM {t};")
     w("----")
@@ -127,7 +161,7 @@ for name, opts in VARIANTS:
         w(f"SELECT count(*), count(*) FILTER (WHERE t._row_id IS DISTINCT FROM l._row_id) "
           f"FROM {t} t JOIN lineage_{name} l USING (id);")
         w("----")
-        w(f"{final}{TAB}0")
+        w(f"{final_lineage}{TAB}0")
         w("")
 
 # ---- a compound PRIMARY KEY written as identifier fields; keys Iceberg does not enforce; timestamps
@@ -156,6 +190,13 @@ stmt(f"INSERT INTO {kt} {KSRC}")
 stmt(f"CREATE TABLE {ktr} AS {KSRC}")
 for (what, sql), n in zip(KSTEPS, kcounts):
     dml(what, sql, kt, ktr, "ice.ewdml.k_comp", n)
+KMERGE = ("MERGE INTO {t} USING (SELECT * FROM (VALUES (0, 'b1', 7), (2, 'b2', -1), (9, 'b9', 99)) s(a, b, v)) src "
+          "ON {t}.a = src.a AND {t}.b = src.b WHEN MATCHED AND src.v < 0 THEN DELETE "
+          "WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT (a, b, v) VALUES (src.a, src.b, src.v) "
+          "RETURNING merge_action, a, b, v")
+kmerge_rows = rendered(truth.execute(KMERGE.format(t='k')).fetchall())
+dml_returning("RETURNING: a MERGE INTO by the compound key (update, delete, insert)", KMERGE, kt, ktr,
+              "ice.ewdml.k_comp", kmerge_rows)
 w("# Iceberg does not enforce identifier fields: a statement whose keys name more rows than it selected is refused,")
 w("# with nothing changed")
 stmt(f"INSERT INTO {kt} VALUES (0, 'b0', -1, TIMESTAMP '2024-02-01', TIMESTAMPTZ '2024-02-01 00:00:00+00')")
@@ -218,4 +259,4 @@ w("")
 
 out = root + '/test/verify_ewiceberg_dml.test'
 open(out, 'w', encoding='utf-8', newline='\n').write("\n".join(L))
-print(out, len(L), 'lines; counts', counts, 'final', final, 'k', kcounts, 'big', bcount)
+print(out, len(L), 'lines; counts', counts, 'final', final, 'k', kcounts, 'big', bcount, 'returning', [len(r) for r in ret_rows], len(kmerge_rows))

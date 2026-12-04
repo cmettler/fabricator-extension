@@ -312,10 +312,79 @@ SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM
 ----
 0
 
+# RETURNING: a DELETE
+query TTTTTT rowsort
+DELETE FROM ew.ewdml.t_v2_cow WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+110	c	1100	137.50	name110	2024-04-20
+121	b	1211	151.25	NAME121	2024-05-01
+143	c	1573	357.50	name143	2024-05-23
+176	c	1760	220.00	NAME176	2024-06-25
+187	b	2058	467.50	name187	2024-07-06
+209	c	2090	261.25	name209	2024-07-28
+220	b	2201	275.00	name220	2024-08-08
+297	a	2970	371.25	name297	2024-10-24
+
+statement ok
+DELETE FROM truth_v2_cow WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_cow));
+----
+0
+
+# RETURNING: an UPDATE (every column back, the new values)
+query TTTTTT rowsort
+UPDATE ew.ewdml.t_v2_cow SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+104	c	1045	130.00	name104+	2024-04-14
+130	b	1306	162.50	name130+	2024-05-10
+169	b	1696	211.25	name169+	2024-06-18
+208	b	2086	260.00	name208+	2024-07-27
+221	c	2215	276.25	NAME221+	2024-08-09
+234	a	2345	292.50	name234+	2024-08-22
+
+statement ok
+UPDATE truth_v2_cow SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_cow));
+----
+0
+
+# RETURNING: an INSERT
+query TTTTTT rowsort
+INSERT INTO ew.ewdml.t_v2_cow VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+1001	q	1	1.25	new	2025-01-01
+
+statement ok
+INSERT INTO truth_v2_cow VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_cow EXCEPT ALL SELECT * FROM truth_v2_cow) UNION ALL (SELECT * FROM truth_v2_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_cow));
+----
+0
+
 query I
 SELECT count(*) FROM ew.ewdml.t_v2_cow;
 ----
-96
+89
 
 # ---------------------------------------------------------------------------------------------------------
 # v2_mor: format_version = '2', identifier_fields = 'id', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read'
@@ -583,10 +652,79 @@ SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM
 ----
 0
 
+# RETURNING: a DELETE
+query TTTTTT rowsort
+DELETE FROM ew.ewdml.t_v2_mor WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+110	c	1100	137.50	name110	2024-04-20
+121	b	1211	151.25	NAME121	2024-05-01
+143	c	1573	357.50	name143	2024-05-23
+176	c	1760	220.00	NAME176	2024-06-25
+187	b	2058	467.50	name187	2024-07-06
+209	c	2090	261.25	name209	2024-07-28
+220	b	2201	275.00	name220	2024-08-08
+297	a	2970	371.25	name297	2024-10-24
+
+statement ok
+DELETE FROM truth_v2_mor WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_mor));
+----
+0
+
+# RETURNING: an UPDATE (every column back, the new values)
+query TTTTTT rowsort
+UPDATE ew.ewdml.t_v2_mor SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+104	c	1045	130.00	name104+	2024-04-14
+130	b	1306	162.50	name130+	2024-05-10
+169	b	1696	211.25	name169+	2024-06-18
+208	b	2086	260.00	name208+	2024-07-27
+221	c	2215	276.25	NAME221+	2024-08-09
+234	a	2345	292.50	name234+	2024-08-22
+
+statement ok
+UPDATE truth_v2_mor SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_mor));
+----
+0
+
+# RETURNING: an INSERT
+query TTTTTT rowsort
+INSERT INTO ew.ewdml.t_v2_mor VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+1001	q	1	1.25	new	2025-01-01
+
+statement ok
+INSERT INTO truth_v2_mor VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v2_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v2_mor EXCEPT ALL SELECT * FROM truth_v2_mor) UNION ALL (SELECT * FROM truth_v2_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v2_mor));
+----
+0
+
 query I
 SELECT count(*) FROM ew.ewdml.t_v2_mor;
 ----
-96
+89
 
 # ---------------------------------------------------------------------------------------------------------
 # v3_cow: format_version = '3', identifier_fields = 'id'
@@ -857,16 +995,85 @@ SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM
 ----
 0
 
+# RETURNING: a DELETE
+query TTTTTT rowsort
+DELETE FROM ew.ewdml.t_v3_cow WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+110	c	1100	137.50	name110	2024-04-20
+121	b	1211	151.25	NAME121	2024-05-01
+143	c	1573	357.50	name143	2024-05-23
+176	c	1760	220.00	NAME176	2024-06-25
+187	b	2058	467.50	name187	2024-07-06
+209	c	2090	261.25	name209	2024-07-28
+220	b	2201	275.00	name220	2024-08-08
+297	a	2970	371.25	name297	2024-10-24
+
+statement ok
+DELETE FROM truth_v3_cow WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_cow));
+----
+0
+
+# RETURNING: an UPDATE (every column back, the new values)
+query TTTTTT rowsort
+UPDATE ew.ewdml.t_v3_cow SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+104	c	1045	130.00	name104+	2024-04-14
+130	b	1306	162.50	name130+	2024-05-10
+169	b	1696	211.25	name169+	2024-06-18
+208	b	2086	260.00	name208+	2024-07-27
+221	c	2215	276.25	NAME221+	2024-08-09
+234	a	2345	292.50	name234+	2024-08-22
+
+statement ok
+UPDATE truth_v3_cow SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_cow));
+----
+0
+
+# RETURNING: an INSERT
+query TTTTTT rowsort
+INSERT INTO ew.ewdml.t_v3_cow VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+1001	q	1	1.25	new	2025-01-01
+
+statement ok
+INSERT INTO truth_v3_cow VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_cow));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_cow EXCEPT ALL SELECT * FROM truth_v3_cow) UNION ALL (SELECT * FROM truth_v3_cow EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_cow));
+----
+0
+
 query I
 SELECT count(*) FROM ew.ewdml.t_v3_cow;
 ----
-96
+89
 
 # every surviving row keeps the _row_id it had before any statement, updated ones included
 query II
 SELECT count(*), count(*) FILTER (WHERE t._row_id IS DISTINCT FROM l._row_id) FROM ew.ewdml.t_v3_cow t JOIN lineage_v3_cow l USING (id);
 ----
-96	0
+88	0
 
 # ---------------------------------------------------------------------------------------------------------
 # v3_mor: format_version = '3', identifier_fields = 'id', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read'
@@ -1137,16 +1344,85 @@ SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM
 ----
 0
 
+# RETURNING: a DELETE
+query TTTTTT rowsort
+DELETE FROM ew.ewdml.t_v3_mor WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+110	c	1100	137.50	name110	2024-04-20
+121	b	1211	151.25	NAME121	2024-05-01
+143	c	1573	357.50	name143	2024-05-23
+176	c	1760	220.00	NAME176	2024-06-25
+187	b	2058	467.50	name187	2024-07-06
+209	c	2090	261.25	name209	2024-07-28
+220	b	2201	275.00	name220	2024-08-08
+297	a	2970	371.25	name297	2024-10-24
+
+statement ok
+DELETE FROM truth_v3_mor WHERE id % 11 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_mor));
+----
+0
+
+# RETURNING: an UPDATE (every column back, the new values)
+query TTTTTT rowsort
+UPDATE ew.ewdml.t_v3_mor SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+104	c	1045	130.00	name104+	2024-04-14
+130	b	1306	162.50	name130+	2024-05-10
+169	b	1696	211.25	name169+	2024-06-18
+208	b	2086	260.00	name208+	2024-07-27
+221	c	2215	276.25	NAME221+	2024-08-09
+234	a	2345	292.50	name234+	2024-08-22
+
+statement ok
+UPDATE truth_v3_mor SET v = v + 5, s = s || '+' WHERE id % 13 = 0 RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_mor));
+----
+0
+
+# RETURNING: an INSERT
+query TTTTTT rowsort
+INSERT INTO ew.ewdml.t_v3_mor VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+----
+1001	q	1	1.25	new	2025-01-01
+
+statement ok
+INSERT INTO truth_v3_mor VALUES (1001, 'q', 1, 1.25, 'new', DATE '2025-01-01') RETURNING id, grp, v, amt::VARCHAR, s, d::VARCHAR;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ew.ewdml.t_v3_mor));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_v3_mor EXCEPT ALL SELECT * FROM truth_v3_mor) UNION ALL (SELECT * FROM truth_v3_mor EXCEPT ALL SELECT * FROM ice.ewdml.t_v3_mor));
+----
+0
+
 query I
 SELECT count(*) FROM ew.ewdml.t_v3_mor;
 ----
-96
+89
 
 # every surviving row keeps the _row_id it had before any statement, updated ones included
 query II
 SELECT count(*), count(*) FILTER (WHERE t._row_id IS DISTINCT FROM l._row_id) FROM ew.ewdml.t_v3_mor t JOIN lineage_v3_mor l USING (id);
 ----
-96	0
+88	0
 
 # ---------------------------------------------------------------------------------------------------------
 # A compound PRIMARY KEY becomes the identifier fields (a, b); the rowid route by both.
@@ -1247,6 +1523,27 @@ UPDATE ew.ewdml.k_comp SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND 
 
 statement ok
 UPDATE truth_k_comp SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND b = 'b0';
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.k_comp EXCEPT ALL SELECT * FROM truth_k_comp) UNION ALL (SELECT * FROM truth_k_comp EXCEPT ALL SELECT * FROM ew.ewdml.k_comp));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.k_comp EXCEPT ALL SELECT * FROM truth_k_comp) UNION ALL (SELECT * FROM truth_k_comp EXCEPT ALL SELECT * FROM ice.ewdml.k_comp));
+----
+0
+
+# RETURNING: a MERGE INTO by the compound key (update, delete, insert)
+query TTTT rowsort
+MERGE INTO ew.ewdml.k_comp USING (SELECT * FROM (VALUES (0, 'b1', 7), (2, 'b2', -1), (9, 'b9', 99)) s(a, b, v)) src ON ew.ewdml.k_comp.a = src.a AND ew.ewdml.k_comp.b = src.b WHEN MATCHED AND src.v < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT (a, b, v) VALUES (src.a, src.b, src.v) RETURNING merge_action, a, b, v;
+----
+INSERT	2	b2	-1
+INSERT	9	b9	99
+UPDATE	0	b1	7
+
+statement ok
+MERGE INTO truth_k_comp USING (SELECT * FROM (VALUES (0, 'b1', 7), (2, 'b2', -1), (9, 'b9', 99)) s(a, b, v)) src ON truth_k_comp.a = src.a AND truth_k_comp.b = src.b WHEN MATCHED AND src.v < 0 THEN DELETE WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT (a, b, v) VALUES (src.a, src.b, src.v) RETURNING merge_action, a, b, v;
 
 query I
 SELECT count(*) FROM ((SELECT * FROM ew.ewdml.k_comp EXCEPT ALL SELECT * FROM truth_k_comp) UNION ALL (SELECT * FROM truth_k_comp EXCEPT ALL SELECT * FROM ew.ewdml.k_comp));

@@ -362,11 +362,92 @@ internal sealed class IcebergCatalog : IProviderCatalog
         }
     }
 
+    // RETURNING (ABI v98; the capability below). DELETE / UPDATE take the rowid route, so they need identifier fields.
+    public string CapabilitiesJson => "{\"dml_returning\":true}";
+
+    public IArrowArrayStream ExecuteDeleteReturning(IReadOnlyList<string> schemaPath, string tableName,
+                                                    IArrowArrayStream keys)
+    {
+        var id = Id(Leaf(schemaPath), tableName);
+        try
+        {
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            return IcebergKeyDml.DeleteReturning(_catalog, table.Resolver ?? Register(table.Metadata.Location), id, keys);
+        }
+        finally
+        {
+            keys.Dispose();
+        }
+    }
+
+    public IArrowArrayStream ExecuteUpdateReturning(IReadOnlyList<string> schemaPath, string tableName,
+                                                    int setColumnCount, IArrowArrayStream data)
+    {
+        var id = Id(Leaf(schemaPath), tableName);
+        try
+        {
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            return IcebergKeyDml.UpdateReturning(_catalog, table.Resolver ?? Register(table.Metadata.Location), id,
+                                                 setColumnCount, data);
+        }
+        finally
+        {
+            data.Dispose();
+        }
+    }
+
+    // INSERT ... RETURNING: the rows as appended (conformed to the table's schema; Iceberg adds no values of its own).
+    // ⚠ Handed back as COPIES, taken while the rows are read: a conformed batch can hold the host's own buffers, which
+    // the host frees once this call returns (measured: an AccessViolationException when the originals went back).
     public IArrowArrayStream InsertReturning(string schemaName, string tableName, IArrowArrayStream rows)
     {
-        rows.Dispose();
-        throw NotYet("INSERT ... RETURNING");
+        var id = Id(schemaName, tableName);
+        var appended = new List<RecordBatch>();
+        try
+        {
+            var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var schema = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
+            var target = EngineeredWood.Iceberg.Data.IcebergArrowSchema.ToArrowSchema(schema);
+            var outSchema = IcebergKeyDml.HostSchema(schema);
+            async IAsyncEnumerable<RecordBatch> Kept()
+            {
+                await foreach (var b in IcebergWrite.Conform(rows, target).ConfigureAwait(false))
+                {
+                    var all = Enumerable.Range(0, b.Length).ToArray();
+                    appended.Add(new RecordBatch(outSchema,
+                        Enumerable.Range(0, b.ColumnCount)
+                            .Select(c => EngineeredWood.Arrow.ArrowCompute.Take(b.Column(c), all)).ToList(),
+                        b.Length));
+                    yield return b;
+                }
+            }
+            var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, resolver);
+            try
+            {
+                facade.AppendAsync(Kept()).GetAwaiter().GetResult();
+            }
+            catch (ArgumentException) when (appended.Sum(b => b.Length) == 0)
+            {
+                // an INSERT of nothing
+            }
+            return new InMemoryArrayStream(outSchema, appended);
+        }
+        catch
+        {
+            foreach (var b in appended)
+            {
+                b.Dispose();
+            }
+            throw;
+        }
+        finally
+        {
+            rows.Dispose();
+        }
     }
+
+    private static string Leaf(IReadOnlyList<string> schemaPath) => schemaPath.Count == 0 ? string.Empty : schemaPath[^1];
 
     public void CreateTable(string schemaName, string tableName, ArrowSchema columns, bool ifNotExists,
                             string? primaryKey, string? uniques, string? defaults,

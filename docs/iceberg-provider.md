@@ -294,7 +294,23 @@ duplicate DELETE; the MERGE setting only the first assigned column fails at the 
 **DuckDB's MERGE INTO** works on such a table (measured: update, delete and insert in one statement, right result), but
 the host lowers it to its rowid operations, so it commits THREE snapshots (update, delete, insert), not one: not
 atomic, and a reader can see the steps. One snapshot needs a MERGE shortcut from the host to `MergeAsync`. Not built:
-identifier fields inside a struct, RETURNING.
+identifier fields inside a struct.
+
+**RETURNING (built 2026-12-04).** `ewiceberg` declares `dml_returning`, so DELETE / UPDATE / INSERT / MERGE INTO ...
+RETURNING are planned. The host sends a RETURNING statement down the rowid route always, so DELETE and UPDATE need
+identifier fields; engineered-wood returns counts, not rows, so the rows are read back: a DELETE's from the snapshot
+the MERGE replaced (what it read; a concurrent change to those rows would have failed its conflict check), an UPDATE's
+from the MERGE's own snapshot (the values as stored, after the store assignment), an INSERT's are the appended rows
+themselves (Iceberg adds no values of its own). Two things the probe found: (1) the INSERT's rows must go back as
+COPIES: a conformed batch can hold the host's own buffers, which the host frees once the call returns (handing the
+originals back ended the process with an AccessViolationException); (2) DuckDB sets EVERY column for an
+UPDATE ... RETURNING, the key included, so a SET column that is a key column must carry the key's own value and leaves
+the MERGE's source (a MERGE by key cannot change the key: an UPDATE that would is refused). Also seen: a DuckDB UUID
+column created through `ewiceberg` is an Iceberg `string` (DuckDB hands UUIDs over as text, §0b), so RETURNING gives
+VARCHAR there, rightly. Measured: verify_ewiceberg_dml 698 (each returned value counts): in all four variants a DELETE,
+an UPDATE and an INSERT with RETURNING, and a MERGE INTO ... RETURNING `merge_action` by the compound key, each equal
+to what DuckDB returns for the local table. Mutants: the DELETE's rows read from the new snapshot, the UPDATE's from
+the old one, both caught.
 
 ## 1. What engineered-wood has
 

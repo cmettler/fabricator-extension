@@ -95,7 +95,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
 
     // engineered-wood reads an Iceberg uuid as plain fixed_size_binary(16), as Iceberg Java does; DuckDB reads that
     // as BLOB. The canonical arrow.uuid extension makes it DuckDB's UUID. Top-level columns only, for now.
-    private static ArrowSchema Annotate(ArrowSchema arrow, IceSchema iceberg)
+    internal static ArrowSchema Annotate(ArrowSchema arrow, IceSchema iceberg)
     {
         var uuids = new HashSet<string>(iceberg.Fields.Where(f => f.Type is UuidType).Select(f => f.Name), StringComparer.Ordinal);
         if (uuids.Count == 0)

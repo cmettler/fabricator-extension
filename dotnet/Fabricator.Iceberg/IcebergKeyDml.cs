@@ -63,17 +63,57 @@ internal static class IcebergKeyDml
         return names;
     }
 
-    public static long Delete(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys)
+    public static long Delete(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys) =>
+        DeleteCore(catalog, resolver, id, keys).Count;
+
+    public static long Update(ICatalog catalog, StorageResolver resolver, TableIdentifier id, int setColumnCount,
+                              IArrowArrayStream data) =>
+        UpdateCore(catalog, resolver, id, setColumnCount, data).Count;
+
+    /// <summary><c>DELETE ... RETURNING</c>: the deleted rows, every column in table order, as they were in the
+    /// snapshot the MERGE replaced (its parent), which is what the MERGE read; a concurrent commit that changed one of
+    /// them would have failed the MERGE's conflict check.</summary>
+    public static IArrowArrayStream DeleteReturning(ICatalog catalog, StorageResolver resolver, TableIdentifier id,
+                                                    IArrowArrayStream keys)
+    {
+        var outcome = DeleteCore(catalog, resolver, id, keys);
+        if (outcome.Result is not { } result)
+        {
+            return Empty(catalog, id);
+        }
+        var metadata = result.Table.Metadata;
+        long parent = metadata.Snapshots.First(s => s.SnapshotId == result.SnapshotId).ParentSnapshotId
+            ?? throw new InvalidOperationException("ewiceberg: the DELETE's snapshot has no parent");
+        return RowsOfKeys(metadata, parent, resolver, outcome.KeyColumns, outcome.Keys);
+    }
+
+    /// <summary><c>UPDATE ... RETURNING</c>: the updated rows, every column in table order, read from the MERGE's own
+    /// snapshot, so the values are the ones stored (after the store assignment's conversions).</summary>
+    public static IArrowArrayStream UpdateReturning(ICatalog catalog, StorageResolver resolver, TableIdentifier id,
+                                                    int setColumnCount, IArrowArrayStream data)
+    {
+        var outcome = UpdateCore(catalog, resolver, id, setColumnCount, data);
+        if (outcome.Result is not { } result)
+        {
+            return Empty(catalog, id);
+        }
+        return RowsOfKeys(result.Table.Metadata, result.SnapshotId, resolver, outcome.KeyColumns, outcome.Keys);
+    }
+
+    private sealed record Outcome(long Count, IcebergMergeResult? Result, IReadOnlyList<NestedField> KeyColumns,
+                                  HashSet<KeyTuple> Keys);
+
+    private static Outcome DeleteCore(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys)
     {
         var table = catalog.LoadTableAsync(id).GetAwaiter().GetResult();
         var source = Source.Read(keys, setColumnCount: 0, CurrentSchema(table));
         try
         {
+            var distinct = new HashSet<KeyTuple>(source.Rows.Select(r => r.Key));
             if (source.RowCount == 0)
             {
-                return 0;
+                return new Outcome(0, null, source.KeyColumns, distinct);
             }
-            var distinct = new HashSet<KeyTuple>(source.Rows.Select(r => r.Key));
             RefuseDuplicates(table, resolver, source.KeyColumns, distinct);
             var options = new MergeOptions
             {
@@ -84,7 +124,7 @@ internal static class IcebergKeyDml
                 .MergeAsync(source.Batches, options).GetAwaiter().GetResult();
             Log.LogDebug("iceberg {Table}: DELETE by {Count} identifier key(s) -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
                          id, distinct.Count, result.SnapshotId, result.Mode, result.Metrics.NumTargetRowsMatchedDeleted);
-            return result.Metrics.NumTargetRowsMatchedDeleted;
+            return new Outcome(result.Metrics.NumTargetRowsMatchedDeleted, result, source.KeyColumns, distinct);
         }
         finally
         {
@@ -92,8 +132,8 @@ internal static class IcebergKeyDml
         }
     }
 
-    public static long Update(ICatalog catalog, StorageResolver resolver, TableIdentifier id, int setColumnCount,
-                              IArrowArrayStream data)
+    private static Outcome UpdateCore(ICatalog catalog, StorageResolver resolver, TableIdentifier id, int setColumnCount,
+                                      IArrowArrayStream data)
     {
         var table = catalog.LoadTableAsync(id).GetAwaiter().GetResult();
         var source = Source.Read(data, setColumnCount, CurrentSchema(table));
@@ -101,7 +141,7 @@ internal static class IcebergKeyDml
         {
             if (source.RowCount == 0)
             {
-                return 0;
+                return new Outcome(0, null, source.KeyColumns, new HashSet<KeyTuple>());
             }
             // A key handed over twice: drop a repeat with the same values, refuse one with different values.
             var first = new Dictionary<KeyTuple, SourceRow>();
@@ -123,12 +163,18 @@ internal static class IcebergKeyDml
                 }
                 first[row.Key] = row;
             }
+            var keys = first.Keys.ToHashSet();
             // First the table's own duplicates (the likelier cause of a key handed over twice), then the statement's.
-            RefuseDuplicates(table, resolver, source.KeyColumns, first.Keys.ToHashSet());
+            RefuseDuplicates(table, resolver, source.KeyColumns, keys);
             if (conflicting)
             {
                 throw new InvalidOperationException(
                     "ewiceberg: the UPDATE assigns two different values to one row (it matched more than once)");
+            }
+            if (source.SetColumns.Count == 0)
+            {
+                throw new NotSupportedException(
+                    "ewiceberg: this UPDATE sets only identifier fields, each to its own value; there is nothing to change");
             }
             var options = new MergeOptions
             {
@@ -138,14 +184,88 @@ internal static class IcebergKeyDml
             var result = new EngineeredWood.Iceberg.Data.IcebergTable(catalog, id, resolver)
                 .MergeAsync(source.Without(drop), options).GetAwaiter().GetResult();
             Log.LogDebug("iceberg {Table}: UPDATE of {Columns} by {Count} identifier key(s) -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
-                         id, string.Join(",", source.SetColumns.Select(f => f.Name)), first.Count, result.SnapshotId,
+                         id, string.Join(",", source.SetColumns.Select(f => f.Name)), keys.Count, result.SnapshotId,
                          result.Mode, result.Metrics.NumTargetRowsMatchedUpdated);
-            return result.Metrics.NumTargetRowsMatchedUpdated;
+            return new Outcome(result.Metrics.NumTargetRowsMatchedUpdated, result, source.KeyColumns, keys);
         }
         finally
         {
             source.Dispose();
         }
+    }
+
+    /// <summary>The table's columns as the host sees them (the scan's Arrow schema, uuid annotated).</summary>
+    public static ArrowSchema HostSchema(IceSchema schema) =>
+        IcebergTableBinding.Annotate(IcebergArrowSchema.ToArrowSchema(schema), schema);
+
+    private static IArrowArrayStream Empty(ICatalog catalog, TableIdentifier id) =>
+        new InMemoryArrayStream(HostSchema(CurrentSchema(catalog.LoadTableAsync(id).GetAwaiter().GetResult())),
+                                System.Array.Empty<RecordBatch>());
+
+    // The rows holding the keys in one snapshot, every column in table order. The scan prunes by the first key column;
+    // the full keys are compared here.
+    private static IArrowArrayStream RowsOfKeys(TableMetadata metadata, long snapshotId, StorageResolver resolver,
+                                                IReadOnlyList<NestedField> keyColumns, HashSet<KeyTuple> keys)
+    {
+        var scan = new TableScan(metadata, resolver).UseSnapshot(snapshotId);
+        if (LeadFilter(keyColumns, keys) is { } filter)
+        {
+            scan = scan.Filter(filter);
+        }
+        var plan = scan.PlanFilesAsync().AsTask().GetAwaiter().GetResult();
+        var outSchema = HostSchema(plan.Schema);
+        var positions = keyColumns.Select(k => plan.Schema.Fields.ToList().FindIndex(f => f.Id == k.Id)).ToArray();
+        var batches = new List<RecordBatch>();
+        try
+        {
+            foreach (var batch in new IcebergTableReader(metadata, resolver).ReadAsync(plan, plan.Schema)
+                         .ToBlockingEnumerable())
+            {
+                using (batch)
+                {
+                    var keep = new List<int>();
+                    for (int r = 0; r < batch.Length; r++)
+                    {
+                        var values = new object?[positions.Length];
+                        for (int c = 0; c < positions.Length; c++)
+                        {
+                            values[c] = Scalar(batch.Column(positions[c]), r, keyColumns[c].Name);
+                        }
+                        if (keys.Contains(new KeyTuple(values)))
+                        {
+                            keep.Add(r);
+                        }
+                    }
+                    if (keep.Count == 0)
+                    {
+                        continue;
+                    }
+                    var rows = keep.ToArray();
+                    var columns = Enumerable.Range(0, batch.ColumnCount)
+                        .Select(c => EngineeredWood.Arrow.ArrowCompute.Take(batch.Column(c), rows)).ToList();
+                    batches.Add(new RecordBatch(outSchema, columns, rows.Length));
+                }
+            }
+        }
+        catch
+        {
+            foreach (var b in batches)
+            {
+                b.Dispose();
+            }
+            throw;
+        }
+        return new InMemoryArrayStream(outSchema, batches);
+    }
+
+    // A superset filter for the keys by the first key column, or null when one of its values has no literal.
+    private static Predicate? LeadFilter(IReadOnlyList<NestedField> keyColumns, HashSet<KeyTuple> keys)
+    {
+        var lead = keyColumns[0];
+        var literals = keys.Select(k => k.Values[0]).Distinct().Select(v => v is null ? null : Literal(lead, v)).ToList();
+        return literals.Count > 0 && literals.All(l => l is not null)
+            ? EngineeredWood.Expressions.Expressions.In(lead.Name, literals.Select(l => l!.Value).ToArray())
+            : null;
     }
 
     /// <summary>The literal engineered-wood's binder takes for a value of <paramref name="type"/>: a date as
@@ -219,12 +339,10 @@ internal static class IcebergKeyDml
     private static void RefuseDuplicates(IceTable table, StorageResolver resolver, IReadOnlyList<NestedField> keyColumns,
                                          HashSet<KeyTuple> keys)
     {
-        var lead = keyColumns[0];
-        var literals = keys.Select(k => k.Values[0]).Distinct().Select(v => v is null ? null : Literal(lead, v)).ToList();
         var scan = new TableScan(table.Metadata, resolver);
-        if (literals.All(l => l is not null))
+        if (LeadFilter(keyColumns, keys) is { } filter)
         {
-            scan = scan.Filter(EngineeredWood.Expressions.Expressions.In(lead.Name, literals.Select(l => l!.Value).ToArray()));
+            scan = scan.Filter(filter);
         }
         var plan = scan.PlanFilesAsync().AsTask().GetAwaiter().GetResult();
         var readFields = keyColumns.Select(k => plan.Schema.Fields.First(f => f.Id == k.Id)).ToList();
@@ -288,8 +406,13 @@ internal static class IcebergKeyDml
             {
                 var fields = stream.Schema.FieldsList;
                 var identifiers = IdentifierColumns(schema);
-                var setColumns = fields.Take(setColumnCount).Select(f => Column(schema, f.Name)).ToList();
+                var allSet = fields.Take(setColumnCount).Select(f => Column(schema, f.Name)).ToList();
                 var keyColumns = fields.Skip(setColumnCount).Select(f => Column(schema, f.Name)).ToList();
+                // A SET column that is a key column (DuckDB sets every column for an UPDATE ... RETURNING): its value
+                // must be the key itself, since a MERGE by key cannot change the key, and it leaves the source.
+                var keyOfSet = allSet.Select(c => keyColumns.FindIndex(k => k.Id == c.Id)).ToArray();
+                var keptSet = Enumerable.Range(0, setColumnCount).Where(i => keyOfSet[i] < 0).ToArray();
+                var setColumns = keptSet.Select(i => allSet[i]).ToList();
                 if (keyColumns.Count == 0 || keyColumns.Count != identifiers.Count
                     || keyColumns.Any(k => !identifiers.Contains(k.Name, StringComparer.Ordinal)))
                 {
@@ -297,11 +420,13 @@ internal static class IcebergKeyDml
                         $"ewiceberg: the row keys ({string.Join(", ", keyColumns.Select(k => k.Name))}) are not the " +
                         $"table's identifier fields ({string.Join(", ", identifiers)})");
                 }
-                // the table's own names, which the MERGE's keys and columns are
+                // the table's own names, which the MERGE's keys and columns are; the kept SET columns, then the keys
+                var sourceColumns = keptSet.Concat(Enumerable.Range(setColumnCount, keyColumns.Count)).ToArray();
                 var renamed = new ArrowSchema(
-                    fields.Select((f, i) => new Field(i < setColumnCount ? setColumns[i].Name : keyColumns[i - setColumnCount].Name,
-                                                      f.DataType, f.IsNullable, f.Metadata)).ToList(),
+                    sourceColumns.Select(i => new Field(i < setColumnCount ? allSet[i].Name : keyColumns[i - setColumnCount].Name,
+                                                        fields[i].DataType, fields[i].IsNullable, fields[i].Metadata)).ToList(),
                     stream.Schema.Metadata);
+                int keyOffset = setColumns.Count; // where the keys start in a source batch
                 var batches = new List<RecordBatch>();
                 var rows = new List<SourceRow>();
                 try
@@ -313,7 +438,31 @@ internal static class IcebergKeyDml
                             batch.Dispose();
                             continue;
                         }
-                        var named = new RecordBatch(renamed, batch.Arrays, batch.Length);
+                        for (int i = 0; i < setColumnCount; i++)
+                        {
+                            if (keyOfSet[i] < 0)
+                            {
+                                continue;
+                            }
+                            for (int r = 0; r < batch.Length; r++)
+                            {
+                                var newValue = new ValueKey(Scalar(batch.Column(i), r, allSet[i].Name));
+                                var key = new ValueKey(Scalar(batch.Column(setColumnCount + keyOfSet[i]), r, allSet[i].Name));
+                                if (!newValue.Equals(key))
+                                {
+                                    batch.Dispose();
+                                    throw new NotSupportedException(
+                                        $"ewiceberg: an UPDATE cannot change identifier field '{allSet[i].Name}' (it is the key " +
+                                        "the rows are matched by)");
+                                }
+                            }
+                        }
+                        var unused = Enumerable.Range(0, batch.ColumnCount).Except(sourceColumns).ToList();
+                        foreach (int i in unused)
+                        {
+                            batch.Column(i).Dispose();
+                        }
+                        var named = new RecordBatch(renamed, sourceColumns.Select(i => batch.Column(i)).ToList(), batch.Length);
                         batches.Add(named);
                         int b = batches.Count - 1;
                         for (int r = 0; r < named.Length; r++)
@@ -321,7 +470,7 @@ internal static class IcebergKeyDml
                             var key = new object?[keyColumns.Count];
                             for (int c = 0; c < keyColumns.Count; c++)
                             {
-                                key[c] = Scalar(named.Column(setColumnCount + c), r, keyColumns[c].Name)
+                                key[c] = Scalar(named.Column(keyOffset + c), r, keyColumns[c].Name)
                                     ?? throw new InvalidOperationException(
                                         $"ewiceberg: a row whose identifier field '{keyColumns[c].Name}' is NULL");
                             }
