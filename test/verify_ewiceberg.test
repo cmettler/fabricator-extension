@@ -389,16 +389,17 @@ SELECT min(_row_id), max(_row_id), count(DISTINCT _row_id), count(*) FROM ice.ew
 0	1999	2000	2000
 
 # ---------------------------------------------------------------------------------------------------------
-# 3. What engineered-wood cannot do yet is refused, not done partly. An Iceberg table offers no row identity, so the
-#    host refuses UPDATE / DELETE before the provider is asked (row-level changes wait for engineered-wood #956).
+# 3. What cannot be done is refused, not done partly. Row-level DELETE / UPDATE go through engineered-wood
+#    (#1107; verify_ewiceberg_dml.test) when the host hands the predicate over exactly; anything else takes the
+#    rowid path, and an Iceberg table offers no row identity, so the host refuses before the provider is asked.
 # ---------------------------------------------------------------------------------------------------------
 statement error
-DELETE FROM ew.ews.w_part WHERE id = 1;
+DELETE FROM ew.ews.w_part WHERE id % 2 = 1;
 ----
 requires a table with a primary key or unique index
 
 statement error
-UPDATE ew.ews.w_part SET name = 'x' WHERE id = 1;
+UPDATE ew.ews.w_part SET name = upper(name) WHERE id = 1;
 ----
 requires a table with a primary key or unique index
 
