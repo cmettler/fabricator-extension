@@ -19,6 +19,7 @@ using EngineeredWood.DeltaLake.Table;
 using EngineeredWood.IO;
 using EngineeredWood.Expressions;
 using EngineeredWood.Parquet;
+using EngineeredWood.TableFormat;
 using Microsoft.Extensions.Logging;
 
 namespace Fabricator.Bridge;

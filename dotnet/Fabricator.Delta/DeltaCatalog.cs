@@ -10,6 +10,7 @@ using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Apache.Arrow.Types;
 using EngineeredWood.DeltaLake.Table;
+using EngineeredWood.TableFormat;
 using Microsoft.Extensions.Logging;
 
 namespace Fabricator.Bridge;
