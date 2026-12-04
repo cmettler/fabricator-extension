@@ -50,10 +50,12 @@ internal sealed class DeltaFilterBuilder
         _typedLit = typedLit;
     }
 
-    private DeltaFilterBuilder(IReadOnlyList<object?> values, bool exact)
+    private DeltaFilterBuilder(IReadOnlyList<object?> values, bool exact,
+                               System.Func<string, object, LiteralValue?>? typedLit = null)
     {
         _values = values;
         _exact = exact;
+        _typedLit = typedLit;
     }
 
     /// <summary>
@@ -64,16 +66,26 @@ internal sealed class DeltaFilterBuilder
     /// <remarks>The host sends only what its strict serializer rendered exactly (one shape per node, constants of
     /// the column's own type), so a throw here means the two sides disagree about a shape — a loud failure of the
     /// statement, never a different set of rows.</remarks>
-    public static Predicate BuildExact(FilterNode? node, IReadOnlyList<object?> values)
+    public static Predicate BuildExact(FilterNode? node, IReadOnlyList<object?> values) =>
+        BuildExact(node, values, typedLit: null);
+
+    /// <summary><see cref="BuildExact(FilterNode?, IReadOnlyList{object?})"/> with the column-aware literal hook of
+    /// the constructor that takes one (Iceberg's typed constants: temporal and binary).</summary>
+    public static Predicate BuildExact(FilterNode? node, IReadOnlyList<object?> values,
+                                       System.Func<string, object, LiteralValue?>? typedLit)
     {
         if (node is null)
         {
             return Expressions.True;
         }
-        return new DeltaFilterBuilder(values, exact: true).Build(node)
+        return new DeltaFilterBuilder(values, exact: true, typedLit).Build(node)
             ?? throw new System.NotSupportedException(
-                "fabricator: this DELETE predicate has no exact Delta form (node '" + node.Op + "')");
+                "fabricator: this predicate has no exact form (node '" + node.Op + "')");
     }
+
+    /// <summary>A constant as the literal the exact build would make of it, or null when it has none (temporal
+    /// values other than a date, GUIDs, bytes: a caller that knows the column maps those itself).</summary>
+    public static LiteralValue? Literal(object value) => Lit(value, exact: true);
 
     /// <summary>Maps the node to a predicate, or null if it can't be safely pushed.</summary>
     public Predicate? Build(FilterNode? node) => node?.Op switch

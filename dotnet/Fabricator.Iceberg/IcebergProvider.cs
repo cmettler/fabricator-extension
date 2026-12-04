@@ -252,7 +252,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
 
     // ---- writes: CREATE / DROP, INSERT and CREATE TABLE AS through engineered-wood's IcebergTable ----
     // Each statement commits on its own (an Iceberg snapshot per statement); a DuckDB ROLLBACK does not undo it.
-    // Row-level UPDATE / DELETE wait for engineered-wood #956.
+    // Row-level UPDATE / DELETE: IcebergTableBinding.DeleteWhere / UpdateWhere (engineered-wood #1107), for a predicate
+    // the host hands over exactly. The rowid path below has no row id to work with.
 
     private static NotSupportedException NotYet(string what) =>
         new($"ewiceberg (an experiment, docs/iceberg-provider.md): {what} is not supported");
@@ -328,13 +329,13 @@ internal sealed class IcebergCatalog : IProviderCatalog
     public long ExecuteDelete(string schemaName, string tableName, IArrowArrayStream keys)
     {
         keys.Dispose();
-        throw NotYet("DELETE (row-level deletes wait for engineered-wood #956)");
+        throw NotYet("a DELETE whose predicate has no exact form (only exact predicates are handed over)");
     }
 
     public long ExecuteUpdate(string schemaName, string tableName, int setColumnCount, IArrowArrayStream data)
     {
         data.Dispose();
-        throw NotYet("UPDATE (row-level changes wait for engineered-wood #956)");
+        throw NotYet("an UPDATE whose predicate or SET values have no exact form (only exact ones are handed over)");
     }
 
     public IArrowArrayStream InsertReturning(string schemaName, string tableName, IArrowArrayStream rows)

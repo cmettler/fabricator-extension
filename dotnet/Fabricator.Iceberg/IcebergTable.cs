@@ -15,6 +15,7 @@ using EngineeredWood.Iceberg;
 using EngineeredWood.Iceberg.Data;
 using EngineeredWood.Iceberg.Expressions;
 using EngineeredWood.IO;
+using EngineeredWood.TableFormat;
 using Fabricator.Bridge;
 using Microsoft.Extensions.Logging;
 using ArrowSchema = Apache.Arrow.Schema;
@@ -58,7 +59,7 @@ internal sealed class IcebergTable : ITable
         }
         var resolver = _catalog.Register(table.Metadata.Location);
         // A catalog that vends credentials gives the table a resolver of its own, with ours as the fallback.
-        return new IcebergTableBinding(table, table.Resolver ?? resolver, at);
+        return new IcebergTableBinding(_catalog.Catalog, table, table.Resolver ?? resolver, at);
     }
 }
 
@@ -67,18 +68,20 @@ internal sealed class IcebergTable : ITable
 /// plans with engineered-wood's <see cref="TableScan"/> and reads with its <see cref="IcebergTableReader"/>: delete
 /// files, residual filters and the field-id projection are all engineered-wood's.
 /// </summary>
-internal sealed class IcebergTableBinding : ITableBinding
+internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
 {
     private static readonly ILogger Log = FabricatorLog.CreateLogger("Fabricator.Iceberg");
 
+    private readonly ICatalog _catalog;
     private readonly IceTable _table;
     private readonly StorageResolver _resolver;
     private readonly TableAt? _at;
     private readonly Snapshot? _snapshot;
     private readonly IceSchema _schema;
 
-    public IcebergTableBinding(IceTable table, StorageResolver resolver, TableAt? at)
+    public IcebergTableBinding(ICatalog catalog, IceTable table, StorageResolver resolver, TableAt? at)
     {
+        _catalog = catalog;
         _table = table;
         _resolver = resolver;
         _at = at;
@@ -315,6 +318,120 @@ internal sealed class IcebergTableBinding : ITableBinding
             }
             yield return new RecordBatch(outSchema, keep, batch.Length);
         }
+    }
+
+    // ---- row-level DELETE and UPDATE: engineered-wood's IcebergTable.DeleteAsync / UpdateAsync (#1107) ----
+    // The host hands over a predicate only when every node rendered exactly (and, for an UPDATE, every SET value: a
+    // constant, a column, integer + - *); anything else takes the rowid path, which this table does not offer, and
+    // fails there. Each statement commits a snapshot of its own, as an INSERT does; a DuckDB ROLLBACK does not undo
+    // it. Copy-on-write or merge-on-read and the isolation level are the table's (write.delete.mode,
+    // write.update.mode, write.*.isolation-level), as Spark reads them.
+
+    public bool SupportsDeleteWhere => _at is null;
+
+    public bool SupportsUpdateWhere => _at is null;
+
+    // Each statement commits on its own, so a later one sees every earlier one: no reason to keep the shortcut to
+    // autocommit statements.
+    bool IDeleteWhereShape.DeleteWhereAutocommitOnly => false;
+
+    IReadOnlyList<string>? IDeleteWhereShape.DeleteWhereColumns => null;
+
+    // engineered-wood compares strings as Spark does, by their UTF-8 bytes: DuckDB's order, no collation.
+    bool IDeleteWhereShape.ExactStrings => true;
+
+    public long DeleteWhere(FilterNode? filter, IArrowArrayStream? filterValues)
+    {
+        var values = FilterConstants.Read(filterValues);
+        var predicate = DeltaFilterBuilder.BuildExact(filter, values, TypedLiteral);
+        var result = Facade().DeleteAsync(predicate).GetAwaiter().GetResult();
+        Log.LogDebug("iceberg {Table}: DELETE {Filter} -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
+                     _table.Identifier, predicate, result.SnapshotId, result.Mode, result.RowsAffected);
+        // null: the filter matched every row of every file it planned, and engineered-wood removed those files
+        // without reading them, as Spark does
+        return result.RowsAffected ?? RowsOfRemovedFiles(result.Table.Metadata, result.SnapshotId);
+    }
+
+    public long UpdateWhere(IReadOnlyList<SetAssignment> set, FilterNode? filter, IArrowArrayStream? filterValues)
+    {
+        var values = FilterConstants.Read(filterValues);
+        var predicate = DeltaFilterBuilder.BuildExact(filter, values, TypedLiteral);
+        var assignments = set.Select(a => new ColumnAssignment(a.Col, Value(a.Col, a.Value, values))).ToList();
+        var result = Facade().UpdateAsync(predicate, assignments).GetAwaiter().GetResult();
+        Log.LogDebug("iceberg {Table}: UPDATE {Set} WHERE {Filter} -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
+                     _table.Identifier, string.Join(", ", assignments), predicate, result.SnapshotId, result.Mode,
+                     result.RowsAffected);
+        return result.RowsAffected ?? 0;
+    }
+
+    private EngineeredWood.Iceberg.Data.IcebergTable Facade() =>
+        new(_catalog, _table.Identifier, _resolver);
+
+    // A SET value as engineered-wood's expression: the column's own literal for a constant (the typed hook first, so a
+    // date or timestamp is the column's kind), a column reference, or Spark's + - * (ANSI: an overflow throws, as
+    // DuckDB's does).
+    private Expression Value(string column, ValueNode node, IReadOnlyList<object?> values)
+    {
+        switch (node.Op)
+        {
+            case "const":
+                if (node.Val is not int i || i < 0 || i >= values.Count)
+                {
+                    throw new NotSupportedException("ewiceberg: a SET constant without a readable value");
+                }
+                if (values[i] is not { } v)
+                {
+                    return EngineeredWood.Expressions.Expressions.Lit(LiteralValue.Null);
+                }
+                var literal = TypedLiteral(column, v) ?? DeltaFilterBuilder.Literal(v)
+                    ?? throw new NotSupportedException($"ewiceberg: a SET value of type {v.GetType().Name} has no literal");
+                return EngineeredWood.Expressions.Expressions.Lit(literal);
+            case "col":
+                return EngineeredWood.Expressions.Expressions.Ref(node.Col
+                    ?? throw new NotSupportedException("ewiceberg: a SET column reference without a name"));
+            case "+" or "-" or "*":
+                if (node.Children is not { Count: 2 } children)
+                {
+                    throw new NotSupportedException($"ewiceberg: '{node.Op}' needs two operands");
+                }
+                return EngineeredWood.Expressions.Expressions.Call(node.Op,
+                    Value(column, children[0], values), Value(column, children[1], values));
+            default:
+                throw new NotSupportedException($"ewiceberg: a SET value '{node.Op}' is not supported");
+        }
+    }
+
+    // The rows a whole-file DELETE removed: the live rows, in the snapshot it replaced, of each data file that snapshot
+    // held and this one does not (a file's record count, less its deletes when it has any). Exact also when the
+    // commit was retried over a concurrent one, which a count of the filter over the old snapshot would not be.
+    private long RowsOfRemovedFiles(TableMetadata metadata, long snapshotId)
+    {
+        var snapshot = metadata.Snapshots.First(s => s.SnapshotId == snapshotId);
+        if (snapshot.ParentSnapshotId is not long parentId)
+        {
+            return 0;
+        }
+        var kept = new TableScan(metadata, _resolver).UseSnapshot(snapshotId).PlanFilesAsync().AsTask()
+            .GetAwaiter().GetResult().Tasks.Select(t => t.File.FilePath).ToHashSet(StringComparer.Ordinal);
+        var before = new TableScan(metadata, _resolver).UseSnapshot(parentId).PlanFilesAsync().AsTask()
+            .GetAwaiter().GetResult();
+        var positions = new IceSchema(before.Schema.SchemaId, new[] { MetadataColumns.RowPosition });
+        var reader = new IcebergTableReader(metadata, _resolver);
+        long rows = 0;
+        foreach (var task in before.Tasks.Where(t => !kept.Contains(t.File.FilePath)))
+        {
+            if (task.Deletes.Count == 0)
+            {
+                rows += task.File.RecordCount;
+                continue;
+            }
+            foreach (var batch in reader.ReadAsync(task, positions).ToBlockingEnumerable())
+            {
+                rows += batch.Length;
+                batch.Dispose();
+            }
+        }
+        return rows;
     }
 
     public void Dispose()
