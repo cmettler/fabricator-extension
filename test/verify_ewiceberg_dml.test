@@ -1239,14 +1239,22 @@ SELECT count(*) FROM ((SELECT * FROM ice.ewdml.k_comp EXCEPT ALL SELECT * FROM t
 ----
 0
 
-# engineered-wood cannot yet store into a timestamp column without a zone by conversion (its documented limit)
-statement error
+# an UPDATE of a timestamp column without a zone (the source column has the column's own type)
+query I
 UPDATE ew.ewdml.k_comp SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND b = 'b0';
 ----
-timestamp (without zone)
+1
+
+statement ok
+UPDATE truth_k_comp SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND b = 'b0';
 
 query I
 SELECT count(*) FROM ((SELECT * FROM ew.ewdml.k_comp EXCEPT ALL SELECT * FROM truth_k_comp) UNION ALL (SELECT * FROM truth_k_comp EXCEPT ALL SELECT * FROM ew.ewdml.k_comp));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.k_comp EXCEPT ALL SELECT * FROM truth_k_comp) UNION ALL (SELECT * FROM truth_k_comp EXCEPT ALL SELECT * FROM ice.ewdml.k_comp));
 ----
 0
 
@@ -1269,6 +1277,37 @@ query I
 SELECT count(*) FROM ew.ewdml.k_comp WHERE a = 0 AND b = 'b0';
 ----
 2
+
+# ---------------------------------------------------------------------------------------------------------
+# A value per row for 3000 rows (distinct values in every row) by the rowid route, one MERGE.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ew.ewdml.t_big;
+
+statement ok
+CREATE TABLE ew.ewdml.t_big WITH (format_version = '3', identifier_fields = 'id') AS SELECT i AS id, i * 10 AS v, 'n' || i AS s FROM range(1, 3001) r(i);
+
+statement ok
+CREATE TABLE truth_big AS SELECT i AS id, i * 10 AS v, 'n' || i AS s FROM range(1, 3001) r(i);
+
+# every row a different value
+query I
+UPDATE ew.ewdml.t_big SET v = v * 3 + id, s = s || '-' || (id % 97) WHERE id % 1 = 0;
+----
+3000
+
+statement ok
+UPDATE truth_big SET v = v * 3 + id, s = s || '-' || (id % 97) WHERE id % 1 = 0;
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ew.ewdml.t_big EXCEPT ALL SELECT * FROM truth_big) UNION ALL (SELECT * FROM truth_big EXCEPT ALL SELECT * FROM ew.ewdml.t_big));
+----
+0
+
+query I
+SELECT count(*) FROM ((SELECT * FROM ice.ewdml.t_big EXCEPT ALL SELECT * FROM truth_big) UNION ALL (SELECT * FROM truth_big EXCEPT ALL SELECT * FROM ice.ewdml.t_big));
+----
+0
 
 # ---------------------------------------------------------------------------------------------------------
 # A table without identifier fields has no row identity: what the host cannot hand over exactly is refused.

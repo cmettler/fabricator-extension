@@ -142,6 +142,8 @@ KSTEPS = [
     ("a DELETE on a timestamp range (the predicate route keeps timestamps out)",
      "DELETE FROM {t} WHERE ts >= TIMESTAMP '2024-01-01 10:00:00' AND ts < TIMESTAMP '2024-01-01 20:00:00'"),
     ("an UPDATE of a timestamptz column", "UPDATE {t} SET tz = TIMESTAMPTZ '2030-01-01 12:00:00+00' WHERE a = 3 AND v < 30"),
+    ("an UPDATE of a timestamp column without a zone (the source column has the column's own type)",
+     "UPDATE {t} SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND b = 'b0'"),
 ]
 truth.execute("CREATE TABLE k (a INTEGER, b VARCHAR, v BIGINT, ts TIMESTAMP, tz TIMESTAMPTZ, PRIMARY KEY (a, b))")
 truth.execute("INSERT INTO k " + KSRC)
@@ -154,13 +156,6 @@ stmt(f"INSERT INTO {kt} {KSRC}")
 stmt(f"CREATE TABLE {ktr} AS {KSRC}")
 for (what, sql), n in zip(KSTEPS, kcounts):
     dml(what, sql, kt, ktr, "ice.ewdml.k_comp", n)
-w("# engineered-wood cannot yet store into a timestamp column without a zone by conversion (its documented limit)")
-w("statement error")
-w(f"UPDATE {kt} SET ts = TIMESTAMP '2030-01-01 12:00:00' WHERE a = 0 AND b = 'b0';")
-w("----")
-w("timestamp (without zone)")
-w("")
-same(kt, ktr)
 w("# Iceberg does not enforce identifier fields: a statement whose keys name more rows than it selected is refused,")
 w("# with nothing changed")
 stmt(f"INSERT INTO {kt} VALUES (0, 'b0', -1, TIMESTAMP '2024-02-01', TIMESTAMPTZ '2024-02-01 00:00:00+00')")
@@ -179,6 +174,19 @@ w(f"SELECT count(*) FROM {kt} WHERE a = 0 AND b = 'b0';")
 w("----")
 w("2")
 w("")
+
+# ---- a value per row for thousands of rows: the MERGE's source, no limit on distinct values
+w("# " + "-" * 105)
+w("# A value per row for 3000 rows (distinct values in every row) by the rowid route, one MERGE.")
+w("# " + "-" * 105)
+BSRC = "SELECT i AS id, i * 10 AS v, 'n' || i AS s FROM range(1, 3001) r(i)"
+truth.execute("CREATE TABLE big AS " + BSRC)
+bcount = truth.execute("UPDATE big SET v = v * 3 + id, s = s || '-' || (id % 97) WHERE id % 1 = 0").fetchone()[0]
+stmt("DROP TABLE IF EXISTS ew.ewdml.t_big")
+stmt(f"CREATE TABLE ew.ewdml.t_big WITH (format_version = '3', identifier_fields = 'id') AS {BSRC}")
+stmt(f"CREATE TABLE truth_big AS {BSRC}")
+dml("every row a different value", "UPDATE {t} SET v = v * 3 + id, s = s || '-' || (id % 97) WHERE id % 1 = 0",
+    "ew.ewdml.t_big", "truth_big", "ice.ewdml.t_big", bcount)
 
 # ---- without identifier fields the rowid route stays closed
 w("# " + "-" * 105)
@@ -210,4 +218,4 @@ w("")
 
 out = root + '/test/verify_ewiceberg_dml.test'
 open(out, 'w', encoding='utf-8', newline='\n').write("\n".join(L))
-print(out, len(L), 'lines; counts', counts, 'final', final, 'k', kcounts)
+print(out, len(L), 'lines; counts', counts, 'final', final, 'k', kcounts, 'big', bcount)

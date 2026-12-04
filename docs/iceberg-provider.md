@@ -260,11 +260,14 @@ Iceberg has no identity (auto-increment) column. Its primary key is the schema's
 `double`, not inside a list or map, and **not enforced**. `ewiceberg` now reports them as the table's row identity
 (top-level ones; a table with one inside a struct keeps none). So what the host cannot hand over exactly (a function in
 the WHERE or a SET value, a TIMESTAMP constant, §0d) takes the host's rowid route: DuckDB evaluates the statement
-itself and hands over the key of every row to change and, for an UPDATE, its new values. `IcebergKeyDml` turns the keys
-into engineered-wood's filter (`key IN (...)`, an OR of ANDs for a compound key) and calls `DeleteAsync` /
-`UpdateAsync`: one snapshot, in the table's mode at its isolation level, as the predicate route. An UPDATE's values
-become one `CASE` per assigned column, rows with equal values sharing a branch (`CASE WHEN key IN (...) THEN v ...`);
-more than 1000 different values in one column is refused (that is MERGE, engineered-wood #1108).
+itself and hands over the key of every row to change and, for an UPDATE, its new values. Since engineered-wood's MERGE
+landed (#1108, `37e05187`, taken by the experiment the same day) those rows are the SOURCE of a MERGE by key
+(`IcebergTable.MergeAsync`): a DELETE is `WHEN MATCHED THEN DELETE`, an UPDATE `WHEN MATCHED THEN UPDATE SET c =
+source.c, ...`. One snapshot, in the table's `write.merge.mode` at its isolation level, and only the files the source
+keys' range can reach are read. (The first cut built a key filter and one CASE per assigned column; it could not take
+more than 1000 different values per column, and could not store into a TIMESTAMP column without a zone, both because
+the values travelled as literals. The MERGE's source carries them in the column's own Arrow type, so both limits are
+gone.) A key handed over twice is dropped when its values agree and refused when they do not.
 
 **Setting them.** `CREATE TABLE ... PRIMARY KEY (a, b)` writes them; a CREATE TABLE AS takes
 `WITH (identifier_fields = 'id')`; a table Spark gave `SET IDENTIFIER FIELDS` has them already.
@@ -283,9 +286,15 @@ nothing changed. A table without identifier fields still refuses and is still se
 the duplicate check off fails at the duplicate DELETE; every CASE branch given the first group's value fails at the
 first per-row UPDATE.
 
-**Still refused:** an UPDATE storing a value into a TIMESTAMP (without zone) column: engineered-wood's documented limit
-(its evaluator has no cast to `timestamp_ntz`, and there is no zone-less timestamp literal); TIMESTAMPTZ works. Not
-built: identifier fields inside a struct, RETURNING, MERGE.
+**Measured on the MERGE route** (287): as above, plus an UPDATE of a TIMESTAMP column without a zone by the rowid route
+(refused by the literal route: engineered-wood's evaluator has no cast to `timestamp_ntz`, so the predicate route still
+cannot do it), and a value per row for 3000 rows, all different. Mutants: the duplicate check off fails at the
+duplicate DELETE; the MERGE setting only the first assigned column fails at the first two-column UPDATE.
+
+**DuckDB's MERGE INTO** works on such a table (measured: update, delete and insert in one statement, right result), but
+the host lowers it to its rowid operations, so it commits THREE snapshots (update, delete, insert), not one: not
+atomic, and a reader can see the steps. One snapshot needs a MERGE shortcut from the host to `MergeAsync`. Not built:
+identifier fields inside a struct, RETURNING.
 
 ## 1. What engineered-wood has
 
