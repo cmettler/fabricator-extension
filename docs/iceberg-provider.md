@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h, the file-system catalog's commits on s3 in §0i: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h, the file-system catalog's commits on s3 in §0i, Microsoft Fabric's OneLake Iceberg catalog in §0j (read and write; a OneLake defect found): no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -538,6 +538,60 @@ at ATTACH, as the Delta provider's does (READ_ONLY stays silent; an ATTACH witho
 branch on it, DuckDB's `iceberg_scan` reading the result by its path, no branch left in the newest metadata version;
 §7 the warning (two of four ATTACHes). The race itself cannot run in a sequential suite: the guard-off mutant passes
 the suite and loses 18 commits in the race; the warning-off mutant fails §7.
+
+## 0j. Microsoft Fabric's OneLake Iceberg catalog (2026-12-05)
+
+The user asked to test Fabric's Iceberg REST catalog with the stored service principal, as the Delta provider was
+tested on Fabric ([Microsoft's guide](https://learn.microsoft.com/en-us/fabric/onelake/table-apis/iceberg-table-apis-get-started)).
+The endpoint is `https://onelake.table.fabric.microsoft.com/iceberg`, the warehouse `<workspace>/<item>` (IDs, or
+`Test/LH.Lakehouse`), the bearer token Entra's for `https://storage.azure.com/.default`. A Delta table appears as
+VIRTUAL Iceberg metadata (format v2, written by XTable, `XTABLE_METADATA.sourceIdentifier` = the Delta version it was
+synced from) and takes no commits; a native Iceberg table created through the catalog does.
+
+**Built** (needed to reach it at all):
+- `ATTACH 'Test/LH.Lakehouse' AS fab (TYPE fabricator, PROVIDER 'ewiceberg', endpoint
+  'https://onelake.table.fabric.microsoft.com/iceberg', SECRET fabric_sp)`: the named azure secret rides the connection
+  string (the Delta provider's marker), and every catalog request carries an Entra token from it
+  (`AzureBearerHandler`; `authorization_type 'azure'` is the default when an azure secret is named, `oauth2_scope`
+  overrides the scope). Any provider of the azure secret works (service principal, managed identity, CLI chain).
+- Files go through the direct ADLS Gen2 file system with that secret, as the Delta provider's do (`FileSystemFor` sets
+  the ambient ADLS credential beside the s3 one).
+- OneLake names a table's location by workspace and item NAME over `abfss://`, but its manifests and data by GUID over
+  `abfs://`. Two fixes: every root a table's metadata names is registered (location, `write.*.path`, each snapshot's
+  manifest list: `RegisterTable` / `ResolverFor`, also when a REST table has a resolver of its own), and an `abfs://`
+  root is served by the file system for the same container over `abfss://` (the resolver hands paths relative to the
+  prefix; Azure storage is HTTPS either way). The vended SAS credentials are not used: engineered-wood keeps them but
+  builds no storage client from them.
+
+**Read, measured** on `Test/LH` (30 tables: 8 TPC-H, 19 in `dbo`, 3 dbt models), `ewiceberg` against the Delta provider
+on the same tables AT the synced Delta version, `EXCEPT ALL` both ways (people-10m by count and a hash over all 10M
+rows): every count equal, and every row equal except where OneLake's metadata itself is wrong:
+- **⚠ A partitioned Delta table WITH COLUMN MAPPING gets NULL partition values in OneLake's virtual Iceberg
+  manifests.** `arrownet_rtpart`, `arrownet_rtcdfp`, `fabricator_partclust` and `frag` read their partition column as
+  NULL through `ewiceberg`, which is what the manifests say (`data_file.partition = {region: NULL}` for files under
+  `...=US/` and `.../APAC/`), and what the Iceberg spec tells a reader to use. Control, on Fabric, same day: two tables
+  written alike by the Delta provider, partitioned by `p`, synced to Iceberg after 8 and 16 s: with
+  `column_mapping 'none'` the manifests hold `a`, `b`, `c` and `ewiceberg` reads them; with `column_mapping 'name'` they
+  hold NULL. Delta keys partition values by the PHYSICAL name (`col-<uuid>`), and the conversion evidently looks them up
+  by the logical one. An Iceberg reader of such a table reads the column as NULL, so a filter on it is a wrong answer
+  (measured: `WHERE region = 'US'` 0 rows through `ewiceberg`, 3 through the Delta provider). Not engineered-wood's and not ours; reporting it to Microsoft is the user's call. (`test/repro/ewiceberg_fabric_partition_control.py`
+  creates and drops the two tables.)
+- `fabricator_migvar`: the virtual Iceberg schema leaves the VARIANT column out (Iceberg v2 has no variant).
+- DuckDB's own iceberg extension cannot read these virtual tables: "Iceberg schema 0 contains no fields" (OneLake writes
+  an empty schema 0 beside the current schema 1).
+
+**Write, measured** (`test/repro/ewiceberg_fabric_write.py`, native tables `ewice_w_cow` / `ewice_w_mor` in `dbo`,
+dropped at the end): CREATE (format v2), INSERT, DELETE and UPDATE by predicate and by the rowid route, MERGE INTO,
+copy-on-write and merge-on-read (position deletes), an explicit transaction with its branch (Fabric's commit endpoint
+accepts the `set-snapshot-ref` / `remove-snapshot-ref` updates; the branch was visible during the transaction and gone
+after COMMIT), a ROLLBACK, DROP. After every step `ewiceberg` and DuckDB's iceberg extension (Microsoft's setup, vended
+credentials) read the same rows.
+
+`verify_ewiceberg_txn` 452, `verify_ewiceberg` 231, `verify_ewiceberg_dml` 777, `verify_ewiceberg_ddl` 377 and the
+corpus 638 on the local rig are unchanged with these changes. Fabric itself is reached by the three scripts in
+`test/repro/` only (a live tenant, not a suite).
+
+STILL NO EW DEFECT.
 
 ## 1. What engineered-wood has
 

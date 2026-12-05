@@ -44,12 +44,16 @@ public sealed class IcebergProvider : IProvider
 {
     public string Name => "ewiceberg";
 
-    // An s3 secret's fields ride the connection string (the same marker the Delta provider uses), for SigV4.
+    // The named secret's fields ride the connection string (the markers the Delta provider uses): an s3 secret for
+    // SigV4 and the guarded commit (FileSystemFor); an azure secret for an Entra token on the REST catalog (Fabric's
+    // OneLake Iceberg catalog) and for the direct ADLS Gen2 file system on abfss://.
     public string BuildConnectionString(string secretType, IReadOnlyDictionary<string, string> fields,
                                         string baseConnString) =>
         secretType.Equals("s3", StringComparison.OrdinalIgnoreCase)
             ? S3CommitCredential.AppendMarker(baseConnString, fields)
-            : baseConnString;
+            : secretType.Equals("azure", StringComparison.OrdinalIgnoreCase)
+                ? FabricLakehouse.AppendCredMarker(baseConnString, fields)
+                : baseConnString;
 
     public IProviderCatalog OpenCatalog(string connectionString, string optionsJson) =>
         new IcebergCatalog(connectionString, optionsJson);
@@ -70,12 +74,17 @@ internal sealed class IcebergCatalog : IProviderCatalog
     // The s3 secret the ATTACH names: its keys sign SigV4, and they make the file system's commit primitive a real
     // put-if-absent (S3CommitFileSystem), which the file-system catalog's commits stand on.
     private readonly S3CommitCredential? _s3Credential;
+    // The azure secret the ATTACH names: the REST catalog's bearer token (AzureBearerHandler) and the abfss:// file
+    // system (AdlsGen2TableFileSystem, through FileSystemFor), as the Delta provider uses it.
+    private readonly AdlsCredential? _adlsCredential;
 
     public IcebergCatalog(string connectionString, string? optionsJson)
     {
-        var (warehouse, credential) = S3CommitCredential.Extract(connectionString);
+        var (withoutAzure, _, adls) = FabricLakehouse.Extract(connectionString);
+        var (warehouse, credential) = S3CommitCredential.Extract(withoutAzure);
         _warehouse = warehouse.Trim();
         _s3Credential = credential;
+        _adlsCredential = adls;
         var options = ReadOptions(optionsJson);
         string? endpoint = Get(options, "endpoint");
         if (endpoint is not null)
@@ -87,8 +96,19 @@ internal sealed class IcebergCatalog : IProviderCatalog
                     ? null
                     : HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
             };
-            string auth = Get(options, "authorization_type") ?? "none";
-            if (auth.Equals("sigv4", StringComparison.OrdinalIgnoreCase))
+            // the default: an Entra token when the ATTACH names an azure secret, else none
+            string auth = Get(options, "authorization_type") ?? (adls?.Token is not null ? "azure" : "none");
+            if (auth.Equals("azure", StringComparison.OrdinalIgnoreCase))
+            {
+                if (adls?.Token is not { } token)
+                {
+                    throw new ArgumentException(
+                        "ewiceberg: authorization_type 'azure' needs an azure secret with an Entra identity (ATTACH ... SECRET <name>)");
+                }
+                handler = new AzureBearerHandler(handler, token,
+                                                 Get(options, "oauth2_scope") ?? "https://storage.azure.com/.default");
+            }
+            else if (auth.Equals("sigv4", StringComparison.OrdinalIgnoreCase))
             {
                 if (credential?.KeyId is null || credential.Secret is null)
                 {
@@ -101,7 +121,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
             }
             else if (!auth.Equals("none", StringComparison.OrdinalIgnoreCase))
             {
-                throw new ArgumentException($"ewiceberg: authorization_type must be 'none' or 'sigv4', not '{auth}'");
+                throw new ArgumentException(
+                    $"ewiceberg: authorization_type must be 'none', 'sigv4' or 'azure', not '{auth}'");
             }
             _handler = handler;
             _catalog = RestCatalog.ConnectAsync(new RestCatalogOptions
@@ -155,10 +176,48 @@ internal sealed class IcebergCatalog : IProviderCatalog
             {
                 // outlivesThisCall: the scan reads lazily, on DuckDB's threads; the host sets the scan's own context
                 // before every pull, and the file system takes it from there (AmbientOpener), never from a capture.
-                _resolver.Register(root, FileSystemFor(root));
+                // abfs:// (ADLS without TLS in the name; OneLake's virtual Iceberg metadata names its manifests and
+                // data so) is served by the file system for the same container over abfss://: the resolver hands it
+                // paths relative to the prefix, and Azure storage is HTTPS either way.
+                string fsRoot = root.StartsWith("abfs://", StringComparison.OrdinalIgnoreCase)
+                    ? "abfss://" + root.Substring("abfs://".Length)
+                    : root;
+                _resolver.Register(root, FileSystemFor(fsRoot));
             }
         }
         return _resolver;
+    }
+
+    /// <summary>Makes every location <paramref name="metadata"/> names reachable: the table's own, the write paths
+    /// its properties set, and each snapshot's manifest list. They need not share a root: Microsoft Fabric's OneLake
+    /// catalog gives a table's location by workspace and item NAME over abfss://, and its manifests and data by GUID
+    /// over abfs://.</summary>
+    internal StorageResolver RegisterTable(TableMetadata metadata)
+    {
+        Register(metadata.Location);
+        foreach (var key in new[] { "write.data.path", "write.metadata.path", "write.folder-storage.path" })
+        {
+            if (metadata.Properties.TryGetValue(key, out var path) && path.Contains("://", StringComparison.Ordinal))
+            {
+                Register(path);
+            }
+        }
+        foreach (var snapshot in metadata.Snapshots)
+        {
+            if (snapshot.ManifestList.Contains("://", StringComparison.Ordinal))
+            {
+                Register(snapshot.ManifestList);
+            }
+        }
+        return _resolver;
+    }
+
+    /// <summary>The resolver a table's files are read and written through (its own, when a REST catalog vends
+    /// credentials, with ours as the fallback), after registering every root its metadata names.</summary>
+    internal StorageResolver ResolverFor(EngineeredWood.Iceberg.Table table)
+    {
+        var ours = RegisterTable(table.Metadata);
+        return table.Resolver ?? ours;
     }
 
     /// <summary>The file system for <paramref name="root"/>: DuckDB's, and on s3:// with the secret the ATTACH named,
@@ -170,7 +229,9 @@ internal sealed class IcebergCatalog : IProviderCatalog
     private EngineeredWood.IO.ITableFileSystem FileSystemFor(string root)
     {
         var prior = AmbientS3Credential.Current;
+        var priorAdls = AmbientAdlsCredential.Current;
         AmbientS3Credential.Current = _s3Credential;
+        AmbientAdlsCredential.Current = _adlsCredential;
         try
         {
             return TableFileSystems.Create(AmbientOpener.Current, root, outlivesThisCall: true);
@@ -178,6 +239,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         finally
         {
             AmbientS3Credential.Current = prior;
+            AmbientAdlsCredential.Current = priorAdls;
         }
     }
 
@@ -330,8 +392,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 tx?.Created(id);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = Register(table.Metadata.Location);
-            string? branch = tx?.BranchFor(_catalog, id, table.Resolver ?? resolver, rowLevel: false);
+            var resolver = ResolverFor(table);
+            string? branch = tx?.BranchFor(_catalog, id, resolver, rowLevel: false);
             var target = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
             long rows = 0;
             async IAsyncEnumerable<RecordBatch> Counted()
@@ -342,7 +404,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
                     yield return b;
                 }
             }
-            var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, table.Resolver ?? resolver);
+            var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, resolver);
             try
             {
                 var appended = facade.AppendAsync(Counted(), branch: branch).GetAwaiter().GetResult();
@@ -417,7 +479,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 return merge.StageDelete(_catalog, id, keys);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var resolver = ResolverFor(table);
             return IcebergKeyDml.Delete(_catalog, resolver, id, keys, BranchForRowLevel(id, resolver));
         }
         finally
@@ -436,7 +498,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 return merge.StageUpdate(_catalog, id, setColumnCount, data);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var resolver = ResolverFor(table);
             return IcebergKeyDml.Update(_catalog, resolver, id, setColumnCount, data, BranchForRowLevel(id, resolver));
         }
         finally
@@ -459,7 +521,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         try
         {
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var resolver = ResolverFor(table);
             return IcebergKeyDml.DeleteReturning(_catalog, resolver, id, keys, BranchForRowLevel(id, resolver));
         }
         finally
@@ -475,7 +537,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         try
         {
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var resolver = ResolverFor(table);
             return IcebergKeyDml.UpdateReturning(_catalog, resolver, id, setColumnCount, data,
                                                  BranchForRowLevel(id, resolver));
         }
@@ -495,7 +557,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         try
         {
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            var resolver = ResolverFor(table);
             var schema = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
             var outSchema = IcebergKeyDml.HostSchema(schema);
             async IAsyncEnumerable<RecordBatch> Kept()
@@ -677,7 +739,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         }
         using (state)
         {
-            state.Merge?.Commit(_catalog, t => t.Resolver ?? Register(t.Metadata.Location));
+            state.Merge?.Commit(_catalog, t => ResolverFor(t));
             state.Tx?.Commit(_catalog);
         }
     }

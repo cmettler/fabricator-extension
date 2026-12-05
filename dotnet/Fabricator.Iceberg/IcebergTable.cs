@@ -57,10 +57,9 @@ internal sealed class IcebergTable : ITable
         {
             throw new ObjectNotFoundException("table", $"{SchemaName}.{TableName}", e);
         }
-        var resolver = _catalog.Register(table.Metadata.Location);
         // A catalog that vends credentials gives the table a resolver of its own, with ours as the fallback. An explicit
         // transaction reads its pinned snapshot or its branch (IcebergTxn); a time-travel reference reads what it names.
-        return new IcebergTableBinding(_catalog.Catalog, table, table.Resolver ?? resolver, at,
+        return new IcebergTableBinding(_catalog.Catalog, table, _catalog.ResolverFor(table), at,
                                        at is null ? _catalog.ExplicitTxn(AmbientTransaction.Current) : null);
     }
 }
