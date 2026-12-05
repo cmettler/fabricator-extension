@@ -125,6 +125,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
                     $"ewiceberg: authorization_type must be 'none', 'sigv4' or 'azure', not '{auth}'");
             }
             _handler = handler;
+            if (endpoint.Contains("onelake", StringComparison.OrdinalIgnoreCase) && _warehouse.Contains('/'))
+            {
+                _oneLakeWorkspaces.Add(_warehouse.Substring(0, _warehouse.IndexOf('/')));
+            }
             _catalog = RestCatalog.ConnectAsync(new RestCatalogOptions
             {
                 Uri = new Uri(endpoint.EndsWith("/", StringComparison.Ordinal) ? endpoint : endpoint + "/"),
@@ -172,20 +176,68 @@ internal sealed class IcebergCatalog : IProviderCatalog
         string root = Root(location);
         lock (_gate)
         {
-            if (_registered.Add(root))
+            if (OneLakeRoot(root) is { } onelake)
             {
-                // outlivesThisCall: the scan reads lazily, on DuckDB's threads; the host sets the scan's own context
-                // before every pull, and the file system takes it from there (AmbientOpener), never from a capture.
-                // abfs:// (ADLS without TLS in the name; OneLake's virtual Iceberg metadata names its manifests and
-                // data so) is served by the file system for the same container over abfss://: the resolver hands it
-                // paths relative to the prefix, and Azure storage is HTTPS either way.
-                string fsRoot = root.StartsWith("abfs://", StringComparison.OrdinalIgnoreCase)
-                    ? "abfss://" + root.Substring("abfs://".Length)
-                    : root;
-                _resolver.Register(root, FileSystemFor(fsRoot));
+                // ⚠ OneLake names ONE table's files in two forms: by workspace and item NAME
+                // (abfss://Test@onelake.../LH.Lakehouse/...) and by GUID (abfss://<guid>@onelake.../<guid>/...), over
+                // abfs:// and abfss://, and which form a load response uses varies (measured 2026-12-05: a table
+                // written in one session listed its location by name; in the next its location and manifest list by
+                // GUID while the manifests inside still named the files by name). OneLake's DFS endpoint serves every
+                // form, so each workspace this catalog has seen on a host is registered under every spelling it has
+                // seen: a file named in a form no metadata field names is still reachable. (One registration covers
+                // abfs:// and abfss://: engineered-wood's StorageLocation makes them one Azure location.)
+                _oneLakeWorkspaces.Add(onelake.Workspace);
+                foreach (var workspace in _oneLakeWorkspaces)
+                {
+                    RegisterRoot($"abfss://{workspace}@{onelake.Host}");
+                }
+            }
+            else
+            {
+                RegisterRoot(root);
             }
         }
         return _resolver;
+    }
+
+    // Under _gate.
+    private void RegisterRoot(string root)
+    {
+        // abfs:// and abfss:// name one Azure location for engineered-wood: one registration, under abfss://
+        if (root.StartsWith("abfs://", StringComparison.OrdinalIgnoreCase))
+        {
+            root = "abfss://" + root.Substring("abfs://".Length);
+        }
+        if (_registered.Add(root))
+        {
+            // outlivesThisCall: the scan reads lazily, on DuckDB's threads; the host sets the scan's own context
+            // before every pull, and the file system takes it from there (AmbientOpener), never from a capture.
+            _resolver.Register(root, FileSystemFor(root));
+        }
+    }
+
+    // The workspaces (container names: a workspace's NAME or GUID) seen per OneLake host.
+    private readonly HashSet<string> _oneLakeWorkspaces = new(StringComparer.Ordinal);
+
+    // abfs[s]://<workspace>@<...onelake...fabric.microsoft.com>: the workspace and the host, else null.
+    private static (string Workspace, string Host)? OneLakeRoot(string root)
+    {
+        int scheme = root.IndexOf("://", StringComparison.Ordinal);
+        if (scheme < 0 || !root.StartsWith("abfs", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        string authority = root.Substring(scheme + 3);
+        int at = authority.IndexOf('@');
+        if (at <= 0)
+        {
+            return null;
+        }
+        string host = authority.Substring(at + 1);
+        return host.EndsWith(".fabric.microsoft.com", StringComparison.OrdinalIgnoreCase)
+               && host.Contains("onelake", StringComparison.OrdinalIgnoreCase)
+            ? (authority.Substring(0, at), host)
+            : null;
     }
 
     /// <summary>Makes every location <paramref name="metadata"/> names reachable: the table's own, the write paths

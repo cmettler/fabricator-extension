@@ -591,6 +591,31 @@ credentials) read the same rows.
 corpus 638 on the local rig are unchanged with these changes. Fabric itself is reached by the three scripts in
 `test/repro/` only (a live tenant, not a suite).
 
+**Follow-up the same day** (the user's questions):
+- **Column mapping mode.** The affected tables use `delta.columnMapping.mode = name`; the control was repeated with
+  `id`: NULL partition values too. Every column-mapped partitioned table is affected.
+- **IcebergCompat.** Microsoft recommends `IcebergCompatV2` (no deletion vectors) or `IcebergCompatV3` (with them) "for
+  the most complete conversion". engineered-wood writes all three versions (`delta.enableIcebergCompatV1/V2/V3`), and
+  each MATERIALIZES the partition columns in the Parquet files, so an Iceberg reader would find the values in the file
+  even if OneLake's manifests stayed NULL; whether OneLake then fills the manifests (which pruning needs) is NOT
+  measured. Our Delta provider refuses `delta.enable*` in `WITH` today, so testing it needs a small change first (a
+  `WITH (iceberg_compat = 'v2'|'v3')` key); V3 needs row tracking, which is on by default.
+- **Iceberg to Delta.** A native Iceberg table written through the catalog gets OneLake's virtual Delta log in 4 to 7 s
+  (`_delta_log/latest_conversion_log.txt`: "Succeeded"), and the Delta provider reads it. `test/repro/ewiceberg_fabric_types.py`
+  creates `dbo.ewice_types` (no partitions) and `dbo.ewice_types_part` (`PARTITIONED BY (cat, day(c_timestamptz))`),
+  23 columns of every type `ewiceberg` writes, 6 rows (extremes, NULLs, unicode, pre-1970), and LEAVES them for the
+  Fabric UI (SQL analytics endpoint, Spark). Through the Delta provider: every row equal to `ewiceberg`'s on the common
+  columns; the TIME column is dropped (as documented); the day transform adds a column `partition_col_DAY_c_timestamptz`
+  (DATE, the UTC day, right on every row incl. 1969-12-31). Not covered: Iceberg `uuid` (DuckDB's UUID reaches
+  `ewiceberg` as text and is written as a string) and `fixed`.
+- **⚠ A second session could not read a table the first had written** ("No file system is registered for
+  `abfss://Test@onelake...`"): the next load response named the table's location and manifest list by GUID while the
+  manifests inside named the files by workspace and item NAME, a root no metadata field names. Fixed: per OneLake host,
+  every workspace spelling the catalog has seen (the ATTACH path's, and any in a location, write path or manifest list)
+  is registered, and OneLake's DFS endpoint serves both forms. (engineered-wood's `StorageLocation` makes `abfs://` and
+  `abfss://` one Azure location, so one registration per workspace covers both schemes; registering both was refused as
+  a duplicate.) Local suites unchanged.
+
 STILL NO EW DEFECT.
 
 ## 1. What engineered-wood has
