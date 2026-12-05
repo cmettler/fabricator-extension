@@ -275,16 +275,21 @@ internal sealed class IcebergCatalog : IProviderCatalog
             {
                 return merge.StageInsert(_catalog, id, data); // a MERGE INTO's INSERT action: committed with the others
             }
+            var tx = ExplicitTxn(txnId);
             if (createTable)
             {
                 if (replace && _catalog.TableExistsAsync(id).GetAwaiter().GetResult())
                 {
+                    RefuseChanged(tx, id, "CREATE OR REPLACE");
                     _catalog.DropTableAsync(id).GetAwaiter().GetResult();
+                    tx?.Dropped(id);
                 }
                 Create(id, data.Schema, partitionColumns, optionsJson);
+                tx?.Created(id);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
             var resolver = Register(table.Metadata.Location);
+            string? branch = tx?.BranchFor(_catalog, id, table.Resolver ?? resolver, rowLevel: false);
             var target = table.Metadata.Schemas.First(s => s.SchemaId == table.Metadata.CurrentSchemaId);
             long rows = 0;
             async IAsyncEnumerable<RecordBatch> Counted()
@@ -298,7 +303,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
             var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, table.Resolver ?? resolver);
             try
             {
-                facade.AppendAsync(Counted()).GetAwaiter().GetResult();
+                var appended = facade.AppendAsync(Counted(), branch: branch).GetAwaiter().GetResult();
+                tx?.Appended(id, appended.AddedFiles);
             }
             catch (ArgumentException) when (rows == 0)
             {
@@ -369,7 +375,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 return merge.StageDelete(_catalog, id, keys);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            return IcebergKeyDml.Delete(_catalog, table.Resolver ?? Register(table.Metadata.Location), id, keys);
+            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            return IcebergKeyDml.Delete(_catalog, resolver, id, keys, BranchForRowLevel(id, resolver));
         }
         finally
         {
@@ -387,8 +394,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 return merge.StageUpdate(_catalog, id, setColumnCount, data);
             }
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            return IcebergKeyDml.Update(_catalog, table.Resolver ?? Register(table.Metadata.Location), id,
-                                        setColumnCount, data);
+            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            return IcebergKeyDml.Update(_catalog, resolver, id, setColumnCount, data, BranchForRowLevel(id, resolver));
         }
         finally
         {
@@ -410,7 +417,8 @@ internal sealed class IcebergCatalog : IProviderCatalog
         try
         {
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            return IcebergKeyDml.DeleteReturning(_catalog, table.Resolver ?? Register(table.Metadata.Location), id, keys);
+            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            return IcebergKeyDml.DeleteReturning(_catalog, resolver, id, keys, BranchForRowLevel(id, resolver));
         }
         finally
         {
@@ -425,8 +433,9 @@ internal sealed class IcebergCatalog : IProviderCatalog
         try
         {
             var table = _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
-            return IcebergKeyDml.UpdateReturning(_catalog, table.Resolver ?? Register(table.Metadata.Location), id,
-                                                 setColumnCount, data);
+            var resolver = table.Resolver ?? Register(table.Metadata.Location);
+            return IcebergKeyDml.UpdateReturning(_catalog, resolver, id, setColumnCount, data,
+                                                 BranchForRowLevel(id, resolver));
         }
         finally
         {
@@ -459,10 +468,13 @@ internal sealed class IcebergCatalog : IProviderCatalog
                     yield return b;
                 }
             }
+            var tx = ExplicitTxn(AmbientTransaction.Current);
+            string? branch = tx?.BranchFor(_catalog, id, resolver, rowLevel: false);
             var facade = new EngineeredWood.Iceberg.Data.IcebergTable(_catalog, id, resolver);
             try
             {
-                facade.AppendAsync(Kept()).GetAwaiter().GetResult();
+                var result = facade.AppendAsync(Kept(), branch: branch).GetAwaiter().GetResult();
+                tx?.Appended(id, result.AddedFiles);
             }
             catch (ArgumentException) when (appended.Sum(b => b.Length) == 0)
             {
@@ -503,6 +515,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
                 .Select(i => columns.FieldsList[int.Parse(i, System.Globalization.CultureInfo.InvariantCulture)].Name)
                 .ToList();
         Create(id, columns, partitionColumns, optionsJson, keyNames, defaults);
+        ExplicitTxn(AmbientTransaction.Current)?.Created(id);
     }
 
     public void DropTable(string schemaName, string tableName, bool ifExists)
@@ -512,7 +525,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
         {
             return;
         }
+        var tx = ExplicitTxn(AmbientTransaction.Current);
+        RefuseChanged(tx, id, "DROP TABLE");
         _catalog.DropTableAsync(id).GetAwaiter().GetResult();
+        tx?.Dropped(id);
     }
 
     public void CreateSchema(string schemaName, bool ifNotExists)
@@ -536,22 +552,36 @@ internal sealed class IcebergCatalog : IProviderCatalog
     }
 
     // ALTER TABLE through engineered-wood's SchemaUpdate, PartitionSpecUpdate and PropertiesUpdate (IcebergAlter).
-    public void AlterTable(AlterTableSpec spec, string schemaName, string tableName, Field? column) =>
+    public void AlterTable(AlterTableSpec spec, string schemaName, string tableName, Field? column)
+    {
+        if (ExplicitTxn(AmbientTransaction.Current) is not null)
+        {
+            throw new NotSupportedException(
+                "ewiceberg: ALTER TABLE inside an explicit transaction is not supported: an Iceberg schema belongs to the " +
+                "whole table, not to the transaction's branch, so a ROLLBACK could not undo it. Run it outside the " +
+                "transaction.");
+        }
         IcebergAlter.Apply(_catalog, Id(schemaName, tableName), spec, column);
+    }
 
-    // Transactions: each statement reads the current snapshot (or its AT) and each write commits by itself, with ONE
-    // exception: a MERGE INTO with two or more writing actions in an autocommit statement. The host marks it buffered
-    // (capability merge_single_commit: a second, explicit begin for the statement's transaction), its actions are
-    // staged, and the commit runs them as ONE engineered-wood MERGE (IcebergKeyDml.StagedMerge): one snapshot, nothing
-    // written when any action fails. Inside a user's transaction the mark is ignored: its later statements must see the
-    // MERGE's rows, so the actions commit one by one there, as before.
+    // Transactions. AUTOCOMMIT: each statement reads the current snapshot (or its AT) and each write commits by itself,
+    // with ONE exception: a MERGE INTO with two or more writing actions. The host marks it buffered (capability
+    // merge_single_commit: a second, explicit begin for the statement's transaction), its actions are staged, and the
+    // commit runs them as ONE engineered-wood MERGE (IcebergKeyDml.StagedMerge): one snapshot, nothing written when any
+    // action fails. EXPLICIT (BEGIN ... COMMIT): IcebergTxn, a branch per changed table, published at COMMIT; the
+    // MERGE mark is ignored there (its actions go to the branch one by one, and COMMIT publishes them together).
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, TxnState> _txns = new();
 
     private sealed class TxnState : IDisposable
     {
-        public TxnState(bool isExplicit) => Explicit = isExplicit;
+        public TxnState(bool isExplicit)
+        {
+            Explicit = isExplicit;
+            Tx = isExplicit ? new IcebergTxn() : null;
+        }
 
         public bool Explicit { get; }
+        public IcebergTxn? Tx { get; }
         public IcebergKeyDml.StagedMerge? Merge { get; set; }
 
         public void Dispose() => Merge?.Dispose();
@@ -559,6 +589,22 @@ internal sealed class IcebergCatalog : IProviderCatalog
 
     private IcebergKeyDml.StagedMerge? StagedMergeOf(long txn) =>
         _txns.TryGetValue(txn, out var state) ? state.Merge : null;
+
+    /// <summary>The explicit transaction <paramref name="txn"/> is, or null for an autocommit statement.</summary>
+    internal IcebergTxn? ExplicitTxn(long txn) => _txns.TryGetValue(txn, out var state) ? state.Tx : null;
+
+    private string? BranchForRowLevel(TableIdentifier id, StorageResolver resolver) =>
+        ExplicitTxn(AmbientTransaction.Current)?.BranchFor(_catalog, id, resolver, rowLevel: true);
+
+    private static void RefuseChanged(IcebergTxn? tx, TableIdentifier id, string what)
+    {
+        if (tx?.Changed(id) == true)
+        {
+            throw new NotSupportedException(
+                $"ewiceberg: {what} of {id}, which this transaction has changed, is not supported inside the transaction " +
+                "(it would act at once while the changes wait for COMMIT). COMMIT or ROLLBACK first.");
+        }
+    }
 
     public void BeginTransaction(bool isExplicit)
     {
@@ -590,6 +636,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
         using (state)
         {
             state.Merge?.Commit(_catalog, t => t.Resolver ?? Register(t.Metadata.Location));
+            state.Tx?.Commit(_catalog);
         }
     }
 
@@ -597,7 +644,10 @@ internal sealed class IcebergCatalog : IProviderCatalog
     {
         if (_txns.TryRemove(AmbientTransaction.Current, out var state))
         {
-            state.Dispose();
+            using (state)
+            {
+                state.Tx?.Rollback(_catalog);
+            }
         }
     }
 

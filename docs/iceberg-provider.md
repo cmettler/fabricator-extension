@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -105,7 +105,8 @@ with `arrow.uuid` -> uuid; HUGEINT, UBIGINT, INTERVAL, ENUM, UNION, BIT are refu
 the Arrow layout engineered-wood's writer takes (it casts nothing): small ints widened, the TIMESTAMPTZ zone label set
 to UTC, the list element and map key/value names. Partitioning: `PARTITIONED BY (col)` (identity) or
 `WITH (partition_spec = 'bucket(4, id), day(ts), truncate(3, name)')`; `WITH (format_version = '3')`; options with a dot
-in the name pass through as table properties. Each statement commits by itself (a DuckDB ROLLBACK does not undo it).
+in the name pass through as table properties. Each statement commits by itself (a DuckDB ROLLBACK does not undo it;
+since §0h an explicit transaction writes to a branch and COMMIT publishes it).
 UPDATE / DELETE: an Iceberg table offers no row identity, so the host refuses them before the provider is asked; row-
 level changes wait for EW #956. DuckDB's UUID reaches us as text (the boundary's standard encoding), so a UUID column
 is written as an Iceberg string.
@@ -227,7 +228,7 @@ column-typed literals the scan uses (`DeltaFilterBuilder.BuildExact` with the ty
 `IcebergTable.DeleteAsync` / `UpdateAsync`. The mode and the isolation level are the table's
 (`WITH ("write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read')`, default copy-on-write,
 serializable), as Spark reads them; each statement commits a snapshot of its own, like an INSERT, and a DuckDB
-ROLLBACK does not undo it. Two things of ours came with it:
+ROLLBACK does not undo it (until §0h: in an explicit transaction the snapshot goes to the transaction's branch). Two things of ours came with it:
 
 1. **The host's UPDATE gate passed a fixed `exact_strings = false`** to the exact serializer, where the DELETE gate
    reads the provider's flag. So every UPDATE with a string predicate went to the rowid path. It reads the flag now.
@@ -338,9 +339,9 @@ does not enforce identifier fields, so the three-snapshot path wrote a second ro
 a single statement: keys that name more rows than DuckDB selected, and one row changed by two actions. The checks read
 the snapshot current at the commit; what is left is the window between them and the commit.
 
-**⚠ Not in a user's transaction.** Inside BEGIN ... COMMIT every `ewiceberg` statement commits by itself, and the
-statements after the MERGE must read its rows, so there the mark is ignored and the actions commit one by one, as
-before. Not with RETURNING either (the host does not mark it: the returned rows are read back from each action's own
+**⚠ Not in a user's transaction.** Inside BEGIN ... COMMIT the statements after the MERGE must read its rows, so there
+the mark is ignored and the actions commit one by one (since §0h to the transaction's branch, which COMMIT publishes
+with the rest of the transaction). Not with RETURNING either (the host does not mark it: the returned rows are read back from each action's own
 commit).
 
 **Measured.** The probe first: on a 20-row v3 table an UPDATE + DELETE + INSERT added one snapshot where it had added
@@ -428,6 +429,84 @@ DuckDB repartitioned with writes from both engines before and after. The gaps we
 
 **Not reachable from DuckDB:** engineered-wood #1121 (MERGE with schema evolution). DuckDB has no
 `MERGE WITH SCHEMA EVOLUTION` (measured: a parser error), so no statement asks for `MergeOptions.MergeSchema`.
+
+STILL NO EW DEFECT.
+
+## 0h. Explicit transactions: a branch per changed table (2026-12-05)
+
+**Before.** The user asked which DML in explicit transactions `ewiceberg` could support, as the Delta provider does.
+Until now, inside `BEGIN ... COMMIT` every `ewiceberg` statement committed by itself, read the newest snapshot, and a
+ROLLBACK undid nothing. That is the `deltars` provider's behaviour, and it broke the Delta provider's rule never to fall
+back silently to non-atomic behaviour.
+
+**Measured first**, with a C# probe straight against engineered-wood and DuckDB on the rig:
+- Every operation of engineered-wood's `IcebergTable` takes a `branch`. Apache's REST catalog fixture accepted an
+  append, a DELETE and an UPDATE to a branch (copy-on-write on v2, deletion vectors on v3). An operation on the branch
+  reads the branch head: an UPDATE and a DELETE of rows appended on the branch each matched one row.
+- While the branch existed, DuckDB's iceberg extension and `ewiceberg` both read `main` unchanged, and both read the
+  branch head through `AT (VERSION => <head>)` identically.
+- One catalog commit with `SnapshotRefs.PublishBranch` and `RemoveRef` moved `main` to the head; both read the result
+  identically.
+- After DuckDB's extension committed to `main`, our check (is `main` still where the branch started?) refused the
+  publish, and `main` kept the other writer's row only. An append-only branch's files, appended again onto the moved
+  `main` (`AppendFiles`), gave both writers' rows.
+
+**Built** (`IcebergTxn.cs`; the provider, the table binding and the rowid route pass the branch on):
+- **Reads.** A table's first real read pins `main`'s snapshot then; a schema-only bind does not pin. After the
+  transaction's first write to the table, its reads see the branch head. Each table is pinned on its own: there is no
+  one instant for all tables, as the Delta provider has. `AT (...)` reads what it names, not the transaction's changes.
+- **Writes.** The first write creates the branch at the pinned snapshot (`SnapshotRefs.SetBranch`, a catalog commit
+  without a snapshot), or at `main`'s current snapshot for a table the transaction has not read. Every write goes to the
+  branch: INSERT and CREATE TABLE AS (`AppendAsync`), the predicate DELETE / UPDATE (`DeleteAsync` / `UpdateAsync`), the
+  rowid route and RETURNING (`MergeAsync`), and MERGE INTO (its single-commit mark, §0f, is ignored in a transaction;
+  its actions go to the branch one by one and COMMIT publishes them together). The duplicate-key check of the rowid
+  route counts in the branch head.
+- **COMMIT**, one catalog commit per table:
+  - `main` still where the branch started: `main` becomes the branch head and the branch goes. Every snapshot of the
+    transaction becomes visible at once; the COMMIT adds none.
+  - `main` moved, and the transaction only appended to the table and never read it: its files are appended again onto
+    the new `main` (one more snapshot), as a plain INSERT would be.
+  - Otherwise a conflict: nothing of that table is committed, the remaining branches are removed, and the COMMIT fails
+    with `transaction conflict on <table>: ...; retry the transaction`. Tables are committed one after the other, so a
+    conflict on one leaves the ones before it committed, as with the Delta provider.
+- **ROLLBACK** removes the branches and drops the tables the transaction created.
+- **DDL.** CREATE TABLE is immediate (other sessions see the empty table until a ROLLBACK drops it), as the Delta
+  provider does it. ALTER TABLE is refused in an explicit transaction: an Iceberg schema belongs to the whole table, not
+  to a branch, so a ROLLBACK could not undo it. DROP TABLE and CREATE OR REPLACE are immediate, and refused on a table
+  the transaction has changed.
+- A table that was empty when the transaction read it, and that another writer has written to since: the
+  transaction's first write to it is a conflict at once (its reads saw no rows, its write would see some).
+
+**Compared with the Delta provider** ([delta-transactions.md](delta-transactions.md) §4):
+
+| | Delta provider | `ewiceberg` |
+|---|---|---|
+| DELETE / UPDATE in a transaction | need deletion vectors | any mode: copy-on-write, position deletes, deletion vectors |
+| UPDATE of rows the transaction inserted | refused ("COMMIT the inserts first") | works (the branch holds them) |
+| ALTER TABLE | buffered, before the data changes | refused |
+| what COMMIT writes | one fused commit per table | the transaction's snapshots, published at once (time travel sees the ones in between) |
+| a concurrent writer | Spark's ConflictChecker, rows rebased across deletion vectors | the first committer wins, except a blind append |
+| snapshot of the reads | one instant for all tables | per table, at its first read |
+| across tables | not atomic | not atomic (the REST catalog's `/transactions/commit` would be; engineered-wood has no client for it) |
+
+**What it costs.**
+- The branch is in the table's metadata while the transaction runs; other engines see it among the refs. A process that
+  dies mid-transaction leaves `fabricator_txn_<id>` behind, to be removed by hand (`ALTER TABLE ... DROP BRANCH` in
+  Spark).
+- The snapshots of a transaction that rolled back or lost a conflict stay in the metadata, referenced by nothing, until
+  `expire_snapshots` removes them; their files are orphans until then.
+- Every statement is still one catalog commit, on the branch, plus one for the first write and one at COMMIT.
+- In v3, the row ids a rolled-back transaction took are not reused (the spec allows gaps).
+
+**Suite** `test/verify_ewiceberg_txn.test` (419 assertions, gated like the others; green twice in a row): the same flows on v2
+copy-on-write, v2 merge-on-read and v3 merge-on-read (each checked through `ewiceberg`, DuckDB's extension and the
+REST catalog's refs), the conflicts with another connection and with DuckDB's extension as the other writer, the DDL
+rules, two tables in one transaction, AT inside a transaction, and the duplicate-key check on the branch head. Ten mutants, each caught: no transaction state (another connection sees
+the changes), reads not pinned, reads not on the branch head, a re-append whatever the transaction did, a publish
+without the check (a lost update of the other writer's row), ROLLBACK keeping the branch, ROLLBACK keeping a created
+table, ALTER allowed, the rowid route writing to `main`, and the duplicate-key count read from `main`. `verify_ewiceberg` 231,
+`verify_ewiceberg_dml` 777, `verify_ewiceberg_ddl` 377 and the corpus 638 are unchanged. Only `Fabricator.Iceberg`
+changed, which the default payload leaves out, so the tiers are not affected.
 
 STILL NO EW DEFECT.
 

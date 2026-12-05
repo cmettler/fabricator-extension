@@ -63,20 +63,22 @@ internal static partial class IcebergKeyDml
         return names;
     }
 
-    public static long Delete(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys) =>
-        DeleteCore(catalog, resolver, id, keys).Count;
+    // branch: an explicit transaction's (IcebergTxn), whose head the MERGE reads and changes; null: main.
+    public static long Delete(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys,
+                              string? branch = null) =>
+        DeleteCore(catalog, resolver, id, keys, branch).Count;
 
     public static long Update(ICatalog catalog, StorageResolver resolver, TableIdentifier id, int setColumnCount,
-                              IArrowArrayStream data) =>
-        UpdateCore(catalog, resolver, id, setColumnCount, data).Count;
+                              IArrowArrayStream data, string? branch = null) =>
+        UpdateCore(catalog, resolver, id, setColumnCount, data, branch).Count;
 
     /// <summary><c>DELETE ... RETURNING</c>: the deleted rows, every column in table order, as they were in the
     /// snapshot the MERGE replaced (its parent), which is what the MERGE read; a concurrent commit that changed one of
     /// them would have failed the MERGE's conflict check.</summary>
     public static IArrowArrayStream DeleteReturning(ICatalog catalog, StorageResolver resolver, TableIdentifier id,
-                                                    IArrowArrayStream keys)
+                                                    IArrowArrayStream keys, string? branch = null)
     {
-        var outcome = DeleteCore(catalog, resolver, id, keys);
+        var outcome = DeleteCore(catalog, resolver, id, keys, branch);
         if (outcome.Result is not { } result)
         {
             return Empty(catalog, id);
@@ -90,9 +92,9 @@ internal static partial class IcebergKeyDml
     /// <summary><c>UPDATE ... RETURNING</c>: the updated rows, every column in table order, read from the MERGE's own
     /// snapshot, so the values are the ones stored (after the store assignment's conversions).</summary>
     public static IArrowArrayStream UpdateReturning(ICatalog catalog, StorageResolver resolver, TableIdentifier id,
-                                                    int setColumnCount, IArrowArrayStream data)
+                                                    int setColumnCount, IArrowArrayStream data, string? branch = null)
     {
-        var outcome = UpdateCore(catalog, resolver, id, setColumnCount, data);
+        var outcome = UpdateCore(catalog, resolver, id, setColumnCount, data, branch);
         if (outcome.Result is not { } result)
         {
             return Empty(catalog, id);
@@ -103,7 +105,8 @@ internal static partial class IcebergKeyDml
     private sealed record Outcome(long Count, IcebergMergeResult? Result, IReadOnlyList<NestedField> KeyColumns,
                                   HashSet<KeyTuple> Keys);
 
-    private static Outcome DeleteCore(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys)
+    private static Outcome DeleteCore(ICatalog catalog, StorageResolver resolver, TableIdentifier id, IArrowArrayStream keys,
+                                      string? branch)
     {
         var table = catalog.LoadTableAsync(id).GetAwaiter().GetResult();
         var source = Source.Read(keys, setColumnCount: 0, CurrentSchema(table));
@@ -114,14 +117,14 @@ internal static partial class IcebergKeyDml
             {
                 return new Outcome(0, null, source.KeyColumns, distinct);
             }
-            RefuseDuplicates(table, resolver, source.KeyColumns, distinct);
+            RefuseDuplicates(table, resolver, source.KeyColumns, distinct, branch);
             var options = new MergeOptions
             {
                 Keys = source.KeyColumns.Select(k => k.Name).ToList(),
                 WhenMatched = [MergeAction.Delete],
             };
             var result = new EngineeredWood.Iceberg.Data.IcebergTable(catalog, id, resolver)
-                .MergeAsync(source.Batches, options).GetAwaiter().GetResult();
+                .MergeAsync(source.Batches, options, branch: branch).GetAwaiter().GetResult();
             Log.LogDebug("iceberg {Table}: DELETE by {Count} identifier key(s) -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
                          id, distinct.Count, result.SnapshotId, result.Mode, result.Metrics.NumTargetRowsMatchedDeleted);
             return new Outcome(result.Metrics.NumTargetRowsMatchedDeleted, result, source.KeyColumns, distinct);
@@ -133,7 +136,7 @@ internal static partial class IcebergKeyDml
     }
 
     private static Outcome UpdateCore(ICatalog catalog, StorageResolver resolver, TableIdentifier id, int setColumnCount,
-                                      IArrowArrayStream data)
+                                      IArrowArrayStream data, string? branch)
     {
         var table = catalog.LoadTableAsync(id).GetAwaiter().GetResult();
         var source = Source.Read(data, setColumnCount, CurrentSchema(table));
@@ -165,7 +168,7 @@ internal static partial class IcebergKeyDml
             }
             var keys = first.Keys.ToHashSet();
             // First the table's own duplicates (the likelier cause of a key handed over twice), then the statement's.
-            RefuseDuplicates(table, resolver, source.KeyColumns, keys);
+            RefuseDuplicates(table, resolver, source.KeyColumns, keys, branch);
             if (conflicting)
             {
                 throw new InvalidOperationException(
@@ -182,7 +185,7 @@ internal static partial class IcebergKeyDml
                 WhenMatched = [MergeAction.UpdateColumns(source.SetColumns.Select(c => c.Name).ToArray())],
             };
             var result = new EngineeredWood.Iceberg.Data.IcebergTable(catalog, id, resolver)
-                .MergeAsync(source.Without(drop), options).GetAwaiter().GetResult();
+                .MergeAsync(source.Without(drop), options, branch: branch).GetAwaiter().GetResult();
             Log.LogDebug("iceberg {Table}: UPDATE of {Columns} by {Count} identifier key(s) -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
                          id, string.Join(",", source.SetColumns.Select(f => f.Name)), keys.Count, result.SnapshotId,
                          result.Mode, result.Metrics.NumTargetRowsMatchedUpdated);
@@ -337,9 +340,9 @@ internal static partial class IcebergKeyDml
     // anything is written. The scan prunes by the first key column (a superset of the keys); the full keys are
     // compared here, so a compound key costs a lookup per row rather than a predicate per key.
     private static void RefuseDuplicates(IceTable table, StorageResolver resolver, IReadOnlyList<NestedField> keyColumns,
-                                         HashSet<KeyTuple> keys)
+                                         HashSet<KeyTuple> keys, string? branch)
     {
-        long rows = CountKeys(table, resolver, keyColumns, keys).Values.Sum(n => (long)n);
+        long rows = CountKeys(table, resolver, keyColumns, keys, branch).Values.Sum(n => (long)n);
         if (rows > keys.Count)
         {
             throw new InvalidOperationException(

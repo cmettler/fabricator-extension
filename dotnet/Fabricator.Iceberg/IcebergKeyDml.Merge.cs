@@ -418,9 +418,11 @@ internal static partial class IcebergKeyDml
         }
     }
 
-    // How many rows of the current snapshot hold each of the keys (a key no row holds is absent).
+    // How many rows of the current snapshot (or of a transaction branch's head) hold each of the keys (a key no row
+    // holds is absent).
     private static Dictionary<KeyTuple, int> CountKeys(IceTable table, StorageResolver resolver,
-                                                       IReadOnlyList<NestedField> keyColumns, HashSet<KeyTuple> keys)
+                                                       IReadOnlyList<NestedField> keyColumns, HashSet<KeyTuple> keys,
+                                                       string? branch = null)
     {
         var counts = new Dictionary<KeyTuple, int>();
         if (keys.Count == 0)
@@ -428,6 +430,10 @@ internal static partial class IcebergKeyDml
             return counts;
         }
         var scan = new TableScan(table.Metadata, resolver);
+        if (branch is not null && table.Metadata.Refs.TryGetValue(branch, out var head))
+        {
+            scan = scan.UseSnapshot(head.SnapshotId);
+        }
         if (LeadFilter(keyColumns, keys) is { } filter)
         {
             scan = scan.Filter(filter);

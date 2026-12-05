@@ -1,0 +1,684 @@
+# name: test/verify_ewiceberg_txn.test
+# description: EXPERIMENT (docs/iceberg-provider.md §0h): explicit transactions on `ewiceberg`. Every table a
+#              transaction changes gets an Iceberg branch of its own (write-audit-publish): its statements write to
+#              the branch and read its head (so a DELETE or UPDATE sees the rows the transaction inserted), another
+#              connection keeps reading main, and COMMIT moves main to the branch head in one catalog commit per
+#              table; ROLLBACK removes the branch. Reads pin a table's snapshot at its first read. A blind append
+#              is appended again when main moved; any other change to a table another writer committed to since is
+#              a conflict. ALTER is refused in a transaction; CREATE is immediate and dropped by ROLLBACK. Checked
+#              through ewiceberg, DuckDB's own iceberg extension and the REST catalog's metadata (the refs).
+#              Needs what verify_ewiceberg.test needs (the iceberg rig, an -IncludeIceberg payload, network for
+#              DuckDB's extensions, FABRICATOR_EWICEBERG=1). Re-runnable: tables are dropped first.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require httpfs
+
+require icu
+
+require json
+
+require-env FABRICATOR_EWICEBERG
+
+# the test runner gives each run an empty home, so the extensions are installed here (from the network)
+statement ok
+INSTALL avro FROM core;
+
+statement ok
+INSTALL iceberg FROM core;
+
+statement ok
+LOAD iceberg;
+
+statement ok
+CREATE SECRET ice9100 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123', REGION 'us-east-1', ENDPOINT 'localhost:9100', URL_STYLE 'path', USE_SSL false, SCOPE 's3://warehouse');
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.ewtxn;
+
+statement ok
+ATTACH 'warehouse' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'http://localhost:8181');
+
+statement ok
+CREATE MACRO txn_refs(t) AS TABLE SELECT list_sort(json_keys(json->'$.metadata.refs')) AS refs, json_array_length(json->'$.metadata.snapshots') AS snapshots FROM read_json_objects('http://localhost:8181/v1/namespaces/ewtxn/tables/' || t);
+
+statement ok
+CREATE MACRO txn_tables() AS TABLE SELECT unnest(json_extract_string(json, '$.identifiers[*].name')) AS name FROM read_json_objects('http://localhost:8181/v1/namespaces/ewtxn/tables');
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. One transaction's changes, on format v2 copy-on-write (a2), v2 merge-on-read with position deletes (a2m) and
+#    v3 merge-on-read with deletion vectors (a3): its own statements see them (the branch head), another connection
+#    does not (main), COMMIT makes them visible at once and adds no snapshot of its own, ROLLBACK leaves nothing.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.a2;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.a2m;
+
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.a3;
+
+statement ok
+CREATE TABLE ew.ewtxn.a2 (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+CREATE TABLE ew.ewtxn.a2m (id INTEGER PRIMARY KEY, v VARCHAR) WITH ("write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read', "write.merge.mode" = 'merge-on-read');
+
+statement ok
+CREATE TABLE ew.ewtxn.a3 (id INTEGER PRIMARY KEY, v VARCHAR) WITH (format_version = '3', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read', "write.merge.mode" = 'merge-on-read');
+
+foreach t a2 a2m a3
+
+statement ok
+INSERT INTO ew.ewtxn.{t} VALUES (1, 'one'), (2, 'two'), (3, 'three');
+
+statement ok
+SET VARIABLE n0 = (SELECT snapshots FROM txn_refs('{t}'));
+
+# --- A. predicate DELETE / UPDATE (engineered-wood's DeleteAsync / UpdateAsync on the branch), incl. a row the
+#        transaction inserted
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.{t} VALUES (4, 'four');
+
+query I con1
+DELETE FROM ew.ewtxn.{t} WHERE id = 1;
+----
+1
+
+query I con1
+UPDATE ew.ewtxn.{t} SET v = 'FOUR' WHERE id = 4;
+----
+1
+
+query IT con1
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	two
+3	three
+4	FOUR
+
+query IT con2
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+1	one
+2	two
+3	three
+
+# while the transaction runs, the table has its branch beside main
+query I
+SELECT len(refs) FROM txn_refs('{t}');
+----
+2
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	two
+3	three
+4	FOUR
+
+query IT
+SELECT * FROM ice.ewtxn.{t} ORDER BY id;
+----
+2	two
+3	three
+4	FOUR
+
+query T
+SELECT refs FROM txn_refs('{t}');
+----
+[main]
+
+# three statements, three snapshots: the COMMIT moved main and added none
+query I
+SELECT snapshots - getvariable('n0') FROM txn_refs('{t}');
+----
+3
+
+# --- B. ROLLBACK
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.{t} VALUES (9, 'nine');
+
+query I con1
+DELETE FROM ew.ewtxn.{t} WHERE id = 2;
+----
+1
+
+query IT con1
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+3	three
+4	FOUR
+9	nine
+
+statement ok con1
+ROLLBACK;
+
+query IT
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	two
+3	three
+4	FOUR
+
+query T
+SELECT refs FROM txn_refs('{t}');
+----
+[main]
+
+# --- C. the rowid route (DuckDB evaluates, the identifier keys go to engineered-wood's MERGE on the branch),
+#        RETURNING, and a MERGE INTO with two writing actions (its single-commit mark does not apply in a transaction)
+statement ok con1
+BEGIN;
+
+query I con1
+UPDATE ew.ewtxn.{t} SET v = upper(v) WHERE id % 2 = 0;
+----
+2
+
+query I con1
+DELETE FROM ew.ewtxn.{t} WHERE v LIKE 'th%';
+----
+1
+
+query IT con1
+INSERT INTO ew.ewtxn.{t} VALUES (5, 'five') RETURNING *;
+----
+5	five
+
+query IT con1
+UPDATE ew.ewtxn.{t} SET v = v || '!' WHERE id = 5 RETURNING *;
+----
+5	five!
+
+query I con1
+MERGE INTO ew.ewtxn.{t} USING (SELECT 5 AS id, 'merged' AS v UNION ALL SELECT 6, 'six') s ON {t}.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);
+----
+2
+
+query IT con1
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	TWO
+4	FOUR
+5	merged
+6	six
+
+query IT con2
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	two
+3	three
+4	FOUR
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM ew.ewtxn.{t} ORDER BY id;
+----
+2	TWO
+4	FOUR
+5	merged
+6	six
+
+query IT
+SELECT * FROM ice.ewtxn.{t} ORDER BY id;
+----
+2	TWO
+4	FOUR
+5	merged
+6	six
+
+query T
+SELECT refs FROM txn_refs('{t}');
+----
+[main]
+
+endloop
+
+# v3: the rows keep the _row_id they had before the transactions (the publish moves main, it rewrites nothing)
+query II
+SELECT id, _row_id FROM ew.ewtxn.a3 WHERE id IN (2, 4) ORDER BY id;
+----
+2	1
+4	3
+
+query I
+SELECT count(DISTINCT _row_id) = count(*) FROM ew.ewtxn.a3;
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. Snapshot isolation and conflicts with another writer (con2), on a v3 merge-on-read table.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.c;
+
+statement ok
+CREATE TABLE ew.ewtxn.c (id INTEGER PRIMARY KEY, v VARCHAR) WITH (format_version = '3', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read');
+
+statement ok
+INSERT INTO ew.ewtxn.c VALUES (1, 'one'), (2, 'two'), (3, 'three');
+
+# --- read, another writer commits, append: the reads pinned their snapshot, and COMMIT is a conflict
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM ew.ewtxn.c;
+----
+3
+
+statement ok con2
+INSERT INTO ew.ewtxn.c VALUES (20, 'other');
+
+query I con1
+SELECT count(*) FROM ew.ewtxn.c;
+----
+3
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (21, 'mine');
+
+statement error con1
+COMMIT;
+----
+transaction conflict on ewtxn.c: another writer committed to it since this transaction read it
+
+query I
+SELECT id FROM ew.ewtxn.c WHERE id >= 20 ORDER BY id;
+----
+20
+
+query T
+SELECT refs FROM txn_refs('c');
+----
+[main]
+
+# --- a blind append (never read) while another writer commits: its files go onto the new main
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (30, 'mine');
+
+statement ok con2
+INSERT INTO ew.ewtxn.c VALUES (31, 'other');
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM ew.ewtxn.c WHERE id BETWEEN 30 AND 49 ORDER BY id;
+----
+30	mine
+31	other
+
+# --- a DELETE while another writer commits: conflict, nothing of the transaction committed
+statement ok con1
+BEGIN;
+
+query I con1
+DELETE FROM ew.ewtxn.c WHERE id = 30;
+----
+1
+
+statement ok con2
+INSERT INTO ew.ewtxn.c VALUES (40, 'other');
+
+statement error con1
+COMMIT;
+----
+transaction conflict on ewtxn.c: another writer committed to it since this transaction changed rows of it
+
+query IT
+SELECT * FROM ew.ewtxn.c WHERE id BETWEEN 30 AND 49 ORDER BY id;
+----
+30	mine
+31	other
+40	other
+
+query T
+SELECT refs FROM txn_refs('c');
+----
+[main]
+
+# --- DuckDB's iceberg extension as the other writer
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (50, 'mine');
+
+statement ok con2
+INSERT INTO ice.ewtxn.c VALUES (51, 'iceberg extension');
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM ice.ewtxn.c WHERE id >= 50 ORDER BY id;
+----
+50	mine
+51	iceberg extension
+
+# --- a table that was empty when the transaction read it, and is not any more: the write is a conflict at once
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.e;
+
+statement ok
+CREATE TABLE ew.ewtxn.e (id INTEGER);
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM ew.ewtxn.e;
+----
+0
+
+statement ok con2
+INSERT INTO ew.ewtxn.e VALUES (1);
+
+query I con1
+SELECT count(*) FROM ew.ewtxn.e;
+----
+0
+
+statement error con1
+INSERT INTO ew.ewtxn.e VALUES (2);
+----
+the table was empty when this transaction read it, and another writer has committed to it since
+
+statement ok con1
+ROLLBACK;
+
+query I
+SELECT id FROM ew.ewtxn.e;
+----
+1
+
+# --- an empty table the transaction only appends to, while another writer appends too: both rows
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.e2;
+
+statement ok
+CREATE TABLE ew.ewtxn.e2 (id INTEGER);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.e2 VALUES (1);
+
+statement ok con2
+INSERT INTO ew.ewtxn.e2 VALUES (2);
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT id FROM ew.ewtxn.e2 ORDER BY id;
+----
+1
+2
+
+query T
+SELECT refs FROM txn_refs('e2');
+----
+[main]
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. DDL in a transaction: ALTER refused (an Iceberg schema is the whole table's), DROP / REPLACE of a changed
+#    table refused, CREATE immediate and dropped again by ROLLBACK, CREATE TABLE AS with DML and COMMIT.
+# ---------------------------------------------------------------------------------------------------------
+statement ok con1
+BEGIN;
+
+statement error con1
+ALTER TABLE ew.ewtxn.c ADD COLUMN w INTEGER;
+----
+ALTER TABLE inside an explicit transaction is not supported
+
+statement ok con1
+ROLLBACK;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (60, 'x');
+
+statement error con1
+DROP TABLE ew.ewtxn.c;
+----
+which this transaction has changed
+
+statement ok con1
+ROLLBACK;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (60, 'x');
+
+statement error con1
+CREATE OR REPLACE TABLE ew.ewtxn.c AS SELECT 1 AS id;
+----
+which this transaction has changed
+
+statement ok con1
+ROLLBACK;
+
+query I
+SELECT count(*) FROM ew.ewtxn.c WHERE id = 60;
+----
+0
+
+query T
+SELECT refs FROM txn_refs('c');
+----
+[main]
+
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.n1;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE ew.ewtxn.n1 (id INTEGER, v VARCHAR);
+
+statement ok con1
+INSERT INTO ew.ewtxn.n1 VALUES (1, 'a');
+
+query IT con1
+SELECT * FROM ew.ewtxn.n1;
+----
+1	a
+
+statement ok con1
+ROLLBACK;
+
+query I
+SELECT count(*) FROM txn_tables() WHERE name = 'n1';
+----
+0
+
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.n2;
+
+statement ok con1
+BEGIN;
+
+query I con1
+CREATE TABLE ew.ewtxn.n2 AS SELECT range::INTEGER AS id FROM range(5);
+----
+5
+
+statement ok con1
+INSERT INTO ew.ewtxn.n2 VALUES (100);
+
+query I con1
+DELETE FROM ew.ewtxn.n2 WHERE id < 2;
+----
+2
+
+query I con1
+SELECT id FROM ew.ewtxn.n2 ORDER BY id;
+----
+2
+3
+4
+100
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT id FROM ice.ewtxn.n2 ORDER BY id;
+----
+2
+3
+4
+100
+
+query T
+SELECT refs FROM txn_refs('n2');
+----
+[main]
+
+# ---------------------------------------------------------------------------------------------------------
+# 4. Two tables in one transaction; AT inside a transaction reads what it names, not the transaction's changes;
+#    an INSERT of no rows and a read-only transaction leave nothing behind.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.t4;
+
+statement ok
+CREATE TABLE ew.ewtxn.t4 (id INTEGER);
+
+statement ok
+INSERT INTO ew.ewtxn.t4 VALUES (1);
+
+statement ok con1
+SET VARIABLE s4 = (SELECT snapshot_id FROM iceberg_snapshots(ice.ewtxn.t4) ORDER BY sequence_number DESC LIMIT 1);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO ew.ewtxn.t4 VALUES (2);
+
+statement ok con1
+INSERT INTO ew.ewtxn.c VALUES (70, 'seventy');
+
+query I con1
+SELECT * FROM ew.ewtxn.t4 AT (VERSION => getvariable('s4'));
+----
+1
+
+query I con1
+SELECT * FROM ew.ewtxn.t4 ORDER BY id;
+----
+1
+2
+
+statement ok con1
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM ew.ewtxn.t4), (SELECT count(*) FROM ice.ewtxn.c WHERE id = 70);
+----
+2	1
+
+statement ok
+SET VARIABLE n4 = (SELECT snapshots FROM txn_refs('t4'));
+
+statement ok con1
+BEGIN;
+
+query I con1
+INSERT INTO ew.ewtxn.t4 SELECT 1 WHERE false;
+----
+0
+
+statement ok con1
+COMMIT;
+
+statement ok con1
+BEGIN;
+
+query I con1
+SELECT count(*) FROM ew.ewtxn.t4;
+----
+2
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT snapshots - getvariable('n4'), refs FROM txn_refs('t4');
+----
+0	[main]
+
+# ---------------------------------------------------------------------------------------------------------
+# 5. Identifier fields are not enforced, so a key can name two rows. The rowid route refuses keys that name more
+#    rows than the statement selected, counted in the snapshot the transaction reads (its branch head), not in main.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+DROP TABLE IF EXISTS ice.ewtxn.k;
+
+statement ok
+CREATE TABLE ew.ewtxn.k (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO ice.ewtxn.k VALUES (7, 'a'), (7, 'b'), (8, 'c');
+
+# autocommit: the key 7 names two rows
+statement error
+UPDATE ew.ewtxn.k SET v = upper(v) WHERE v LIKE 'a%';
+----
+do not identify its rows
+
+statement ok con1
+BEGIN;
+
+# the predicate route removes one of the two, on the branch
+query I con1
+DELETE FROM ew.ewtxn.k WHERE id = 7 AND v = 'b';
+----
+1
+
+# the branch head holds key 7 once now (main still twice): the rowid route goes ahead
+query I con1
+UPDATE ew.ewtxn.k SET v = upper(v) WHERE v LIKE 'a%';
+----
+1
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM ice.ewtxn.k ORDER BY id, v;
+----
+7	A
+8	c

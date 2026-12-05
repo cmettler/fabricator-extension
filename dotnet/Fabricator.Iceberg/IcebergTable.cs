@@ -58,8 +58,10 @@ internal sealed class IcebergTable : ITable
             throw new ObjectNotFoundException("table", $"{SchemaName}.{TableName}", e);
         }
         var resolver = _catalog.Register(table.Metadata.Location);
-        // A catalog that vends credentials gives the table a resolver of its own, with ours as the fallback.
-        return new IcebergTableBinding(_catalog.Catalog, table, table.Resolver ?? resolver, at);
+        // A catalog that vends credentials gives the table a resolver of its own, with ours as the fallback. An explicit
+        // transaction reads its pinned snapshot or its branch (IcebergTxn); a time-travel reference reads what it names.
+        return new IcebergTableBinding(_catalog.Catalog, table, table.Resolver ?? resolver, at,
+                                       at is null ? _catalog.ExplicitTxn(AmbientTransaction.Current) : null);
     }
 }
 
@@ -76,15 +78,18 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
     private readonly IceTable _table;
     private readonly StorageResolver _resolver;
     private readonly TableAt? _at;
+    private readonly IcebergTxn? _txn;
     private readonly Snapshot? _snapshot;
     private readonly IceSchema _schema;
 
-    public IcebergTableBinding(ICatalog catalog, IceTable table, StorageResolver resolver, TableAt? at)
+    public IcebergTableBinding(ICatalog catalog, IceTable table, StorageResolver resolver, TableAt? at,
+                               IcebergTxn? txn = null)
     {
         _catalog = catalog;
         _table = table;
         _resolver = resolver;
         _at = at;
+        _txn = txn;
         _snapshot = SnapshotFor(table.Metadata, at);
         // Iceberg Java's choice, which the planner makes too: a time-travel reference reads with the snapshot's own
         // schema, the current reference with the table's current schema.
@@ -170,6 +175,17 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
             return new InMemoryArrayStream(outSchema, Array.Empty<RecordBatch>());
         }
 
+        // In an explicit transaction: the snapshot pinned at the table's first read, or the transaction's branch head.
+        long? snapshot = null;
+        if (_txn is not null)
+        {
+            (snapshot, bool empty) = _txn.Read(_table.Identifier, _table.Metadata);
+            if (empty)
+            {
+                return new InMemoryArrayStream(outSchema, Array.Empty<RecordBatch>());
+            }
+        }
+
         // The host's filters as engineered-wood's predicate: it prunes manifests and files, and the reader keeps only
         // the rows each task's residual matches. DuckDB applies every filter again above the scan.
         Predicate? predicate = null;
@@ -181,7 +197,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
         {
             Log.LogDebug(e, "iceberg {Table}: filter not translated, scanning without it", _table.Identifier);
         }
-        var plan = Plan(predicate);
+        var plan = Plan(predicate, snapshot);
 
         // Read the wanted columns and every column the filter names (the reader evaluates residuals on them).
         var names = new HashSet<string>(wanted, StringComparer.Ordinal);
@@ -229,10 +245,14 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
         ?? throw new InvalidOperationException($"ewiceberg: {_table.Identifier} has no column '{name}'");
 
     // A new scan each time: TableScan's builder methods change the scan they are called on.
-    private TableScan NewScan()
+    private TableScan NewScan(long? snapshot)
     {
         var scan = new TableScan(_table.Metadata, _resolver);
-        if (_at is { } at)
+        if (snapshot is long id)
+        {
+            scan = scan.UseSnapshot(id);
+        }
+        else if (_at is { } at)
         {
             scan = at.Unit.Equals("version", StringComparison.OrdinalIgnoreCase)
                 ? scan.UseSnapshot(long.Parse(at.Value, NumberStyles.Integer, CultureInfo.InvariantCulture))
@@ -241,13 +261,13 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
         return scan;
     }
 
-    private ScanPlan Plan(Predicate? predicate)
+    private ScanPlan Plan(Predicate? predicate, long? snapshot)
     {
         if (predicate is not null)
         {
             try
             {
-                return NewScan().Filter(predicate).PlanFilesAsync().AsTask().GetAwaiter().GetResult();
+                return NewScan(snapshot).Filter(predicate).PlanFilesAsync().AsTask().GetAwaiter().GetResult();
             }
             catch (UnboundReferenceException e)
             {
@@ -256,7 +276,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
                 Log.LogDebug(e, "iceberg {Table}: filter not bound, planning without it", _table.Identifier);
             }
         }
-        return NewScan().PlanFilesAsync().AsTask().GetAwaiter().GetResult();
+        return NewScan(snapshot).PlanFilesAsync().AsTask().GetAwaiter().GetResult();
     }
 
     private static Snapshot? SnapshotFor(TableMetadata metadata, TableAt? at)
@@ -330,16 +350,17 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
     // ---- row-level DELETE and UPDATE: engineered-wood's IcebergTable.DeleteAsync / UpdateAsync (#1107) ----
     // The host hands over a predicate only when every node rendered exactly (and, for an UPDATE, every SET value: a
     // constant, a column, integer + - *); anything else takes the rowid path, which this table does not offer, and
-    // fails there. Each statement commits a snapshot of its own, as an INSERT does; a DuckDB ROLLBACK does not undo
-    // it. Copy-on-write or merge-on-read and the isolation level are the table's (write.delete.mode,
+    // fails there. In autocommit each statement commits a snapshot of its own, as an INSERT does; in an explicit
+    // transaction it goes to the transaction's branch (IcebergTxn), whose head engineered-wood's operation reads, and
+    // waits for COMMIT. Copy-on-write or merge-on-read and the isolation level are the table's (write.delete.mode,
     // write.update.mode, write.*.isolation-level), as Spark reads them.
 
     public bool SupportsDeleteWhere => _at is null;
 
     public bool SupportsUpdateWhere => _at is null;
 
-    // Each statement commits on its own, so a later one sees every earlier one: no reason to keep the shortcut to
-    // autocommit statements.
+    // A later statement sees every earlier one (main in autocommit, the branch head in a transaction): no reason to keep
+    // the shortcut to autocommit statements.
     bool IDeleteWhereShape.DeleteWhereAutocommitOnly => false;
 
     IReadOnlyList<string>? IDeleteWhereShape.DeleteWhereColumns => null;
@@ -351,7 +372,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
     {
         var values = FilterConstants.Read(filterValues);
         var predicate = DeltaFilterBuilder.BuildExact(filter, values, TypedLiteral);
-        var result = Facade().DeleteAsync(predicate).GetAwaiter().GetResult();
+        var result = Facade().DeleteAsync(predicate, branch: BranchForRowLevel()).GetAwaiter().GetResult();
         Log.LogDebug("iceberg {Table}: DELETE {Filter} -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
                      _table.Identifier, predicate, result.SnapshotId, result.Mode, result.RowsAffected);
         // null: the filter matched every row of every file it planned, and engineered-wood removed those files
@@ -364,7 +385,7 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
         var values = FilterConstants.Read(filterValues);
         var predicate = DeltaFilterBuilder.BuildExact(filter, values, TypedLiteral);
         var assignments = set.Select(a => new ColumnAssignment(a.Col, Value(a.Col, a.Value, values))).ToList();
-        var result = Facade().UpdateAsync(predicate, assignments).GetAwaiter().GetResult();
+        var result = Facade().UpdateAsync(predicate, assignments, branch: BranchForRowLevel()).GetAwaiter().GetResult();
         Log.LogDebug("iceberg {Table}: UPDATE {Set} WHERE {Filter} -> snapshot {Snapshot}, {Mode}, {Rows} row(s)",
                      _table.Identifier, string.Join(", ", assignments), predicate, result.SnapshotId, result.Mode,
                      result.RowsAffected);
@@ -373,6 +394,8 @@ internal sealed class IcebergTableBinding : ITableBinding, IDeleteWhereShape
 
     private EngineeredWood.Iceberg.Data.IcebergTable Facade() =>
         new(_catalog, _table.Identifier, _resolver);
+
+    private string? BranchForRowLevel() => _txn?.BranchFor(_catalog, _table.Identifier, _resolver, rowLevel: true);
 
     // A SET value as engineered-wood's expression: the column's own literal for a constant (the typed hook first, so a
     // date or timestamp is the column's kind), a column reference, or Spark's + - * (ANSI: an overflow throws, as
