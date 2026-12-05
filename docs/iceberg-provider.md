@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h, the file-system catalog's commits on s3 in §0i: no engineered-wood defect found so far.** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -498,7 +498,7 @@ back silently to non-atomic behaviour.
 - Every statement is still one catalog commit, on the branch, plus one for the first write and one at COMMIT.
 - In v3, the row ids a rolled-back transaction took are not reused (the spec allows gaps).
 
-**Suite** `test/verify_ewiceberg_txn.test` (419 assertions, gated like the others; green twice in a row): the same flows on v2
+**Suite** `test/verify_ewiceberg_txn.test` (419 assertions then, 452 with §0i; gated like the others; green twice in a row): the same flows on v2
 copy-on-write, v2 merge-on-read and v3 merge-on-read (each checked through `ewiceberg`, DuckDB's extension and the
 REST catalog's refs), the conflicts with another connection and with DuckDB's extension as the other writer, the DDL
 rules, two tables in one transaction, AT inside a transaction, and the duplicate-key check on the branch head. Ten mutants, each caught: no transaction state (another connection sees
@@ -509,6 +509,35 @@ table, ALTER allowed, the rowid route writing to `main`, and the duplicate-key c
 changed, which the default payload leaves out, so the tiers are not affected.
 
 STILL NO EW DEFECT.
+
+## 0i. The file-system catalog on s3: commits guarded by the named secret (2026-12-05)
+
+engineered-wood's `FileSystemCatalog` (Hadoop layout: `v<N>.metadata.json` plus `version-hint.text`, no server; what
+`ewiceberg` uses when the ATTACH has no `endpoint`) commits version N+1 by creating `v<N+1>.metadata.json` if it is
+absent (`ITableFileSystem.TryWriteAllBytesAsync`), the same primitive the Delta provider's commit uses. On s3 that is
+atomic only through our `S3CommitFileSystem` (one PUT with `If-None-Match: *`), which the file-system factory picks
+when the s3 secret the ATTACH NAMES is in the ambient. `ewiceberg` took the secret only for SigV4 and never set it, so
+its file-system catalog on s3 went through DuckDB's httpfs, whose exclusive create is not guarded.
+
+**Measured** with `test/repro/ewiceberg_fs_race.py` (6 writer processes x 8 single-row INSERTs, one table, the rig's
+RustFS):
+
+| run | committed | lost without an error | conditional PUTs that lost (collisions caught) |
+|---|---|---|---|
+| before, secret named | 26 of 48 (+1 loud: "ETag ... `v21.metadata.json` changed") | 21 | 0 |
+| after, secret named, three runs | 48 of 48 each | 0 | 85, 71, 98 |
+| after, secret not named | 32 of 48 | 16 | 0 |
+| after, the credential not set (mutant) | 30 of 48 | 18 | 0 |
+
+**Built:** the catalog keeps the named secret's credential and sets it, and puts the previous value back, around every
+file system it creates (`FileSystemFor`). A writable file-system catalog on s3 without a named secret logs a warning
+at ATTACH, as the Delta provider's does (READ_ONLY stays silent; an ATTACH without READ_ONLY is writable on DuckDB
+2.0, so it warns). The REST catalog commits on the server and does not depend on any of this.
+
+**Suite** `verify_ewiceberg_txn` 419 -> 452: §6 a file-system catalog on s3 with the secret named, a transaction's
+branch on it, DuckDB's `iceberg_scan` reading the result by its path, no branch left in the newest metadata version;
+§7 the warning (two of four ATTACHes). The race itself cannot run in a sequential suite: the guard-off mutant passes
+the suite and loses 18 commits in the race; the warning-off mutant fails §7.
 
 ## 1. What engineered-wood has
 

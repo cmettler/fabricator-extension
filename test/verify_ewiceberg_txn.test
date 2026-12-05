@@ -682,3 +682,105 @@ SELECT * FROM ice.ewtxn.k ORDER BY id, v;
 ----
 7	A
 8	c
+
+# ---------------------------------------------------------------------------------------------------------
+# 6. engineered-wood's file-system catalog (Hadoop layout: vN.metadata.json + version-hint.text) on s3, with the
+#    secret NAMED on the ATTACH, so its commits are one conditional PUT each (the race itself, which a sequential
+#    suite cannot run: test/repro/ewiceberg_fs_race.py). A transaction's branch works there as on the REST catalog;
+#    DuckDB's iceberg extension reads the result by its path.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+ATTACH 's3://warehouse/ewfs_suite' AS fsc (TYPE fabricator, PROVIDER 'ewiceberg', SECRET ice9100);
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS fsc.ns;
+
+statement ok
+DROP TABLE IF EXISTS fsc.ns.f;
+
+statement ok
+CREATE TABLE fsc.ns.f (id INTEGER PRIMARY KEY, v VARCHAR) WITH (format_version = '3', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read');
+
+statement ok
+INSERT INTO fsc.ns.f VALUES (1, 'one'), (2, 'two');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO fsc.ns.f VALUES (3, 'three');
+
+query I con1
+UPDATE fsc.ns.f SET v = 'THREE' WHERE id = 3;
+----
+1
+
+query I con1
+DELETE FROM fsc.ns.f WHERE id = 1;
+----
+1
+
+query IT con2
+SELECT * FROM fsc.ns.f ORDER BY id;
+----
+1	one
+2	two
+
+statement ok con1
+COMMIT;
+
+query IT
+SELECT * FROM fsc.ns.f ORDER BY id;
+----
+2	two
+3	THREE
+
+query IT
+SELECT * FROM iceberg_scan('s3://warehouse/ewfs_suite/ns/f') ORDER BY id;
+----
+2	two
+3	THREE
+
+# the newest metadata version names main only: the COMMIT removed the branch
+query T
+SELECT list_sort(json_keys(json->'$.refs')) FROM read_json_objects('s3://warehouse/ewfs_suite/ns/f/metadata/v*.metadata.json', filename = true) ORDER BY regexp_extract(filename, 'v(\d+)\.metadata\.json$', 1)::INT DESC LIMIT 1;
+----
+[main]
+
+# ---------------------------------------------------------------------------------------------------------
+# 7. A writable file-system catalog on s3 WITHOUT a named secret warns at ATTACH: its commits are not guarded (the
+#    race lost 16 of 48 commits that way). The named secret and READ_ONLY stay silent. An ATTACH with no READ_ONLY
+#    clause is writable on DuckDB 2.0, so it warns too. The `ewiceberg attach %` prefix keeps the count off the
+#    statements the log also records.
+# ---------------------------------------------------------------------------------------------------------
+statement ok
+CALL enable_logging(level := 'debug', storage := 'memory');
+
+statement ok
+ATTACH 's3://warehouse/ewfs_warn' AS fs_rw (TYPE fabricator, PROVIDER 'ewiceberg', READ_ONLY false);
+
+statement ok
+ATTACH 's3://warehouse/ewfs_warn' AS fs_auto (TYPE fabricator, PROVIDER 'ewiceberg');
+
+statement ok
+ATTACH 's3://warehouse/ewfs_warn' AS fs_guarded (TYPE fabricator, PROVIDER 'ewiceberg', SECRET ice9100, READ_ONLY false);
+
+statement ok
+ATTACH 's3://warehouse/ewfs_warn' AS fs_ro (TYPE fabricator, PROVIDER 'ewiceberg', READ_ONLY true);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'ewiceberg attach s3://warehouse/ewfs_warn:%' AND message LIKE '%LOSE COMMITS SILENTLY%' AND message LIKE '%Add SECRET <name> to the ATTACH%';
+----
+2
+
+statement ok
+DETACH fs_rw;
+
+statement ok
+DETACH fs_auto;
+
+statement ok
+DETACH fs_guarded;
+
+statement ok
+DETACH fs_ro;

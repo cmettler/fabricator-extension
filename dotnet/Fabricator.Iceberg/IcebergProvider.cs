@@ -14,6 +14,7 @@ using EngineeredWood.Iceberg;
 using EngineeredWood.Iceberg.Rest;
 using EngineeredWood.IO;
 using Fabricator.Bridge;
+using Microsoft.Extensions.Logging;
 using ArrowSchema = Apache.Arrow.Schema;
 using Array = System.Array;
 using StringType = Apache.Arrow.Types.StringType;
@@ -56,6 +57,8 @@ public sealed class IcebergProvider : IProvider
 
 internal sealed class IcebergCatalog : IProviderCatalog
 {
+    private static readonly Microsoft.Extensions.Logging.ILogger Log = FabricatorLog.CreateLogger("Fabricator.Iceberg");
+
     private readonly ICatalog _catalog;
     private readonly StorageResolver _resolver = new();
     private readonly HashSet<string> _registered = new(StringComparer.Ordinal);
@@ -64,11 +67,15 @@ internal sealed class IcebergCatalog : IProviderCatalog
     private readonly string _kind;
     private readonly HttpMessageHandler? _handler;
     private readonly string? _movedFrom;
+    // The s3 secret the ATTACH names: its keys sign SigV4, and they make the file system's commit primitive a real
+    // put-if-absent (S3CommitFileSystem), which the file-system catalog's commits stand on.
+    private readonly S3CommitCredential? _s3Credential;
 
     public IcebergCatalog(string connectionString, string? optionsJson)
     {
         var (warehouse, credential) = S3CommitCredential.Extract(connectionString);
         _warehouse = warehouse.Trim();
+        _s3Credential = credential;
         var options = ReadOptions(optionsJson);
         string? endpoint = Get(options, "endpoint");
         if (endpoint is not null)
@@ -125,6 +132,7 @@ internal sealed class IcebergCatalog : IProviderCatalog
             {
                 Register(_warehouse);
                 _catalog = new FileSystemCatalog(_resolver, StorageLocation.Parse(_warehouse));
+                WarnIfUnguardedCommit(Get(options, "access_mode"));
             }
         }
     }
@@ -147,10 +155,44 @@ internal sealed class IcebergCatalog : IProviderCatalog
             {
                 // outlivesThisCall: the scan reads lazily, on DuckDB's threads; the host sets the scan's own context
                 // before every pull, and the file system takes it from there (AmbientOpener), never from a capture.
-                _resolver.Register(root, TableFileSystems.Create(AmbientOpener.Current, root, outlivesThisCall: true));
+                _resolver.Register(root, FileSystemFor(root));
             }
         }
         return _resolver;
+    }
+
+    /// <summary>The file system for <paramref name="root"/>: DuckDB's, and on s3:// with the secret the ATTACH named,
+    /// the hybrid whose <c>TryWriteAllBytesAsync</c> is ONE conditional PUT (<c>If-None-Match: *</c>). A file-system
+    /// catalog commits version N+1 with exactly that call, so without it two writers can both "create"
+    /// <c>vN+1.metadata.json</c> and the later overwrites the earlier: measured 2026-12-05 with 6 writers x 8 commits,
+    /// 21 of 48 commits lost without an error. The REST catalog commits on the server and does not depend on it.
+    /// The factory reads the credential from the ambient; set here and put back, so no other catalog's leaks in.</summary>
+    private EngineeredWood.IO.ITableFileSystem FileSystemFor(string root)
+    {
+        var prior = AmbientS3Credential.Current;
+        AmbientS3Credential.Current = _s3Credential;
+        try
+        {
+            return TableFileSystems.Create(AmbientOpener.Current, root, outlivesThisCall: true);
+        }
+        finally
+        {
+            AmbientS3Credential.Current = prior;
+        }
+    }
+
+    // A writable file-system catalog on s3:// without a named secret: its commits are not guarded (see FileSystemFor).
+    private void WarnIfUnguardedCommit(string? accessMode)
+    {
+        if (_s3Credential is null && S3CommitFileSystem.IsS3(_warehouse)
+            && !string.Equals(accessMode, "read_only", StringComparison.OrdinalIgnoreCase))
+        {
+            Log.LogWarning(
+                "ewiceberg attach {Warehouse}: a file-system catalog on s3 with no named SECRET: its commits are NOT " +
+                "guarded, so concurrent writers LOSE COMMITS SILENTLY (a measured 6-writer run lost 21 of 48). " +
+                "Add SECRET <name> to the ATTACH (an s3 secret merely in scope is not enough), or use a REST catalog.",
+                _warehouse);
+        }
     }
 
     private static string Root(string location)
