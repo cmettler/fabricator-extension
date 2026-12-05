@@ -86,10 +86,12 @@ Verified: `test/verify_with_options.test` (68) + `test/verify_with_options_mssql
 | `parquet_row_group_size` (alias `row_group_size`) | rows per row group |
 | `parquet_bloom_filter_columns` (alias `bloom_filter_columns`) | comma list |
 | `deletion_vectors`, `column_mapping`, `row_tracking`, `change_data_feed`, `in_commit_timestamps` | **per-table override of the ATTACH create flags** — same value syntax as the ATTACH options |
+| `iceberg_compat` (`'v1'`, `'v2'`, `'v3'`, `'none'`) | sets `delta.enableIcebergCompatV<n>`; engineered-wood declares the writer feature, turns on column mapping `name` (and row tracking for V3) and writes partition columns into the data files. `column_mapping = 'none'` beside it is refused (it would be overridden). Added 2026-12-05 on `exp/iceberg-ew` (gate `verify_delta_iceberg_compat`; docs/iceberg-provider.md §0k) |
 | `delta.*` / `fabricator.*` | TBLPROPERTIES merged into the CREATE's table configuration (one commit — kills the create-then-`set_tblproperties` two-step). `delta.isolationLevel` included. |
 | `table_type='DELTA'`, `format='parquet'` | accepted as **validated no-ops** (portability with the Iceberg-style sample); any other value errors |
 
 Explicitly rejected with pointers:
+- `delta.enableIcebergCompat*` → "use the `iceberg_compat` WITH key".
 - `delta.enable*` / `delta.columnMapping.*` spellings → "use the `deletion_vectors` / `column_mapping` /
   … WITH keys" (one spelling per feature; these need protocol-declaration wiring, which the explicit
   keys already have — mirrors the `set_tblproperties` guard).

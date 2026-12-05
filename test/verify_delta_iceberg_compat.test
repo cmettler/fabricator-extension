@@ -1,0 +1,183 @@
+# name: test/verify_delta_iceberg_compat.test
+# description: WITH (iceberg_compat = 'v1' | 'v2' | 'v3') on the Delta provider: the table gets engineered-wood's
+#              icebergCompatV<n> writer feature (with column mapping, and row tracking for V3), and every data file
+#              holds the partition columns too, as the Delta protocol requires of an IcebergCompat table (Microsoft
+#              Fabric's OneLake recommends V2 / V3 for the Iceberg metadata it derives from a Delta table;
+#              docs/iceberg-provider.md §0k). The control: column mapping without IcebergCompat leaves the partition
+#              column out of the files. Runs once per engine (DELTA_PROVIDER 'delta' = native writes, which hand an
+#              IcebergCompat table to engineered-wood's writer; 'engineeredwooddelta' = engineered-wood's codec).
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require json
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env DELTA_PROVIDER
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/ic' AS l (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}');
+
+# ============================================================================
+# 1. The control: column mapping, partitioned, no IcebergCompat. The data files hold id and s, not p.
+# ============================================================================
+statement ok
+CREATE TABLE l.main.ctl (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p) WITH (column_mapping = 'name');
+
+statement ok
+INSERT INTO l.main.ctl VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'a', 'z');
+
+query II
+SELECT min(n), max(n) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/ctl/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+2	2
+
+# ============================================================================
+# 2. V2: deletion vectors must be off (engineered-wood refuses them, as Spark does); column mapping is turned on.
+# ============================================================================
+statement error
+CREATE TABLE l.main.v2dv (id INTEGER, p VARCHAR) PARTITIONED BY (p) WITH (iceberg_compat = 'v2');
+----
+IcebergCompatV2 requires that deletion vectors are not enabled
+
+statement ok
+CREATE TABLE l.main.v2 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p) WITH (iceberg_compat = 'v2', deletion_vectors = false);
+
+statement ok
+INSERT INTO l.main.v2 VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'a', 'z');
+
+query III
+SELECT list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'icebergCompatV2'),
+       list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'columnMapping'),
+       list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'deletionVectors')
+FROM read_json_objects('${FABRICATOR_DELTA_WRITE_DIR}/ic/v2/_delta_log/00000000000000000000.json')
+WHERE json_extract(json, '$.protocol') IS NOT NULL;
+----
+true	true	false
+
+query TT
+SELECT json->'metaData'->'configuration'->>'delta.enableIcebergCompatV2',
+       json->'metaData'->'configuration'->>'delta.columnMapping.mode'
+FROM read_json_objects('${FABRICATOR_DELTA_WRITE_DIR}/ic/v2/_delta_log/00000000000000000000.json')
+WHERE json_extract(json, '$.metaData') IS NOT NULL;
+----
+true	name
+
+# every data file holds the partition column as well: three columns, where the control has two
+query II
+SELECT min(n), max(n) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/v2/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+3	3
+
+query I
+DELETE FROM l.main.v2 WHERE id = 2;
+----
+1
+
+query I
+UPDATE l.main.v2 SET s = 'Z' WHERE id = 3;
+----
+1
+
+query ITT
+SELECT * FROM l.main.v2 ORDER BY id;
+----
+1	a	x
+3	a	Z
+
+# the files the DELETE and UPDATE rewrote hold it too
+query II
+SELECT min(n), max(n) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/v2/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+3	3
+
+# ============================================================================
+# 3. V3: deletion vectors allowed (the catalog default), row tracking required and on.
+# ============================================================================
+statement ok
+CREATE TABLE l.main.v3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p) WITH (iceberg_compat = 'v3');
+
+statement ok
+INSERT INTO l.main.v3 VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'a', 'z');
+
+query III
+SELECT list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'icebergCompatV3'),
+       list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'rowTracking'),
+       list_contains(json_extract_string(json, '$.protocol.writerFeatures')::VARCHAR[], 'deletionVectors')
+FROM read_json_objects('${FABRICATOR_DELTA_WRITE_DIR}/ic/v3/_delta_log/00000000000000000000.json')
+WHERE json_extract(json, '$.protocol') IS NOT NULL;
+----
+true	true	true
+
+query II
+SELECT min(n), max(n) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/v3/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+3	3
+
+query I
+DELETE FROM l.main.v3 WHERE id = 2;
+----
+1
+
+query I
+UPDATE l.main.v3 SET s = 'Z' WHERE id = 3;
+----
+1
+
+query ITT
+SELECT * FROM l.main.v3 ORDER BY id;
+----
+1	a	x
+3	a	Z
+
+# no file without the partition column (an UPDATE's file also carries the materialized row-tracking columns)
+query I
+SELECT count(*) FILTER (WHERE n < 3) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/v3/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+0
+
+# CREATE TABLE AS: two columns, both in the files (id, and the partition column p)
+query I
+CREATE TABLE l.main.v3ctas PARTITIONED BY (p) WITH (iceberg_compat = 'v3') AS SELECT range::INTEGER AS id, chr((97 + range % 3)::INTEGER) AS p FROM range(9);
+----
+9
+
+query II
+SELECT min(n), max(n) FROM (SELECT file_name, count(*) AS n FROM parquet_schema('${FABRICATOR_DELTA_WRITE_DIR}/ic/v3ctas/**/*.parquet') WHERE num_children IS NULL GROUP BY file_name);
+----
+2	2
+
+query TI
+SELECT p, count(*) FROM l.main.v3ctas GROUP BY p ORDER BY p;
+----
+a	3
+b	3
+c	3
+
+# ============================================================================
+# 4. Refusals.
+# ============================================================================
+# column mapping 'none' contradicts IcebergCompat (engineered-wood would turn mapping on against the statement)
+statement error
+CREATE TABLE l.main.bad1 (id INTEGER) WITH (iceberg_compat = 'v2', column_mapping = 'none', deletion_vectors = false);
+----
+requires column mapping
+
+statement error
+CREATE TABLE l.main.bad2 (id INTEGER) WITH (iceberg_compat = 'v9');
+----
+unknown version 'v9'
+
+statement error
+CREATE TABLE l.main.bad3 (id INTEGER) WITH ("delta.enableIcebergCompatV2" = 'true');
+----
+use the iceberg_compat WITH key instead
+
+# what the version forbids is engineered-wood's to refuse: V1 has no map type
+statement error
+CREATE TABLE l.main.bad4 (id INTEGER, m MAP(VARCHAR, INTEGER)) WITH (iceberg_compat = 'v1', deletion_vectors = false);
+----
+IcebergCompatV1 does not allow map types

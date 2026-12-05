@@ -1,7 +1,7 @@
 # An Iceberg provider on engineered-wood: the `ewiceberg` experiment
 
 Status: **an EXPERIMENT (2026-12-03, user-decided); slices 1 and 2 built on branch `exp/iceberg-ew`, measured in §0a and §0b, and engineered-wood's corpora of tables
-Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h, the file-system catalog's commits on s3 in §0i, Microsoft Fabric's OneLake Iceberg catalog in §0j (read and write; a OneLake defect found): no engineered-wood defect found so far.** First notes 2026-11-27 (EW
+Spark, iceberg-rust and iceberg-go wrote read in §0c, and row-level DELETE / UPDATE through engineered-wood (#1107) in §0d, by identifier fields for any predicate in §0e, explicit transactions as a branch per changed table in §0h, the file-system catalog's commits on s3 in §0i, Microsoft Fabric's OneLake Iceberg catalog in §0j (read and write; a OneLake defect found), IcebergCompat on the Delta provider in §0k (the first engineered-wood finding: the materialized partition column has no field id).** First notes 2026-11-27 (EW
 `32dabeff`); updated 2026-12-03 against EW `63a3ea26`, the pin since that day's bump.
 
 ## 0. The decision (2026-12-03)
@@ -617,6 +617,54 @@ corpus 638 on the local rig are unchanged with these changes. Fabric itself is r
   a duplicate.) Local suites unchanged.
 
 STILL NO EW DEFECT.
+
+## 0k. IcebergCompat on the Delta provider, measured on Fabric (2026-12-05)
+
+The user asked whether IcebergCompat on the Delta table would fix OneLake's NULL partition values (§0j), and whether
+IcebergCompat expects the partition values in the Parquet files.
+
+**Yes, it does.** The Delta protocol's writer requirements: IcebergCompatV1 "Require that partition column values
+are materialized into any Parquet data file that is present in the table", placed after the data columns; V2
+"Require that partition column values be materialized when writing Parquet data files". engineered-wood does this
+for V1, V2 and V3 (`DeltaTable` / `PartitionUtils.AppendPartitionColumns`).
+
+**Built:** `WITH (iceberg_compat = 'v1' | 'v2' | 'v3' | 'none')` on the Delta provider's CREATE (`DeltaWithOptions`).
+It sets `delta.enableIcebergCompatV<n>`, and engineered-wood does the rest: the writer feature, column mapping
+`name` when the table leaves the mode out, row tracking for V3, validation, and the materialized partition columns.
+Ours: `column_mapping = 'none'` beside it is refused, because our `'none'` reaches engineered-wood as "not given"
+and it would turn mapping on against the statement (found by the probe: the table got `name`). The property spelling
+`"delta.enableIcebergCompatV2"` is refused with a pointer to the key. Writes to such a table go through
+engineered-wood's writer on both engines: under `PROVIDER 'delta'` (native writes) the files hold the partition
+column, which DuckDB's writer leaves out. Gate `test/verify_delta_iceberg_compat.test` (54, hermetic, engine-doubled):
+the control (column mapping without IcebergCompat: two columns per file), V2 and V3 (features, configuration, three
+columns per file, DELETE, UPDATE, CTAS), the refusals. Mutants caught: the key mapped to `false`; the `'none'` check
+removed. Hermetic tier on this build (its own payload): 105/105 - 13725 = the floor 103 / 13617 plus the new suite
+on both engines.
+
+**Measured on Fabric** (`Test/LH`, tables written by the Delta provider, partitioned by `p`, dropped afterwards):
+
+| table | OneLake manifest partition values | `ewiceberg` reads `p` | `WHERE p = 'a'` via Iceberg / via Delta |
+|---|---|---|---|
+| `column_mapping 'none'` (§0j) | a, b, c | a, b, c | right |
+| `column_mapping 'name'` / `'id'` (§0j) | NULL | NULL | 0 / 2 |
+| `iceberg_compat 'v2'` (+ `deletion_vectors false`) | NULL | NULL | 0 / 2 |
+| `iceberg_compat 'v3'` | NULL | NULL | 0 / 2 |
+
+IcebergCompat does not change what OneLake writes: every column-mapped partitioned table gets NULL partition values
+in its virtual Iceberg manifests (the conversion log says "Succeeded" each time).
+
+**⚠ An engineered-wood finding (the first of the experiment), with no effect here.** The materialized partition
+column is written WITHOUT a Parquet `field_id`, while every other column carries one (`parquet_schema` of the files:
+`col-…:1`, `col-…:3`, the partition column `col-…:-`). `AppendPartitionColumns` builds the Arrow field with no
+metadata, where the data columns get `PARQUET:field_id` from `ColumnMapping.SetParquetFieldIds`. The Delta protocol's
+column mapping writer requirement is general: "Write the 32 bit integer column identifier as part of the `field_id`
+field of the `SchemaElement` struct". An Iceberg reader matches columns by field id, so the column is invisible to
+it. Measured with engineered-wood patched locally to add the id (a separate payload, the source restored, nothing
+committed): the files then carry `col-…:2`, and `ewiceberg` STILL reads NULL, because engineered-wood's reader (as
+Iceberg Java's) takes an identity partition's value from the manifest, "a null value included, whether or not the
+file also holds the column" (`FileProjection`). So on Fabric the outcome is decided by OneLake's manifests alone; the
+missing id would matter to a reader that reads the column from the file. Reporting it to engineered-wood is the
+user's call; we run upstream engineered-wood unpatched.
 
 ## 1. What engineered-wood has
 

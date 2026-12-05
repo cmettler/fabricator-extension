@@ -4845,6 +4845,7 @@ principal wins even if `PROVIDER` says something else:
 | `DELETE` on partition columns (or, with `delete_trusts_statistics`, any column) removes whole files **without reading them** | ✅ |
 | `DROP TABLE`, `ALTER TABLE … ADD COLUMN`, `RENAME TABLE` (local + OneLake) | ✅ |
 | **Type widening**: `ALTER TABLE … ALTER COLUMN c TYPE <wider type>` (also `s.f` inside a struct), metadata-only; older files are read at the new type | ✅ (needs `type_widening = true`; see below) |
+| **IcebergCompat** (`WITH (iceberg_compat = 'v1' \| 'v2' \| 'v3')`): the Delta table features Iceberg converters (UniForm, Fabric's OneLake) rely on — column mapping, field ids, partition columns written into the data files | ✅ (see below) |
 | **Table options in DDL**: `CREATE … WITH (…)`, `ALTER TABLE … SET (…)`, `ALTER TABLE … RESET (…)` — persisted write tuning that governs every later write | ✅ |
 | Multi-schema: `schemas 'onelevel'` (= `schemas true`; local/S3 `<root>/<schema>/<table>`); schema-enabled OneLake lakehouses | ✅ |
 | **Nested** schemas (DuckDB 2.0): `schemas 'nested'` — the directory tree under a local/S3/ADLS root IS the schema tree, so `<root>/a/b/t` is `cat.a.b.t`, for reads and writes alike | ✅ (except `COMMENT ON`, which DuckDB's parser caps at three qualifications) |
@@ -4887,6 +4888,30 @@ ALTER TABLE lake.main.t ALTER COLUMN s.a TYPE BIGINT;    -- a struct member
   included (it drops struct and `timestamp_ntz` columns as it always does), and Fabric Spark reads them, appends
   to them, and its own `ALTER COLUMN … TYPE` tables read back here.
 - Like the other metadata ALTERs it commits immediately, even inside `BEGIN … COMMIT`.
+
+**IcebergCompat.** `WITH (iceberg_compat = 'v2')` (no deletion vectors) or `'v3'` (deletion vectors allowed) makes
+a table one that an Iceberg converter can describe: it declares the `icebergCompatV<n>` writer feature, turns on
+column mapping (`'name'`, unless the table names `'id'`), for V3 row tracking, and every data file then holds the
+partition columns too, as the Delta protocol requires. Microsoft Fabric recommends it for the Iceberg metadata
+OneLake derives from a Delta table.
+
+```sql
+CREATE TABLE lake.main.events (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p)
+WITH (iceberg_compat = 'v2', deletion_vectors = false);
+CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p) WITH (iceberg_compat = 'v3');
+```
+
+- Refused at CREATE: V1/V2 with deletion vectors (they are on by default, so V2 needs `deletion_vectors = false`),
+  `column_mapping = 'none'`, V1 with a map or list column, and the property spelling
+  `"delta.enableIcebergCompatV2"` (use the key).
+- Writes to such a table go through engineered-wood's writer, whatever `native_write` says: DuckDB's Parquet writer
+  leaves partition columns out of the files.
+- ⚠ **Fabric (measured 2026-12-05):** OneLake's virtual Iceberg metadata carries NULL partition values for a
+  partitioned table with column mapping, with IcebergCompat V2 and V3 as without it. A reader that takes an
+  identity partition's value from the manifest even when the file holds the column, as Iceberg Java and
+  engineered-wood do, reads the partition column as NULL, and a filter on it returns no rows (measured through
+  engineered-wood; other Iceberg readers not measured). A partitioned table without column mapping converts
+  correctly; so does any unpartitioned table.
 
 > ⚠ **Tables with a BOOLEAN column written before 2026-10-26 by `PROVIDER 'delta'`** recorded the column's maximum
 > as `false` in the Delta log, so `WHERE flag = true` (here, and in any reader that prunes on Delta statistics) can

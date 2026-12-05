@@ -108,6 +108,7 @@ internal sealed record DeltaWithOptions
         IReadOnlyList<string>? bloom = null;
         bool? dv = null, rt = null, cdf = null, ict = null, vs = null;
         EngineeredWood.DeltaLake.Schema.ColumnMappingMode? cm = null;
+        string? icebergCompat = null;
         Dictionary<string, string>? props = null;
 
         using var doc = JsonDocument.Parse(optionsJson);
@@ -179,6 +180,28 @@ internal sealed record DeltaWithOptions
                 case "variant_shredding":
                     vs = ParseBoolValue(key, value);
                     break;
+                case "iceberg_compat":
+                    // A plain property, like type_widening: engineered-wood declares the icebergCompatV<n> writer
+                    // feature at create from it, turns on column mapping ('name') when the table leaves it out (and
+                    // row tracking for V3), refuses what the version forbids (V1/V2: deletion vectors), and writes
+                    // the partition columns INTO the data files. Microsoft Fabric's OneLake recommends it for the
+                    // virtual Iceberg metadata it derives from a Delta table (docs/iceberg-provider.md §0k).
+                    string? icebergKey = value.Trim().ToLowerInvariant() switch
+                    {
+                        "v1" or "1" => EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV1Key,
+                        "v2" or "2" => EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV2Key,
+                        "v3" or "3" => EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV3Key,
+                        "none" or "false" => null,
+                        _ => throw new ArgumentException(
+                            $"WITH iceberg_compat: unknown version '{value}' (expected 'v1', 'v2', 'v3' or 'none')."),
+                    };
+                    if (icebergKey is not null)
+                    {
+                        props ??= new Dictionary<string, string>(StringComparer.Ordinal);
+                        props[icebergKey] = "true";
+                        icebergCompat = value;
+                    }
+                    break;
                 case "type_widening":
                     // A plain property: engineered-wood declares the typeWidening feature at create from it.
                     props ??= new Dictionary<string, string>(StringComparer.Ordinal);
@@ -244,9 +267,19 @@ internal sealed record DeltaWithOptions
                         + "parquet_file_size_bytes, parquet_version, parquet_compression_level, "
                         + "parquet_bloom_filter_false_positive_ratio, parquet_bloom_filter_columns, "
                         + "deletion_vectors, column_mapping, row_tracking, change_data_feed, "
-                        + "in_commit_timestamps, variant_shredding, type_widening, table_type, format, and quoted delta.*/fabricator.* "
+                        + "in_commit_timestamps, variant_shredding, type_widening, iceberg_compat, table_type, format, and quoted "
+                        + "delta.*/fabricator.* "
                         + "table properties).");
             }
+        }
+        // Every IcebergCompat version requires column mapping. engineered-wood turns on 'name' when the table leaves the
+        // mode out, but our column_mapping = 'none' reaches it as "not given" (its argument cannot say "explicitly
+        // off"), so it would turn mapping on against the statement: refuse the contradiction here instead.
+        if (icebergCompat is not null && cm == EngineeredWood.DeltaLake.Schema.ColumnMappingMode.None)
+        {
+            throw new ArgumentException(
+                $"WITH iceberg_compat = '{icebergCompat}' requires column mapping ('id' or 'name'); "
+                + "column_mapping = 'none' contradicts it (leave it out for 'name').");
         }
         return new DeltaWithOptions
         {
@@ -312,13 +345,18 @@ internal sealed record DeltaWithOptions
         // behind it and therefore no explicit WITH key to point the user at. Refusing it left the property
         // unsettable from `WITH` and the error naming four alternatives, none of which do what it does.
         // Found by RUNNING the README example that documents it.
+        if (key.StartsWith("delta.enableIcebergCompat", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"WITH \"{key}\": use the iceberg_compat WITH key instead ('v1' / 'v2' / 'v3').");
+        }
         if (key.StartsWith("delta.enable", StringComparison.OrdinalIgnoreCase)
             && !key.Equals("delta.enableExpiredLogCleanup", StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException(
                 $"WITH \"{key}\": feature-enabling properties need a protocol declaration — use the "
                 + "explicit WITH keys instead (deletion_vectors / row_tracking / change_data_feed / "
-                + "in_commit_timestamps / variant_shredding / type_widening).");
+                + "in_commit_timestamps / variant_shredding / type_widening / iceberg_compat).");
         }
         if (key.StartsWith("delta.columnMapping", StringComparison.OrdinalIgnoreCase))
         {

@@ -1678,7 +1678,8 @@ test/verify_delta_catalog_delete.test
 test/verify_merge_into.test
 test/verify_delta_returning.test
 test/verify_delta_partition_stats.test
-test/verify_delta_type_widening.test'
+test/verify_delta_type_widening.test
+test/verify_delta_iceberg_compat.test'
         ;;
     service)
         DOUBLED='test/verify_delta_catalog_s3.test'
