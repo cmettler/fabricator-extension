@@ -424,7 +424,7 @@ DuckDB repartitioned with writes from both engines before and after. The gaps we
    - ⚠ DuckDB's extension listed a column renamed through `ewiceberg` under its old name in `duckdb_columns()` for the
      rest of the session, while its reads bound the new name.
    - Mutants, each caught: the write-defaults not reported (`VALUES (..., DEFAULT)` NULL again), a left-out column given NULL instead of its write-default, no initial-default on CREATE (the metadata check), `partition_transforms` off (a CREATE ... PARTITIONED BY a transform refused), `strict_defaults` off (`DEFAULT now()` dropped without a word, as before), ADD COLUMN without its default, SET PARTITIONED BY keeping the old fields. `verify_ewiceberg` 231, `verify_ewiceberg_dml` 777 and the corpus 638 are
-     unchanged; the hermetic tier on the host build 103/103 - 13617, identical to the floor (fx-v2-pick at this host build, its payload the release line's).
+     unchanged; the tiers on this build with its own payload (EW `37e05187`): service 94/94 - 138165, hermetic 103/103 - 13617, both identical to the floors.
 
 **Not reachable from DuckDB:** engineered-wood #1121 (MERGE with schema evolution). DuckDB has no
 `MERGE WITH SCHEMA EVOLUTION` (measured: a parser error), so no statement asks for `MergeOptions.MergeSchema`.
