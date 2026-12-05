@@ -666,6 +666,20 @@ file also holds the column" (`FileProjection`). So on Fabric the outcome is deci
 missing id would matter to a reader that reads the column from the file. Reporting it to engineered-wood is the
 user's call; we run upstream engineered-wood unpatched.
 
+**Known and fixed in Apache XTable, which OneLake uses as its converter (checked 2026-12-05):**
+- **#972** "identity partition values become NULL in Iceberg when column mapping is enabled" is exactly OneLake's
+  defect (the partition value looked up by the logical name in `add.partitionValues`, which Delta keys by the
+  physical name), reproduced there on XTable 0.3.0 and 0.4.0. Fixed by **#973** (merged 2026-11-01), which is IN
+  `0.5.0-incubating` (released 2026-11-23; `compare` of the merge commit against the tag: the tag is ahead).
+- **#1013**: column statistics are looked up by the logical name too, so a table CREATED with column mapping gets no
+  min/max/null counts at all (no file pruning by statistics, results right), and one that enabled mapping later and
+  renamed a column gets another column's statistics (wrong results under a filter). Fixed by **#1014** (merged
+  2026-11-22), NOT in 0.5.0 (`compare`: diverged), only on main (0.6.0-SNAPSHOT).
+- OneLake's manifests for our column-mapped tables carry NULL partition values and NO bounds or null counts
+  (measured on `arrownet_rtpart`, `frag`, `fabricator_sorted`, `tpch_sf0_01.nation`): both symptoms, so OneLake's
+  converter predates #973, whatever its exact version or fork. Still open there: #983 (generated partition columns
+  NULL under column mapping, PR #1036), #977, #911.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:
