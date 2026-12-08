@@ -4261,7 +4261,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         try
         {
             var fs = TableFileSystems.Create(Opener(), tablePath);
-            var table = DeltaTable.OpenAsync(fs, DeltaWriter.Options()).GetAwaiter().GetResult();
+            var table = DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).GetAwaiter().GetResult();
             try
             {
                 table.DiscardDataFilesAsync(pending.Files).GetAwaiter().GetResult();
@@ -4329,9 +4329,9 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             // from the stored snapshot, which gives exactly that with one log listing instead of two.
             var stored = StoredSnapshot(tablePath);
             var table = stored is null
-                ? await EngineeredWood.DeltaLake.Table.DeltaTable.OpenAsync(fs, DeltaWriter.Options(), token)
+                ? await EngineeredWood.DeltaLake.Table.DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), token)
                     .ConfigureAwait(false)
-                : await EngineeredWood.DeltaLake.Table.DeltaTable.OpenAsync(fs, stored, DeltaWriter.Options(), token)
+                : await EngineeredWood.DeltaLake.Table.DeltaTable.OpenAsync(fs, stored, DeltaWriter.Options(fs: fs), token)
                     .ConfigureAwait(false);
             try
             {
@@ -5516,7 +5516,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             ? new NativeParquetDataFileWriter(tablePath, spec)
             : null;
         pending.HeldTable = await EngineeredWood.DeltaLake.Table.DeltaTable
-            .OpenAsync(fs, DeltaWriter.Options(spec, dataFileWriter), token)
+            .OpenAsync(fs, DeltaWriter.Options(spec, dataFileWriter, fs: fs), token)
             .ConfigureAwait(false);
         if (dataFileWriter is not null)
         {

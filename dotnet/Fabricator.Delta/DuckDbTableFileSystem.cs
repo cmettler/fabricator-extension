@@ -25,8 +25,10 @@ namespace Fabricator.Bridge;
 /// operator's ClientContext) carries secret resolution and is valid for the duration of the synchronous call
 /// that drives the read (a table-function execution). Write operations are not supported.
 /// </summary>
-internal sealed unsafe class DuckDbTableFileSystem : ITableFileSystem, IReadConcurrencyHint
+internal sealed unsafe class DuckDbTableFileSystem : ITableFileSystem, IReadConcurrencyHint, ITableRootLocation
 {
+    public string RootLocation => _root;
+
     private readonly nint _capturedOpener;
     private readonly string _root; // normalized (forward slashes), no trailing slash
 

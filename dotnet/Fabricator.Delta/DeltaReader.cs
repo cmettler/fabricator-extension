@@ -52,7 +52,7 @@ internal static class DeltaReader
     private static async Task<IReadOnlyList<string>> GetActiveFileUrisAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var root = ToReadableRoot(path);
@@ -77,7 +77,7 @@ internal static class DeltaReader
     private static async Task<IReadOnlyDictionary<string, string>> GetTablePropertiesAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var cfg = table.CurrentSnapshot.Metadata.Configuration;
@@ -131,7 +131,7 @@ internal static class DeltaReader
     {
         using var interrupt = new InterruptScope(opener, CancellationToken.None);
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), interrupt.Token).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), interrupt.Token).ConfigureAwait(false);
         try
         {
             var options = new RestoreOptions { IgnoreMissingFiles = ignoreMissingFiles };
@@ -149,7 +149,7 @@ internal static class DeltaReader
     private static async Task<long> CheckpointAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             return await table.CheckpointAsync().ConfigureAwait(false);
@@ -163,7 +163,7 @@ internal static class DeltaReader
     private static async Task<long> SetTableCommentAsync(nint opener, string path, string? comment)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var snapshot = table.CurrentSnapshot;
@@ -186,7 +186,7 @@ internal static class DeltaReader
     private static async Task<long> SetColumnCommentAsync(nint opener, string path, string column, string? comment)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var snapshot = table.CurrentSnapshot;
@@ -277,7 +277,7 @@ internal static class DeltaReader
         nint opener, string path, IReadOnlyList<KeyValuePair<string, string?>> updates)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var snapshot = table.CurrentSnapshot;
@@ -396,7 +396,7 @@ internal static class DeltaReader
         nint opener, string path, IReadOnlyList<string> cols, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             var snapshot = table.CurrentSnapshot;
@@ -565,7 +565,7 @@ internal static class DeltaReader
     private static async Task<long> ResolveVersionAsOfAsync(nint opener, string path, DateTime instantUtc, ILogger log)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             try
@@ -640,8 +640,8 @@ internal static class DeltaReader
         var catalog = retainable ? bound!.Catalog : null;
         var stored = catalog?.StoredSnapshot(path);
         var table = stored is null
-            ? await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false)
-            : await DeltaTable.OpenAsync(fs, stored, DeltaWriter.Options()).ConfigureAwait(false);
+            ? await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false)
+            : await DeltaTable.OpenAsync(fs, stored, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         if (stored is not null)
         {
             DmlLog.LogDebug("delta table open {Path} from snapshot v{From} -> v{To}", path, stored.Version,
@@ -1132,7 +1132,7 @@ internal static class DeltaReader
             ? new NativeParquetDataFileReader(path)
             : null;
         var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(spec, dataFileWriter: writer,
-                                                                 dataFileReader: fileReader), token)
+                                                                 dataFileReader: fileReader, fs: fs), token)
             .ConfigureAwait(false);
         try
         {
@@ -1186,7 +1186,7 @@ internal static class DeltaReader
     private static async Task<bool> IsDeletionVectorsEnabledAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var cfg = table.CurrentSnapshot.Metadata.Configuration;
@@ -1231,7 +1231,7 @@ internal static class DeltaReader
         nint opener, string path, long? atVersion)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             return await table.OrderedActiveBaseRowIdsAsync(atVersion).ConfigureAwait(false);
@@ -1248,7 +1248,7 @@ internal static class DeltaReader
     private static async Task<TxnDmlProfile> GetTxnDmlProfileAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var cfg = table.CurrentSnapshot.Metadata.Configuration;
@@ -1299,7 +1299,7 @@ internal static class DeltaReader
         try
         {
             var fs = TableFileSystems.Create(opener, path);
-            await using var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+            await using var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
             return table.CurrentSnapshot.Metadata.Configuration;
         }
         catch
@@ -1320,7 +1320,7 @@ internal static class DeltaReader
         nint opener, string path, Func<DeltaTable, DeltaTable.DeferredSchemaChange> compute)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             return compute(table);
@@ -1369,7 +1369,7 @@ internal static class DeltaReader
             ? new NativeParquetDataFileReader(path)
             : null;
         await using var table = await DeltaTable
-            .OpenAsync(fs, DeltaWriter.Options(dataFileReader: readBackReader), token).ConfigureAwait(false);
+            .OpenAsync(fs, DeltaWriter.Options(dataFileReader: readBackReader, fs: fs), token).ConfigureAwait(false);
         // The correlation key crosses as EW's `_ew_row_address` METADATA COLUMN (DeltaRowMetadata.RowAddress
         // — the same flag, names and semantics as its other reads), and is UNPACKED here into the
         // out-param our callers want. Two reasons the adaptation lives at this seam rather than in them:
@@ -1547,7 +1547,7 @@ internal static class DeltaReader
         using var interrupt = new InterruptScope(opener, ct);
         var token = interrupt.Token;
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), token).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), token).ConfigureAwait(false);
         try
         {
             long deleted;
@@ -1601,7 +1601,7 @@ internal static class DeltaReader
     private static async Task<DeleteShape> GetDeleteShapeAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             var meta = table.CurrentSnapshot.Metadata;
@@ -1917,7 +1917,7 @@ internal static class DeltaReader
     private static async Task<long?> GetAppTransactionVersionAsync(nint opener, string path, string appId)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             return table.CurrentSnapshot.AppTransactions.TryGetValue(appId, out var txn) ? txn.Version : null;
@@ -1999,7 +1999,7 @@ internal static class DeltaReader
         nint opener, string path, long fromVersion, long toVersion, [EnumeratorCancellation] CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             // engineered-wood's CdfReader silently INFERS changes from add/remove when a version has no cdc
@@ -2116,7 +2116,7 @@ internal static class DeltaReader
     private static async Task<List<(long Version, DateTime? Ts)>> CollectVersionTimes(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         var rows = new List<(long, DateTime?)>();
         try
         {
@@ -2152,7 +2152,7 @@ internal static class DeltaReader
         StringArray.Builder operations, StringArray.Builder operationParams)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         int rows = 0;
         try
         {
@@ -2277,7 +2277,7 @@ internal static class DeltaReader
     private static async Task AddColumnAsync(nint opener, string path, Field column, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.AddColumnAsync(column, ct).ConfigureAwait(false);
@@ -2318,7 +2318,7 @@ internal static class DeltaReader
     {
         string display = string.Join(".", columnPath);
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             var snap = table.CurrentSnapshot;
@@ -2493,7 +2493,7 @@ internal static class DeltaReader
         nint opener, string path, IReadOnlyList<string> containerPath, Field field, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.AddFieldAsync(containerPath, field, ct).ConfigureAwait(false);
@@ -2517,7 +2517,7 @@ internal static class DeltaReader
         nint opener, string path, IReadOnlyList<string> fieldPath, string newName, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.RenameFieldAsync(fieldPath, newName, ct).ConfigureAwait(false);
@@ -2541,7 +2541,7 @@ internal static class DeltaReader
         nint opener, string path, IReadOnlyList<string> fieldPath, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.DropFieldAsync(fieldPath, ct).ConfigureAwait(false);
@@ -2564,7 +2564,7 @@ internal static class DeltaReader
     private static async Task<bool> IsColumnMappedAsync(nint opener, string path)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options()).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
             return EngineeredWood.DeltaLake.Schema.ColumnMapping.GetMode(table.CurrentSnapshot.Metadata.Configuration)
@@ -2587,7 +2587,7 @@ internal static class DeltaReader
         nint opener, string path, string oldName, string newName, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.RenameColumnAsync(oldName, newName, ct).ConfigureAwait(false);
@@ -2611,7 +2611,7 @@ internal static class DeltaReader
     private static async Task DropColumnAsync(nint opener, string path, string name, CancellationToken ct)
     {
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), ct).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), ct).ConfigureAwait(false);
         try
         {
             await table.DropColumnAsync(name, ct).ConfigureAwait(false);
@@ -2655,7 +2655,7 @@ internal static class DeltaReader
         var fileReader = nativeRead && NativeParquetDataFileReader.Available
             ? new NativeParquetDataFileReader(path)
             : null;
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(spec, dataFileWriter: writer, dataFileReader: fileReader), token)
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(spec, dataFileWriter: writer, dataFileReader: fileReader, fs: fs), token)
             .ConfigureAwait(false);
         try
         {
@@ -3402,7 +3402,7 @@ internal static class DeltaReader
         using var interrupt = new InterruptScope(opener, ct);
         var token = interrupt.Token;
         var fs = TableFileSystems.Create(opener, path);
-        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(), token).ConfigureAwait(false);
+        var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs), token).ConfigureAwait(false);
         try
         {
             System.TimeSpan? retention = retentionHours is { } h ? System.TimeSpan.FromHours(h) : null;
@@ -3469,7 +3469,7 @@ internal static class DeltaReader
             ? new NativeParquetDataFileReader(path)
             : null;
         var table = await DeltaTable.OpenAsync(fs,
-                DeltaWriter.Options(spec, dataFileWriter: writer, dataFileReader: fileReader), token)
+                DeltaWriter.Options(spec, dataFileWriter: writer, dataFileReader: fileReader, fs: fs), token)
             .ConfigureAwait(false);
         try
         {

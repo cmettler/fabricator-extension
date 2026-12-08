@@ -510,8 +510,14 @@ internal static class DeltaWriter
 
     internal static DeltaTableOptions Options(DeltaWriteSpec? spec = null,
                                               IDataFileWriter? dataFileWriter = null,
-                                              IDataFileReader? dataFileReader = null) => DeltaTableOptions.Default with
+                                              IDataFileReader? dataFileReader = null,
+                                              EngineeredWood.IO.ITableFileSystem? fs = null) => DeltaTableOptions.Default with
     {
+        // UniForm for Iceberg (local and s3 roots): EW refuses a write to a table enabling a format no converter
+        // covers, so a table without the file system (no converter) keeps that refusal.
+        UniversalFormatConverters = DeltaUniForm.ConvertersFor(fs),
+        // OneLake converts UniForm tables itself; elsewhere EW refuses a write no converter covers.
+        AllowWritesWithoutUniversalFormatConversion = DeltaUniForm.OneLakeConvertsItself(fs),
         ParquetReadOptions = ReadOptions(),
         // MEASUREMENT (step 3 of the codec read path): the scan's decode budget.
         MaxBufferedReadBytes = long.TryParse(System.Environment.GetEnvironmentVariable("FABRICATOR_EW_BUFFERED_READ_BYTES"), out var budget)
@@ -804,7 +810,7 @@ internal static class DeltaWriter
                 await CommitBackoff.DelayAsync(attempt - 1, ct).ConfigureAwait(false);
             }
             var fs = TableFileSystems.Create(opener, path);
-            var table = await DeltaTable.OpenOrCreateAsync(fs, schema, Options(spec, dataFileWriter),
+            var table = await DeltaTable.OpenOrCreateAsync(fs, schema, Options(spec, dataFileWriter, fs: fs),
                                                      partitionColumns: spec?.PartitionColumns,
                                                      configuration: CreateConfig(deletionVectors, rowTracking, inCommitTimestamps, changeDataFeed, serializable, sortedBy, spec?.CreateProperties, schema),
                                                      columnMappingMode: columnMapping,
@@ -1100,7 +1106,7 @@ internal static class DeltaWriter
     {
         var fs = TableFileSystems.Create(opener, path);
         var table = await DeltaTable.OpenOrCreateAsync(
-            fs, ewSchema, Options(spec),
+            fs, ewSchema, Options(spec, fs: fs),
             partitionColumns: spec?.PartitionColumns,
             clusteringColumns: spec?.PartitionColumns is { Count: > 0 } ? null : sortedBy,
             columnMappingMode: columnMapping,
@@ -1342,7 +1348,7 @@ internal static class DeltaWriter
         {
             try
             {
-                table = await DeltaTable.OpenAsync(fs, stored, Options(spec)).ConfigureAwait(false);
+                table = await DeltaTable.OpenAsync(fs, stored, Options(spec, fs: fs)).ConfigureAwait(false);
             }
             catch (EngineeredWood.DeltaLake.DeltaTableNotFoundException)
             {
@@ -1350,7 +1356,7 @@ internal static class DeltaWriter
             }
         }
         table ??= await DeltaTable.OpenOrCreateAsync(
-            fs, ewSchema, Options(spec),
+            fs, ewSchema, Options(spec, fs: fs),
             partitionColumns: spec?.PartitionColumns,   // set on a partitioned CTAS create; ignored for an INSERT
             configuration: CreateConfig(deletionVectors, rowTracking, inCommitTimestamps, changeDataFeed, serializable, sortedBy, spec?.CreateProperties, ewSchema),
             columnMappingMode: columnMapping,
@@ -1794,7 +1800,7 @@ internal static class DeltaWriter
             try
             {
                 // OpenOrCreate writes commit-0 for a new table (or opens an existing one — no commit, no conflict).
-                var table = await DeltaTable.OpenOrCreateAsync(fs, schema, Options(spec),
+                var table = await DeltaTable.OpenOrCreateAsync(fs, schema, Options(spec, fs: fs),
                                                          partitionColumns: spec?.PartitionColumns,
                                                          configuration: CreateConfig(deletionVectors, rowTracking, inCommitTimestamps, changeDataFeed, serializable, sortedBy, spec?.CreateProperties, schema),
                                                          columnMappingMode: columnMapping,

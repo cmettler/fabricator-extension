@@ -4913,6 +4913,30 @@ CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY
   engineered-wood; other Iceberg readers not measured). A partitioned table without column mapping converts
   correctly; so does any unpartitioned table.
 
+**UniForm for Iceberg** (local and `s3://` roots). Add the Delta property `"delta.universalFormat.enabledFormats" =
+'iceberg'` to an IcebergCompat V1 or V2 table and engineered-wood's converter writes real Iceberg metadata
+(`metadata/vN.metadata.json` + `version-hint.text`) beside the Delta log after every commit, so DuckDB's own
+`iceberg` extension, or any Iceberg reader, reads the same folder:
+
+```sql
+CREATE TABLE lake.main.events (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p)
+WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
+INSERT INTO lake.main.events VALUES (1, 'a', 'x'), (2, 'b', 'y');
+-- INSTALL avro; LOAD avro; INSTALL iceberg; LOAD iceberg;
+SELECT * FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
+```
+
+- Measured on both engines, locally and on S3: after every INSERT, DELETE, UPDATE (a partition move included),
+  RENAME / ADD COLUMN, OPTIMIZE, CTAS and CREATE OR REPLACE the Iceberg view equals the Delta view, partition
+  filters and NULL partitions included, with column mapping `'name'` and `'id'`.
+- Refused at CREATE without `iceberg_compat` V1/V2 (V3, and so deletion vectors, is not converted yet).
+- Each conversion brings Iceberg up to the Delta table in ONE Iceberg snapshot. Concurrent writers each convert after
+  their commit; one that loses the race leaves it to the next commit (measured: 6 writers x 8 commits on S3, the
+  Iceberg view complete at the end, three runs). On S3 name the secret in the ATTACH, as for Delta commits.
+- On OneLake no converter runs: OneLake writes its own Iceberg metadata into the same `metadata/` folder after each
+  commit (within seconds, measured), so a UniForm table there (also one Spark or Databricks created) is writable and
+  OneLake keeps its Iceberg view current. On plain ADLS nothing converts, so writes to such a table are refused.
+
 > ⚠ **Tables with a BOOLEAN column written before 2026-10-26 by `PROVIDER 'delta'`** recorded the column's maximum
 > as `false` in the Delta log, so `WHERE flag = true` (here, and in any reader that prunes on Delta statistics) can
 > skip files that do match — a bare `WHERE flag` is unaffected. Rewrite such a table's rows once, e.g.

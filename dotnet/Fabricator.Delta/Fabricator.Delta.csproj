@@ -57,6 +57,8 @@
        Fabricator.Bridge.Tests could not reference Bridge at all and had to link individual source files. -->
   <ItemGroup>
     <ProjectReference Include="..\..\engineered-wood\src\EngineeredWood.DeltaLake.Table\EngineeredWood.DeltaLake.Table.csproj" />
+    <!-- UniForm for Iceberg: the converter DeltaUniForm registers on every table this provider opens. -->
+    <ProjectReference Include="..\..\engineered-wood\src\EngineeredWood.DeltaLake.UniForm.Iceberg\EngineeredWood.DeltaLake.UniForm.Iceberg.csproj" />
   </ItemGroup>
 
 </Project>

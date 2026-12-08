@@ -107,8 +107,10 @@ public static class AmbientS3Credential
 /// test rig's <c>enable_curl_server_cert_verification=false</c>; the AWS default endpoint keeps full
 /// certificate validation.
 /// </summary>
-internal sealed class S3CommitFileSystem : ITableFileSystem, EngineeredWood.IO.IReadConcurrencyHint
+internal sealed class S3CommitFileSystem : ITableFileSystem, EngineeredWood.IO.IReadConcurrencyHint, ITableRootLocation
 {
+    public string RootLocation => _prefix.Length == 0 ? $"s3://{_bucket}" : $"s3://{_bucket}/{_prefix.TrimEnd('/')}";
+
     /// <summary>The reads go to the wrapped host filesystem, which reports for itself.</summary>
     public int? PreferredConcurrentReads => (_inner as EngineeredWood.IO.IReadConcurrencyHint)?.PreferredConcurrentReads;
 

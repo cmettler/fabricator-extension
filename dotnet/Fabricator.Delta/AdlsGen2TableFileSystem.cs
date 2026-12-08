@@ -41,7 +41,7 @@ namespace Fabricator.Bridge;
 /// DataLake APIs — the sync ones use <c>HttpClient.Send</c>, which hangs under the hostfxr-hosted CLR (the same
 /// gotcha documented across the Bridge's ADLS IO).</para>
 /// </summary>
-internal sealed class AdlsGen2TableFileSystem : ITableFileSystem, IReadConcurrencyHint
+internal sealed class AdlsGen2TableFileSystem : ITableFileSystem, IReadConcurrencyHint, ITableRootLocation
 {
     /// <summary>An object store: see <see cref="RemoteReadConcurrency"/>.</summary>
     public int? PreferredConcurrentReads => RemoteReadConcurrency.Hint;
@@ -64,8 +64,12 @@ internal sealed class AdlsGen2TableFileSystem : ITableFileSystem, IReadConcurren
         _fs = credential.CreateFileSystemClient(host, fileSystem);
         _readFs = credential.CreateFileSystemClient(host, fileSystem, StorageReadOptions.Create());
         _rootUnderFs = pathUnderFs.TrimEnd('/');
+        RootLocation = $"abfss://{fileSystem}@{host}/{_rootUnderFs}";
         _oneLakeFileSystem = host.Contains("onelake", StringComparison.OrdinalIgnoreCase) ? fileSystem : null;
     }
+
+    /// <summary>The table root as abfss://filesystem@host/path (UniForm's Iceberg metadata names files under it).</summary>
+    public string RootLocation { get; }
 
     // OneLake only: the filesystem (workspace) name, for reading data files through onelake:// (see OpenReadAsync)
     private readonly string? _oneLakeFileSystem;
