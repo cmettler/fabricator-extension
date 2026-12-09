@@ -383,16 +383,45 @@ above the scan is expensive per row (a slow scalar function): `verify_plugin`'s 
 provider's scan for this reason. Everything the file scan cannot express — an explicit transaction, pending writes, VARIANT, nested
 timestamps, column mapping `id` with a struct inside a list or map — falls back to the provider's scan by itself.
 
-### 1.34 A column RENAME on a `column_mapping 'id'` Delta table fails the next read of a catalog that cached the table (measured 2026-12-09)
+### ~~1.34~~ FIXED 2026-12-09 (v0.2.18) — a column renamed or dropped through another catalog was read anyway, as NULL or as ANOTHER column's values
 
-Two catalogs on one Delta root (two ATTACHes, or two processes): the second has read the table, the first renames a
-column, and the second's next read fails with *"fabricator file scan: malformed plan from the provider: some columns
-have a field id and some do not"*. The read after that works (the failed lookup evicts the cached entry). With
-`column_mapping 'name'` nothing fails. Measured identically on 0.2.17 (EW `3549b3bc`) and on EW `5921d7f9`, with and
-without `iceberg_compat`; a projection of one untouched column (`SELECT id`) is enough. No wrong rows: an error. The
-documented rule already covers it (after DDL from another connection, `fabricator_refresh_cache('<catalog>')`), but
-the message names neither the cause nor the remedy. Found by the UniForm V3 suite, which reads row ids through a
-second, `native_read` catalog and refreshes it before each check. Not fixed.
+Two catalogs on one Delta root (two ATTACHes, or two processes): the second has read the table (so its entry holds
+the columns), the first renames or drops a column, and the second reads again. Measured on 0.2.17 (EW `3549b3bc`)
+and on EW `5921d7f9`, with and without `iceberg_compat`:
+
+| read route | `column_mapping 'name'` | `column_mapping 'id'` |
+|---|---|---|
+| file scan (default) | RENAME: the renamed column read as **NULL**, every row, no error; DROP: NULL | *"malformed plan from the provider: some columns have a field id and some do not"*, even for `SELECT id` |
+| provider scan (`SET fabricator_file_scan = false`), codec engine | DROP: the dropped column read as **the first column's values** (`SELECT v` and `SELECT *` alike: `7` for `id = 7`); RENAME: the old name read the right values | the same |
+
+**The 'id' error was the harmless case** (it was found first, by the UniForm V3 suite, and recorded here as the
+whole story); measuring the other cells for the fix is what found the wrong answers. README already promised "a
+dropped, renamed or retyped column makes the next statement fail once with a clear error" — true for SQL Server
+(the statement names its columns, so the server answers `207`), false for Delta.
+
+Fixed in three places, each the first to see the mismatch on its route:
+- **bind** (`FabricatorTableEntry`, the schema describe): every column of the entry must be in what the provider
+  describes now; a missing one throws *"column 's' of 't' no longer exists on the provider — the table was changed
+  outside this session. The next statement sees the new schema; to refresh explicitly, run SELECT
+  fabricator_refresh_cache('b')."* Not for a time-travel reference (it describes another version on purpose);
+- **file scan** (`TryBuildFileScan`): under column mapping the plan names every column of the provider's snapshot,
+  so an entry column without a spec is the same message (the file scan is planned before the describe);
+- **result mapping** (`arrow_ingest` `BuildProjectionMapping`): a requested name missing from the provider's
+  result no longer falls back to column 0 (now: a case-insensitive unique match, else the same message), and a
+  positional full result is used positionally only while its width matches the bind.
+
+As with the type-mismatch message, the failed statement's rollback drops the catalog's entries, so the statement
+after it binds against the new schema. ADD COLUMN elsewhere still leaves the entry readable without the new column
+until a refresh (unchanged, a stale but consistent view). Gate: `verify_delta_stale_columns` (134, hermetic,
+engine-doubled; every section with the file scan on and off), FAILS on 0.2.17 with the NULLs above. Mutants: the
+bind check off fails the codec leg and the provider-scan half; the file-scan check off fails the file-scan half.
+⚠ The result-mapping check SURVIVES every mutant run: the bind check sees the mismatch first on every shipped
+provider. It is reachable only where the describe is reused (`bind_schema_cacheable`), which of the shipped
+providers only SQL Server declares, and SQL Server's own statement fails first there. It stays as the guard for a
+plugin provider that declares the capability; nothing gates it. ⚠ Its first version failed 14 SQL Server suites
+(service tier, while the hermetic tier was green): it also resolved the rowid's SOURCE columns (the key), which
+every scan resolves but the provider returns only when the rowid is read, and the old fallback to column 0 had hidden
+that. It now throws only for a column that is read.
 
 ---
 

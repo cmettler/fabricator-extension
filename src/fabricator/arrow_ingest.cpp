@@ -2424,20 +2424,55 @@ unique_ptr<fabricator::ArrowProducer> FilterValueProducer(ClientContext &context
 static void BuildProjectionMapping(const ArrowStreamBindData &bind_data, const vector<string> &scan_names,
                                    ArrowStreamGlobalState &gstate) {
 	std::unordered_map<string, idx_t> pos_by_name;
+	case_insensitive_map_t<idx_t> pos_by_folded_name; // a name the provider spells in another case, when unique
+	case_insensitive_set_t folded_twice;
 	for (idx_t i = 0; i < scan_names.size(); i++) {
 		pos_by_name[scan_names[i]] = i;
+		if (!pos_by_folded_name.emplace(scan_names[i], i).second) {
+			folded_twice.insert(scan_names[i]);
+		}
 	}
-	auto resolve = [&](idx_t table_idx) -> idx_t {
+	// `required`: the column is read. The rowid's source columns are resolved for every scan but fetched only when the
+	// rowid is requested, so a missing one there is no stale entry.
+	auto resolve = [&](idx_t table_idx, bool required) -> idx_t {
 		if (!bind_data.push_projection) {
-			return table_idx; // full result, positional
+			// full result, positional — while the result has the columns the plan was bound with: a position past
+			// its end would read a vector that does not exist, and with fewer columns a name found elsewhere (or
+			// nowhere) means the provider's table no longer has the entry's columns at these positions
+			if (table_idx >= bind_data.names.size()) {
+				return table_idx; // not a table column (as before)
+			}
+			if (table_idx < scan_names.size() && (scan_names.size() == bind_data.names.size() ||
+			                                      StringUtil::CIEquals(scan_names[table_idx], bind_data.names[table_idx]))) {
+				return table_idx;
+			}
 		}
 		if (table_idx < bind_data.names.size()) {
-			auto it = pos_by_name.find(bind_data.names[table_idx]);
+			auto &name = bind_data.names[table_idx];
+			auto it = pos_by_name.find(name);
 			if (it != pos_by_name.end()) {
 				return it->second;
 			}
+			auto folded = pos_by_folded_name.find(name);
+			if (folded != pos_by_folded_name.end() && folded_twice.find(name) == folded_twice.end()) {
+				return folded->second;
+			}
+			if (!required) {
+				return 0;
+			}
+			// the plan asked for a column the provider's result does not have: the table was changed outside
+			// this catalog after its entry was built (a column renamed or dropped). Reading position 0 instead
+			// would hand another column's values over as this one's. The failed statement's rollback drops the
+			// catalog's entries, so the next one binds against the new schema.
+			string table = bind_data.table ? bind_data.table->name.GetIdentifierName() : string("the table");
+			string catalog =
+			    bind_data.table ? bind_data.table->ParentCatalog().GetName().GetIdentifierName() : string();
+			throw IOException("Fabricator: column '%s' of '%s' no longer exists on the provider — the table was "
+			                  "changed outside this session. The next statement sees the new schema; to refresh "
+			                  "explicitly, run SELECT fabricator_refresh_cache('%s').",
+			                  name, table, catalog);
 		}
-		return 0;
+		return 0; // not a table column (an empty projection's placeholder): any result column will do
 	};
 
 	gstate.output_source_pos.clear();
@@ -2451,12 +2486,14 @@ static void BuildProjectionMapping(const ArrowStreamBindData &bind_data, const v
 			auto it = pos_by_name.find(bind_data.provider_virtual_columns[(idx_t)(col_id - virtual_base)].first);
 			gstate.output_source_pos.push_back(it != pos_by_name.end() ? (int64_t)it->second : 0);
 		} else {
-			gstate.output_source_pos.push_back((int64_t)resolve((idx_t)col_id));
+			gstate.output_source_pos.push_back((int64_t)resolve((idx_t)col_id, true));
 		}
 	}
 	gstate.rowid_source_pos.clear();
+	bool rowid_read = std::find(gstate.output_column_ids.begin(), gstate.output_column_ids.end(),
+	                            (column_t)COLUMN_IDENTIFIER_ROW_ID) != gstate.output_column_ids.end();
 	for (auto src : bind_data.rowid_source_columns) {
-		gstate.rowid_source_pos.push_back(resolve(src));
+		gstate.rowid_source_pos.push_back(resolve(src, rowid_read));
 	}
 	// Virtual rowid columns (e.g. Delta `_metadata.row_id`): resolved BY NAME in the result (they have no
 	// table index). The provider always returns them in the result when requested, so they're in scan_names.

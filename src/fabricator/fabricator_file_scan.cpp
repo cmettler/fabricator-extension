@@ -1140,7 +1140,19 @@ bool TryBuildFileScan(ClientContext &context, TableCatalogEntry &table, Fabricat
 		auto definition = TableColumnDefinition(column.Name(), column.Type());
 		SetNullDefaults(definition);
 		if (column_specs) {
-			ApplyStoredNames(definition, yyjson_obj_get(column_specs, column.Name().GetIdentifierName().c_str()));
+			auto spec = yyjson_obj_get(column_specs, column.Name().GetIdentifierName().c_str());
+			if (!spec) {
+				// under column mapping the plan names every column of the provider's snapshot; one it does not name
+				// was renamed or dropped outside this catalog after the entry was built. Read anyway, it would match
+				// nothing: NULL under 'name' (a wrong answer), a mix of ids under 'id'. The failed statement's
+				// rollback drops the catalog's entries, so the next one binds against the new schema.
+				auto catalog_name = table.ParentCatalog().GetName().GetIdentifierName();
+				throw IOException("Fabricator: column '%s' of '%s' no longer exists on the provider — the table was "
+				                  "changed outside this session. The next statement sees the new schema; to refresh "
+				                  "explicitly, run SELECT fabricator_refresh_cache('%s').",
+				                  column.Name().GetIdentifierName(), table.name.GetIdentifierName(), catalog_name);
+			}
+			ApplyStoredNames(definition, spec);
 		}
 		plan->columns.push_back(std::move(definition));
 	}

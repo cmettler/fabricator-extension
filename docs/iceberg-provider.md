@@ -770,7 +770,9 @@ still refused); `OnConverted` is logged (`Fabricator.Delta.UniForm`, Information
   `native_read true`, refreshed before each check. Without the refresh that found an older defect, now
   known-limitations 1.34: after a RENAME COLUMN through one catalog, a second catalog that cached a `column_mapping
   'id'` table fails its next read ("malformed plan ... some columns have a field id and some do not"); the same on
-  0.2.17 and without UniForm or IcebergCompat; `name` mapping unaffected. Not fixed.
+  0.2.17 and without UniForm or IcebergCompat. FIXED the same day for v0.2.18, and measuring it for the fix showed
+  `name` mapping was NOT unaffected: there the renamed column read as NULL, and on the provider scan a dropped column
+  read as the first column's values (known-limitations 1.34, gate `verify_delta_stale_columns`).
 - S3 race (`test/repro/delta_uniform_s3_race.py`, 6 processes x 8 commits, secret named): V3 INSERTs x2 and V3
   INSERTs mixed with DELETEs x3: no error, Delta = Iceberg, row ids all equal, 48 snapshots for 48 data commits with
   only 28-34 Iceberg metadata versions, i.e. conversions collided and the next one replayed what was missed. V2 mixed

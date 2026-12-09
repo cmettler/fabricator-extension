@@ -164,8 +164,9 @@ for compat in ("v2", "v3"):
                       f"USING (id))")
                 cols.append(str(c[0]))
                 # the second catalog caches the schema: after DDL through the first one it must be refreshed, as
-                # after any out-of-band DDL (without it, column_mapping 'id' + RENAME fails with "malformed plan ...
-                # some columns have a field id and some do not", the same on 0.2.17 and without UniForm)
+                # after any out-of-band DDL (without it the read after a RENAME fails once with "column ... no longer
+                # exists on the provider"; before v0.2.18 it read NULL or failed with "malformed plan",
+                # docs/known-limitations.md 1.34)
                 w("statement ok")
                 w(f"SELECT fabricator_refresh_cache('r_{n}');")
                 w("")

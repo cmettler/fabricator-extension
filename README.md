@@ -1341,9 +1341,12 @@ case arises.
 
 A table **altered** by another process or connection works the same way: this catalog keeps the columns it
 read, so an added column stays invisible until you refresh. A dropped, renamed or retyped column makes the
-next statement fail once with a clear error (`207: Invalid column name …`, or *"column 'a' of 't' is BIGINT
-on the provider but INTEGER in the catalog — the table was changed outside this session"*); that failure
-drops the cached entries, so the statement after it sees the new schema.
+next statement fail once with a clear error (`207: Invalid column name …`, *"column 'a' of 't' no longer
+exists on the provider — the table was changed outside this session"*, or *"column 'a' of 't' is BIGINT on the
+provider but INTEGER in the catalog — …"*); that failure drops the cached entries, so the statement after it
+sees the new schema. This holds for Delta tables too, where two ATTACHes of one root (or two processes) are each
+other's "other connection"; before v0.2.18 a column renamed or dropped there read as NULL, or as another
+column's values, instead.
 
 On SQL Server a table's result schema is also read **once per catalog entry** instead of once per table
 reference in every statement — about 40% fewer round trips for metadata-heavy workloads such as a DuckLake

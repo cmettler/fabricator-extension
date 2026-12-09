@@ -1,0 +1,195 @@
+# name: test/verify_delta_stale_columns.test
+# description: A column renamed or dropped through ANOTHER catalog (another ATTACH, another process) after this
+#              catalog built its table entry: the next read fails with a message that names the cause and the
+#              remedy, and the read after it sees the new schema. Before the fix (docs/known-limitations.md 1.34)
+#              the stale entry was read anyway: NULL for a renamed column under column mapping 'name' (the file
+#              scan), "malformed plan ... field id" under 'id', and on the provider scan a dropped column was read
+#              from the FIRST column (`SELECT v` returned id's values). Runs once per engine (DELTA_PROVIDER), and
+#              every section twice: with the file scan (default) and with SET fabricator_file_scan = false.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env DELTA_PROVIDER
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/sc' AS a (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}', READ_ONLY false);
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/sc' AS b (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}', READ_ONLY false);
+
+foreach fs true false
+
+statement ok
+SET fabricator_file_scan = ${fs};
+
+# ============================================================================
+# 1. RENAME under column mapping 'name' (was: NULL for the renamed column)
+# ============================================================================
+statement ok
+CREATE OR REPLACE TABLE a.main.rn_${fs} (id INTEGER, s VARCHAR, v INTEGER) WITH (column_mapping = 'name');
+
+statement ok
+INSERT INTO a.main.rn_${fs} VALUES (1, 'x', 10), (2, 'y', 20);
+
+query ITI
+SELECT * FROM b.main.rn_${fs} ORDER BY id;
+----
+1	x	10
+2	y	20
+
+statement ok
+ALTER TABLE a.main.rn_${fs} RENAME COLUMN s TO s2;
+
+statement error
+SELECT * FROM b.main.rn_${fs} ORDER BY id;
+----
+<REGEX>:.*column 's' of 'rn_(true|false)' no longer exists on the provider — the table was changed outside this session.*
+
+query ITI
+SELECT id, s2, v FROM b.main.rn_${fs} ORDER BY id;
+----
+1	x	10
+2	y	20
+
+# ============================================================================
+# 2. RENAME under column mapping 'id' (was: "malformed plan ... some columns have a field id and some do not"),
+#    and a projection of an untouched column alone
+# ============================================================================
+statement ok
+CREATE OR REPLACE TABLE a.main.ri_${fs} (id INTEGER, s VARCHAR, v INTEGER) WITH (column_mapping = 'id');
+
+statement ok
+INSERT INTO a.main.ri_${fs} VALUES (1, 'x', 10), (2, 'y', 20);
+
+query I
+SELECT count(*) FROM b.main.ri_${fs};
+----
+2
+
+statement ok
+ALTER TABLE a.main.ri_${fs} RENAME COLUMN s TO s2;
+
+statement error
+SELECT id FROM b.main.ri_${fs} ORDER BY id;
+----
+<REGEX>:.*column 's' of 'ri_(true|false)' no longer exists on the provider — the table was changed outside this session.*
+
+query ITI
+SELECT id, s2, v FROM b.main.ri_${fs} ORDER BY id;
+----
+1	x	10
+2	y	20
+
+# ============================================================================
+# 3. DROP COLUMN, then the dropped column alone (was: the first column's values on the provider scan)
+# ============================================================================
+statement ok
+CREATE OR REPLACE TABLE a.main.dr_${fs} (id INTEGER, s VARCHAR, v INTEGER) WITH (column_mapping = 'name');
+
+statement ok
+INSERT INTO a.main.dr_${fs} VALUES (7, 'x', 10);
+
+query I
+SELECT v FROM b.main.dr_${fs};
+----
+10
+
+statement ok
+ALTER TABLE a.main.dr_${fs} DROP COLUMN v;
+
+statement error
+SELECT v FROM b.main.dr_${fs};
+----
+<REGEX>:.*column 'v' of 'dr_(true|false)' no longer exists on the provider — the table was changed outside this session.*
+
+statement error
+SELECT v FROM b.main.dr_${fs};
+----
+Referenced column "v" not found
+
+query IT
+SELECT * FROM b.main.dr_${fs};
+----
+7	x
+
+# ============================================================================
+# 4. DROP one column and RENAME another into its name: the cached name exists again, with another column's data
+# ============================================================================
+statement ok
+CREATE OR REPLACE TABLE a.main.sw_${fs} (id INTEGER, s VARCHAR, t VARCHAR) WITH (column_mapping = 'name');
+
+statement ok
+INSERT INTO a.main.sw_${fs} VALUES (1, 'old s', 'old t');
+
+query ITT
+SELECT * FROM b.main.sw_${fs};
+----
+1	old s	old t
+
+statement ok
+ALTER TABLE a.main.sw_${fs} DROP COLUMN s;
+
+statement ok
+ALTER TABLE a.main.sw_${fs} RENAME COLUMN t TO s;
+
+statement error
+SELECT * FROM b.main.sw_${fs};
+----
+<REGEX>:.*column 't' of 'sw_(true|false)' no longer exists on the provider — the table was changed outside this session.*
+
+query IT
+SELECT * FROM b.main.sw_${fs};
+----
+1	old t
+
+# ============================================================================
+# 5. The controls: ADD COLUMN elsewhere leaves the entry readable (it lacks the new column until refreshed),
+#    a time-travel reference to a version before the rename reads that version's schema, and the explicit
+#    refresh picks the new column up
+# ============================================================================
+statement ok
+CREATE OR REPLACE TABLE a.main.ad_${fs} (id INTEGER, s VARCHAR) WITH (column_mapping = 'name');
+
+statement ok
+INSERT INTO a.main.ad_${fs} VALUES (1, 'x');
+
+query IT
+SELECT * FROM b.main.ad_${fs};
+----
+1	x
+
+statement ok
+ALTER TABLE a.main.ad_${fs} ADD COLUMN w INTEGER;
+
+statement ok
+INSERT INTO a.main.ad_${fs} VALUES (2, 'y', 5);
+
+query IT
+SELECT * FROM b.main.ad_${fs} ORDER BY id;
+----
+1	x
+2	y
+
+statement ok
+ALTER TABLE a.main.ad_${fs} RENAME COLUMN s TO s2;
+
+query IT
+SELECT * FROM a.main.ad_${fs} AT (VERSION => 1);
+----
+1	x
+
+statement ok
+SELECT fabricator_refresh_cache('b');
+
+query ITI
+SELECT * FROM b.main.ad_${fs} ORDER BY id;
+----
+1	x	NULL
+2	y	5
+
+endloop

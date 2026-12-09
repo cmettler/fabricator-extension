@@ -1453,6 +1453,30 @@ TableFunction FabricatorTableEntry::BuildScanFunction(ClientContext &context, un
 				bind_schema_cached_ = true;
 			}
 		}
+		// The binder resolved the query's columns against THIS entry; the scan maps them by name onto what the
+		// describe returned. A column of the entry the describe no longer has was renamed or dropped outside this
+		// catalog after the entry was built, and mapped anyway it would read another column's values (the scan
+		// fell back to the first column) or NULL. The failed statement's rollback drops the catalog's entries, so
+		// the next one binds against the new schema. Not for a time-travel reference: it describes another version.
+		if (at_unit.empty()) {
+			for (auto &column : GetColumns().Logical()) {
+				auto &name = column.Name().GetIdentifierName();
+				bool found = false;
+				for (auto &n : names) {
+					if (StringUtil::CIEquals(n, name)) {
+						found = true;
+						break;
+					}
+				}
+				if (!found) {
+					throw IOException("Fabricator: column '%s' of '%s' no longer exists on the provider — the table "
+					                  "was changed outside this session. The next statement sees the new schema; to "
+					                  "refresh explicitly, run SELECT fabricator_refresh_cache('%s').",
+					                  name, this->name.GetIdentifierName(),
+					                  ParentCatalog().GetName().GetIdentifierName());
+				}
+			}
+		}
 	}
 
 	// Align the cached NDV map to the column order (parallel to names; -1 = unknown).
