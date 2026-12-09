@@ -4904,8 +4904,16 @@ CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY
 - Refused at CREATE: V1/V2 with deletion vectors (they are on by default, so V2 needs `deletion_vectors = false`),
   `column_mapping = 'none'`, V1 with a map or list column, and the property spelling
   `"delta.enableIcebergCompatV2"` (use the key).
-- Writes to such a table go through engineered-wood's writer, whatever `native_write` says: DuckDB's Parquet writer
-  leaves partition columns out of the files.
+- **Every write to such a table goes through engineered-wood's writer, whatever `native_write` says**: DuckDB's
+  Parquet writer leaves partition columns out of the files. engineered-wood itself marks the table as one whose data
+  files it must write (`SupportsExternalDataFileCommit = false`, as for identity columns, CHECK constraints,
+  invariants and generated columns), and the provider follows that for CREATE/CTAS, INSERT, the files UPDATE and
+  DELETE rewrite, and OPTIMIZE. What follows from it:
+  - the write speed is engineered-wood's, not DuckDB's (the difference has not been measured);
+  - inside `BEGIN … COMMIT` an UPDATE is refused, and on a table with change data feed a DELETE too (both work in
+    autocommit);
+  - a liquid-clustered table (`SORTED BY`) is bin-packed by OPTIMIZE instead of reclustered (a warning in the log);
+  - whatever engineered-wood's writer does for IcebergCompat applies without code of ours.
 - ⚠ **Fabric (measured 2026-12-05):** OneLake's virtual Iceberg metadata carries NULL partition values for a
   partitioned table with column mapping, with IcebergCompat V2 and V3 as without it. A reader that takes an
   identity partition's value from the manifest even when the file holds the column, as Iceberg Java and
