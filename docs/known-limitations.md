@@ -383,6 +383,17 @@ above the scan is expensive per row (a slow scalar function): `verify_plugin`'s 
 provider's scan for this reason. Everything the file scan cannot express — an explicit transaction, pending writes, VARIANT, nested
 timestamps, column mapping `id` with a struct inside a list or map — falls back to the provider's scan by itself.
 
+### 1.34 A column RENAME on a `column_mapping 'id'` Delta table fails the next read of a catalog that cached the table (measured 2026-12-09)
+
+Two catalogs on one Delta root (two ATTACHes, or two processes): the second has read the table, the first renames a
+column, and the second's next read fails with *"fabricator file scan: malformed plan from the provider: some columns
+have a field id and some do not"*. The read after that works (the failed lookup evicts the cached entry). With
+`column_mapping 'name'` nothing fails. Measured identically on 0.2.17 (EW `3549b3bc`) and on EW `5921d7f9`, with and
+without `iceberg_compat`; a projection of one untouched column (`SELECT id`) is enough. No wrong rows: an error. The
+documented rule already covers it (after DDL from another connection, `fabricator_refresh_cache('<catalog>')`), but
+the message names neither the cause nor the remedy. Found by the UniForm V3 suite, which reads row ids through a
+second, `native_read` catalog and refreshes it before each check. Not fixed.
+
 ---
 
 ## 2. Claimed but NOT measured — treat as unproven

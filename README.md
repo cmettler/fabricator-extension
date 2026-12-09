@@ -4922,25 +4922,37 @@ CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY
   correctly; so does any unpartitioned table.
 
 **UniForm for Iceberg** (local and `s3://` roots). Add the Delta property `"delta.universalFormat.enabledFormats" =
-'iceberg'` to an IcebergCompat V1 or V2 table and engineered-wood's converter writes real Iceberg metadata
+'iceberg'` to an IcebergCompat table and engineered-wood's converter writes real Iceberg metadata
 (`metadata/vN.metadata.json` + `version-hint.text`) beside the Delta log after every commit, so DuckDB's own
-`iceberg` extension, or any Iceberg reader, reads the same folder:
+`iceberg` extension, or any Iceberg reader, reads the same folder. With `iceberg_compat = 'v3'` the Iceberg table is
+format version 3: deletion vectors (on by default) are copied into Puffin files under `metadata/`, and Iceberg's
+`_row_id` is Delta's row id; V1/V2 need `deletion_vectors = false`:
 
 ```sql
 CREATE TABLE lake.main.events (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY (p)
-WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
+WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
 INSERT INTO lake.main.events VALUES (1, 'a', 'x'), (2, 'b', 'y');
+DELETE FROM lake.main.events WHERE id = 2;   -- a deletion vector, in Iceberg a Puffin file
 -- INSTALL avro; LOAD avro; INSTALL iceberg; LOAD iceberg;
-SELECT * FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
+SELECT *, _row_id FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
 ```
 
-- Measured on both engines, locally and on S3: after every INSERT, DELETE, UPDATE (a partition move included),
-  RENAME / ADD COLUMN, OPTIMIZE, CTAS and CREATE OR REPLACE the Iceberg view equals the Delta view, partition
-  filters and NULL partitions included, with column mapping `'name'` and `'id'`.
-- Refused at CREATE without `iceberg_compat` V1/V2 (V3, and so deletion vectors, is not converted yet).
-- Each conversion brings Iceberg up to the Delta table in ONE Iceberg snapshot. Concurrent writers each convert after
-  their commit; one that loses the race leaves it to the next commit (measured: 6 writers x 8 commits on S3, the
-  Iceberg view complete at the end, three runs). On S3 name the secret in the ATTACH, as for Delta commits.
+- Measured on both engines, V2 and V3, locally and on S3: after every INSERT, DELETE, UPDATE (a partition move
+  included), RENAME / ADD COLUMN, OPTIMIZE, CTAS and CREATE OR REPLACE the Iceberg view equals the Delta view,
+  partition filters and NULL partitions included, with column mapping `'name'` and `'id'`; on V3 every row's
+  `_row_id` equals its `__delta_row_id`.
+- Refused at CREATE without `iceberg_compat`.
+- Every Delta commit that changes data becomes its own Iceberg snapshot (an ALTER adds none), so Iceberg's history
+  follows Delta's. A conversion that finds commits it missed replays them one by one; it brings Iceberg to the
+  Delta table in ONE snapshot instead when more than 100 are pending, the table was never converted, a commit file
+  is gone, or another Iceberg writer changed the table. With `FABRICATOR_LOG_LEVEL=Information` each conversion is
+  logged (category `Fabricator.Delta.UniForm`: versions, mode, reason, snapshots); a failed one is a warning, since
+  the Delta commit has landed. On S3 name the secret in the ATTACH, as for Delta commits.
+- Concurrent writers (measured on S3, 6 processes x 8 commits, INSERTs alone and INSERTs mixed with DELETEs): Delta
+  and Iceberg equal at the end, and one Iceberg snapshot per Delta commit although conversions collided (a
+  conversion that loses leaves the commits to the next one, which replays them). On V2 a copy-on-write DELETE that
+  loses to a concurrent commit fails with "concurrent modification ... Retry the statement", as it does without
+  UniForm; on V3 the DELETEs are deletion vectors and none failed.
 - On OneLake no converter runs: OneLake writes its own Iceberg metadata into the same `metadata/` folder after each
   commit (within seconds, measured), so a UniForm table there (also one Spark or Databricks created) is writable and
   OneLake keeps its Iceberg view current. On plain ADLS nothing converts, so writes to such a table are refused.

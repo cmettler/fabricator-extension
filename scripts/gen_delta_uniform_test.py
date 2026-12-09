@@ -1,10 +1,13 @@
 """Generates test/verify_delta_uniform.test: UniForm for Iceberg on the Delta provider.
 
-A Delta table with WITH (iceberg_compat = 'v2', "delta.universalFormat.enabledFormats" = 'iceberg') gets
+A Delta table with WITH (iceberg_compat = 'v2' | 'v3', "delta.universalFormat.enabledFormats" = 'iceberg') gets
 engineered-wood's IcebergUniversalFormatConverter after each commit (Fabricator.Delta/DeltaUniForm.cs), which writes
 Iceberg metadata (metadata/vN.metadata.json, Hadoop layout) beside the Delta log. After every statement DuckDB's own
 iceberg extension (iceberg_scan on the table folder) must read exactly what the Delta provider reads, both ways
 (EXCEPT ALL), and the expected counts come from running the same statements on a local DuckDB table here.
+The converter replays every Delta commit as its own Iceberg snapshot (EW #1129), so the snapshot count after each step
+is the number of steps so far that change data (an ALTER adds none). V3 (EW #1130) is an Iceberg v3 table: deletion
+vectors (on by default) become Puffin files, and Iceberg's _row_id must equal Delta's __delta_row_id for every row.
 usage: <python with duckdb 2.0.1> -I scripts/gen_delta_uniform_test.py <repo root>
 """
 import sys
@@ -15,7 +18,11 @@ root = sys.argv[1]
 TAB = chr(9)
 NL = chr(10)
 
-UNIFORM = "iceberg_compat = 'v2', deletion_vectors = false, \"delta.universalFormat.enabledFormats\" = 'iceberg'"
+UNIFORM_V = {
+    "v2": "iceberg_compat = 'v2', deletion_vectors = false, \"delta.universalFormat.enabledFormats\" = 'iceberg'",
+    "v3": "iceberg_compat = 'v3', \"delta.universalFormat.enabledFormats\" = 'iceberg'",
+}
+UNIFORM = UNIFORM_V["v2"]
 COLS = "id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR"
 STEPS = [
     ("three rows, one with a NULL partition value",
@@ -24,7 +31,8 @@ STEPS = [
     ("an INSERT ... SELECT of 100 rows over three partitions",
      "INSERT INTO {t} SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), "
      "TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i)"),
-    ("a DELETE (copy-on-write: IcebergCompat V2 forbids deletion vectors)", "DELETE FROM {t} WHERE id % 7 = 0"),
+    ("a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)",
+     "DELETE FROM {t} WHERE id % 7 = 0"),
     ("an UPDATE filtered on the partition column", "UPDATE {t} SET amount = amount + 1 WHERE region = 'US'"),
     ("an UPDATE that moves a row to a new partition", "UPDATE {t} SET region = 'APAC' WHERE id = 2"),
     ("a RENAME COLUMN (Iceberg finds the column by field id / physical name)",
@@ -47,7 +55,7 @@ def counts(t):
 out = []
 w = out.append
 w("# name: test/verify_delta_uniform.test")
-w("# description: UniForm for Iceberg on the Delta provider: a table with iceberg_compat v1/v2 and")
+w("# description: UniForm for Iceberg on the Delta provider: a table with iceberg_compat v1/v2/v3 and")
 w("#              \"delta.universalFormat.enabledFormats\" = 'iceberg' gets engineered-wood's Iceberg converter after each")
 w("#              commit (Fabricator.Delta/DeltaUniForm.cs). After every statement DuckDB's iceberg extension reads the")
 w("#              table folder exactly as the Delta provider does (EXCEPT ALL both ways), partition filters included.")
@@ -58,6 +66,8 @@ w("")
 w("require fabricator")
 w("")
 w("require icu")
+w("")
+w("require json")
 w("")
 w("require-env FABRICATOR_EWICEBERG")
 w("")
@@ -72,18 +82,18 @@ for s in ("INSTALL avro FROM core", "LOAD avro", "INSTALL iceberg FROM core", "L
     w("")
 
 w("# " + "=" * 108)
-w("# 1. Refusals: UniForm for Iceberg needs IcebergCompat V1 or V2, checked before anything is written (the converter")
+w("# 1. Refusals: UniForm for Iceberg needs IcebergCompat, checked before anything is written (the converter")
 w("#    runs after the commit and could only log its failure).")
 w("# " + "=" * 108)
 w("statement error")
 w("CREATE TABLE l.main.r1 (id INTEGER) WITH (\"delta.universalFormat.enabledFormats\" = 'iceberg');")
 w("----")
-w("needs iceberg_compat = 'v1' or 'v2'.")
+w("needs iceberg_compat = 'v1', 'v2' or 'v3'.")
 w("")
 w("statement error")
-w("CREATE TABLE l.main.r2 (id INTEGER) WITH (iceberg_compat = 'v3', \"delta.universalFormat.enabledFormats\" = 'iceberg');")
+w("CREATE TABLE l.main.r2 (id INTEGER) WITH (iceberg_compat = 'none', \"delta.universalFormat.enabledFormats\" = 'iceberg');")
 w("----")
-w("converting a V3 table to Iceberg is not supported yet")
+w("needs iceberg_compat = 'v1', 'v2' or 'v3'.")
 w("")
 w("# the property name is case-sensitive for engineered-wood; DuckDB 2.0 keeps a quoted WITH key as written, so the")
 w("# Delta log carries the spec spelling")
@@ -98,21 +108,32 @@ w("1")
 w("")
 
 sec = 2
-for cm in ("name", "id"):
+for compat in ("v2", "v3"):
+  for cm in ("name", "id"):
     for part in (True, False):
-        n = f"u_{cm}_{'p' if part else 'np'}"
+        n = f"u_{compat}_{cm}_{'p' if part else 'np'}"
         t = f"l.main.{n}"
         p = "${FABRICATOR_DELTA_WRITE_DIR}/u/" + n
+        v3 = compat == "v3"
         w("# " + "=" * 108)
-        w(f"# {sec}. column_mapping '{cm}', {'partitioned by region' if part else 'not partitioned'}: after every "
-          "statement the Iceberg view equals the Delta view.")
+        w(f"# {sec}. iceberg_compat '{compat}', column_mapping '{cm}', "
+          f"{'partitioned by region' if part else 'not partitioned'}: after every statement the Iceberg view equals the")
+        w("#    Delta view, and the Iceberg table has one snapshot per data-changing commit"
+          + (" and Delta's row ids." if v3 else "."))
         w("# " + "=" * 108)
         sec += 1
         w("statement ok")
         w(f"CREATE TABLE {t} ({COLS})" + (" PARTITIONED BY (region)" if part else "")
-          + f" WITH ({UNIFORM}, column_mapping = '{cm}');")
+          + f" WITH ({UNIFORM_V[compat]}, column_mapping = '{cm}');")
         w("")
+        if v3:
+            # __delta_row_id is a virtual column of the native read path only: the lineage check reads the table
+            # through a second catalog with native_read, whichever engine (DELTA_PROVIDER) wrote it
+            w("statement ok")
+            w(f"ATTACH '${{FABRICATOR_DELTA_WRITE_DIR}}/u' AS r_{n} (TYPE fabricator, PROVIDER 'delta', native_read true);")
+            w("")
         local.execute(f"DROP TABLE IF EXISTS m; CREATE TABLE m ({COLS})")
+        snaps = 0
         for i, (what, s) in enumerate(STEPS):
             w(f"# {n} step {i}: {what}")
             if s == "OPTIMIZE":
@@ -122,17 +143,36 @@ for cm in ("name", "id"):
                 w("statement ok")
                 w(s.format(t=t) + ";")
                 local.execute(s.format(t="m"))
+            if not s.startswith("ALTER"):
+                snaps += 1
             w("")
             c = counts("m")
-            w("query IIIIII")
-            w(f"SELECT (SELECT count(*) FROM (SELECT * FROM {t} EXCEPT ALL SELECT * FROM iceberg_scan('{p}'))), "
-              f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{p}') EXCEPT ALL SELECT * FROM {t})), "
-              f"(SELECT count(*) FROM iceberg_scan('{p}')), "
-              f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region = 'US'), "
-              f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region IS NULL), "
-              f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE amount > 50);")
+            cols = ["0", "0"] + [str(x) for x in c] + [str(snaps)]
+            q = (f"SELECT (SELECT count(*) FROM (SELECT * FROM {t} EXCEPT ALL SELECT * FROM iceberg_scan('{p}'))), "
+                 f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{p}') EXCEPT ALL SELECT * FROM {t})), "
+                 f"(SELECT count(*) FROM iceberg_scan('{p}')), "
+                 f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region = 'US'), "
+                 f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region IS NULL), "
+                 f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE amount > 50), "
+                 f"(SELECT count(*) FROM iceberg_snapshots('{p}'))")
+            if v3:
+                # every row: Iceberg's row lineage is Delta's row tracking (ids are unique in STEPS). Counted as the
+                # rows whose ids are EQUAL (so non-null on both sides) and expected to be every row: a mismatch
+                # count would pass vacuously on an empty join or NULLs on both sides
+                q += (f", (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM "
+                      f"(SELECT id, __delta_row_id FROM r_{n}.main.{n}) d JOIN (SELECT id, _row_id FROM iceberg_scan('{p}')) i "
+                      f"USING (id))")
+                cols.append(str(c[0]))
+                # the second catalog caches the schema: after DDL through the first one it must be refreshed, as
+                # after any out-of-band DDL (without it, column_mapping 'id' + RENAME fails with "malformed plan ...
+                # some columns have a field id and some do not", the same on 0.2.17 and without UniForm)
+                w("statement ok")
+                w(f"SELECT fabricator_refresh_cache('r_{n}');")
+                w("")
+            w("query " + "I" * len(cols))
+            w(q + ";")
             w("----")
-            w(TAB.join(["0", "0"] + [str(x) for x in c]))
+            w(TAB.join(cols))
             w("")
         w("# the renamed and the added column arrive in Iceberg under their names")
         w("query I")
@@ -140,58 +180,72 @@ for cm in ("name", "id"):
         w("----")
         w("id,region,amount,ts,memo,extra")
         w("")
+        w(f"# every metadata.json is format version {'3' if v3 else '2'}; deletion vectors in the Delta log and Puffin files")
+        w("# in metadata/ only for V3")
+        w("query III")
+        w(f"SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('{p}/metadata/v*.metadata.json')), "
+          f"(SELECT count(*) > 0 FROM read_text('{p}/_delta_log/*.json') WHERE content LIKE '%\"deletionVector\":{{%'), "
+          f"(SELECT count(*) > 0 FROM glob('{p}/metadata/*.puffin'));")
+        w("----")
+        w(TAB.join(["3" if v3 else "2", "true" if v3 else "false", "true" if v3 else "false"]))
+        w("")
 
-w("# " + "=" * 108)
-w(f"# {sec}. Every type the provider writes, NaN / infinities / emoji / pre-1970 values, nested types, partitioned.")
-w("# " + "=" * 108)
-sec += 1
 TY = ("b BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT, f FLOAT, d DOUBLE, dec DECIMAL(38,10), dt DATE, "
       "ts TIMESTAMP, tstz TIMESTAMPTZ, s VARCHAR, bl BLOB, li INTEGER[], st STRUCT(a INTEGER, b VARCHAR), "
       "m MAP(VARCHAR, INTEGER), cat VARCHAR")
-w("statement ok")
-w(f"CREATE TABLE l.main.ty ({TY}) PARTITIONED BY (cat) WITH ({UNIFORM});")
-w("")
-w("statement ok")
-w("INSERT INTO l.main.ty VALUES (true, -8, -16, -32, -64, 1.5, 2.25, 12345678901234567890.1234567890, "
+for compat in ("v2", "v3"):
+  tn = "ty" if compat == "v2" else "ty_v3"
+  w("# " + "=" * 108)
+  w(f"# {sec}. iceberg_compat '{compat}': every type the provider writes, NaN / infinities / emoji / pre-1970 values,")
+  w("#    nested types, partitioned.")
+  w("# " + "=" * 108)
+  sec += 1
+  w("statement ok")
+  w(f"CREATE TABLE l.main.{tn} ({TY}) PARTITIONED BY (cat) WITH ({UNIFORM_V[compat]});")
+  w("")
+  w("statement ok")
+  w(f"INSERT INTO l.main.{tn} VALUES (true, -8, -16, -32, -64, 1.5, 2.25, 12345678901234567890.1234567890, "
   "DATE '2026-12-08', TIMESTAMP '2026-12-08 01:02:03.456789', TIMESTAMPTZ '2026-12-08 01:02:03.456789+00', "
   "'gr' || chr(252) || chr(223) || 'e ' || chr(127881), '\\xAA\\x00\\xFF'::BLOB, [1, NULL, 3], {'a': 1, 'b': 'x'}, "
   "MAP {'k': 1, 'l': NULL}, 'A'), (NULL, NULL, NULL, NULL, NULL, 'NaN'::FLOAT, '-inf'::DOUBLE, NULL, NULL, NULL, NULL, "
   "NULL, NULL, NULL, NULL, NULL, NULL), (false, 127, 32767, 2147483647, 9223372036854775807, -0.0, 1e300, "
   "-0.0000000001, DATE '1900-01-01', TIMESTAMP '1960-06-01 00:00:00', TIMESTAMPTZ '1960-06-01 00:00:00+00', '', "
   "''::BLOB, [], {'a': NULL, 'b': NULL}, MAP {}, 'B');")
-w("")
-P_TY = "${FABRICATOR_DELTA_WRITE_DIR}/u/ty"
-w("query III")
-w(f"SELECT (SELECT count(*) FROM (SELECT * FROM l.main.ty EXCEPT ALL SELECT * FROM iceberg_scan('{P_TY}'))), "
-  f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{P_TY}') EXCEPT ALL SELECT * FROM l.main.ty)), "
-  f"(SELECT count(*) FROM iceberg_scan('{P_TY}') WHERE cat IS NULL);")
-w("----")
-w("0" + TAB + "0" + TAB + "1")
-w("")
+  w("")
+  P_TY = "${FABRICATOR_DELTA_WRITE_DIR}/u/" + tn
+  w("query III")
+  w(f"SELECT (SELECT count(*) FROM (SELECT * FROM l.main.{tn} EXCEPT ALL SELECT * FROM iceberg_scan('{P_TY}'))), "
+    f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{P_TY}') EXCEPT ALL SELECT * FROM l.main.{tn})), "
+    f"(SELECT count(*) FROM iceberg_scan('{P_TY}') WHERE cat IS NULL);")
+  w("----")
+  w("0" + TAB + "0" + TAB + "1")
+  w("")
 
 w("# " + "=" * 108)
 w(f"# {sec}. CTAS, then CREATE OR REPLACE: the Iceberg table keeps its history (as Iceberg's own REPLACE does) and")
 w("#    shows the replacement.")
 w("# " + "=" * 108)
-P_C = "${FABRICATOR_DELTA_WRITE_DIR}/u/c1"
-w("statement ok")
-w(f"CREATE TABLE l.main.c1 WITH ({UNIFORM}) AS SELECT i AS id, i % 4 AS g FROM range(50) r(i);")
-w("")
-w("query II")
-w(f"SELECT count(*), sum(id) FROM iceberg_scan('{P_C}');")
-w("----")
-w("50" + TAB + "1225")
-w("")
-w("statement ok")
-w(f"CREATE OR REPLACE TABLE l.main.c1 WITH ({UNIFORM}) AS SELECT i AS id, 'x' || i AS s FROM range(5) r(i);")
-w("")
-w("query IIII")
-w(f"SELECT (SELECT count(*) FROM (SELECT * FROM l.main.c1 EXCEPT ALL SELECT * FROM iceberg_scan('{P_C}'))), "
-  f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{P_C}') EXCEPT ALL SELECT * FROM l.main.c1)), "
-  f"(SELECT count(*) FROM iceberg_scan('{P_C}')), (SELECT count(*) FROM iceberg_snapshots('{P_C}'));")
-w("----")
-w(TAB.join(["0", "0", "5", "2"]))
-w("")
+for compat in ("v2", "v3"):
+    cn = f"c1_{compat}"
+    P_C = "${FABRICATOR_DELTA_WRITE_DIR}/u/" + cn
+    w("statement ok")
+    w(f"CREATE TABLE l.main.{cn} WITH ({UNIFORM_V[compat]}) AS SELECT i AS id, i % 4 AS g FROM range(50) r(i);")
+    w("")
+    w("query II")
+    w(f"SELECT count(*), sum(id) FROM iceberg_scan('{P_C}');")
+    w("----")
+    w("50" + TAB + "1225")
+    w("")
+    w("statement ok")
+    w(f"CREATE OR REPLACE TABLE l.main.{cn} WITH ({UNIFORM_V[compat]}) AS SELECT i AS id, 'x' || i AS s FROM range(5) r(i);")
+    w("")
+    w("query IIII")
+    w(f"SELECT (SELECT count(*) FROM (SELECT * FROM l.main.{cn} EXCEPT ALL SELECT * FROM iceberg_scan('{P_C}'))), "
+      f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{P_C}') EXCEPT ALL SELECT * FROM l.main.{cn})), "
+      f"(SELECT count(*) FROM iceberg_scan('{P_C}')), (SELECT count(*) FROM iceberg_snapshots('{P_C}'));")
+    w("----")
+    w(TAB.join(["0", "0", "5", "2"]))
+    w("")
 
 w("# " + "=" * 108)
 w(f"# {sec}. The control: the same table without the UniForm property gets no Iceberg metadata at all.")

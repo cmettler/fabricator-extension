@@ -735,6 +735,55 @@ to Delta. Plain ADLS keeps the refusal (nothing converts there).
 - Not measured: plain ADLS, IcebergCompat V3 (#1130), a conversion that keeps failing (only a log warning), the
   latency a conversion adds to each commit.
 
+## 0m. UniForm with IcebergCompat V3, and the commit replay (2026-12-09, EW `5921d7f9`)
+
+EW upstream main `5921d7f9` (26 commits over `3549b3bc`) converts IcebergCompatV3 tables (#1130 / #1142): an Iceberg
+v3 table, Delta's row tracking as Iceberg's row lineage (`_row_id`), deletion vectors copied into Puffin files under
+`metadata/`. And a conversion now REPLAYS each Delta commit since the last one as its own Iceberg snapshot (#1129),
+classified as delta-spark classifies it; it converts in ONE snapshot instead (diffing the files) when more than
+`IcebergConversionOptions.MaxPendingCommits` (100) are pending, the table was never converted, a commit file is gone,
+UniForm/IcebergCompat was off in between, or another Iceberg writer changed the table. New: `IcebergConversionOptions`
+(`MaxPendingCommits`, `OnConverted`). Also: an IcebergCompat table's data files are written with PLAIN booleans
+(Iceberg Java's vectorized reader refuses RLE) — MEASURED to change nothing for us: 0.2.17 (EW `3549b3bc`) already
+wrote PLAIN booleans, both for an IcebergCompat table and for a plain one (control); EW's RLE default does not reach
+the pages our writes produce. The option records we construct are unchanged; the converter's two-argument constructor
+is unchanged; our code compiled unchanged.
+
+**Built** (branch `ew-uniform-v3` in `fx-v2-pick`, local): EW pinned at `5921d7f9`; the CREATE refusal of V3 with
+UniForm is gone (`DeltaWithOptions`: UniForm needs `iceberg_compat` 'v1', 'v2' or 'v3'; a missing or 'none' one is
+still refused); `OnConverted` is logged (`Fabricator.Delta.UniForm`, Information: versions, mode, reason, snapshots).
+
+**Measured:**
+- Probe first (V3, partitioned, DVs on): after INSERT, DV DELETE and two merge-on-read UPDATEs `iceberg_scan` equals
+  Delta (85 rows), format version 3, a Puffin file, `_row_id` = `__delta_row_id` for all 85, every Delta commit its own
+  snapshot (`Incremental`; the CREATE `Full (NotYetConverted)`, 0 snapshots).
+- The suite's ten steps on V2 and V3 x mapping name/id x partitioned/not, locally AND on S3 (RustFS, secret named):
+  80 of 80 steps equal; after each, Iceberg's snapshot count = the steps so far that change data (RENAME and ADD
+  COLUMN add none, OPTIMIZE compacted and added one); V3 lineage equal throughout; CTAS + CREATE OR REPLACE 2 snapshots.
+- `test/verify_delta_uniform.test` 313 -> 802 (generator `scripts/gen_delta_uniform_test.py`): V3 variants, the
+  snapshot count after every step (derived from the steps, not copied), on V3 the rows whose `__delta_row_id` EQUALS
+  Iceberg's `_row_id` = every row (positive form: a mismatch count would pass on an empty join or NULLs; control: the
+  same join with `_row_id + 1` gives 0 of 85), format version 2/3 in every metadata.json, deletion vectors in the log
+  and Puffin files only on V3, the type set and CTAS/REPLACE on both. Green on both engines. Mutants: the V3 refusal
+  back (fails at line 505), the refusal gone (line 41), no converter (line 53).
+- `__delta_row_id` exists only on the native read path, so the V3 lineage is read through a second catalog with
+  `native_read true`, refreshed before each check. Without the refresh that found an older defect, now
+  known-limitations 1.34: after a RENAME COLUMN through one catalog, a second catalog that cached a `column_mapping
+  'id'` table fails its next read ("malformed plan ... some columns have a field id and some do not"); the same on
+  0.2.17 and without UniForm or IcebergCompat; `name` mapping unaffected. Not fixed.
+- S3 race (`test/repro/delta_uniform_s3_race.py`, 6 processes x 8 commits, secret named): V3 INSERTs x2 and V3
+  INSERTs mixed with DELETEs x3: no error, Delta = Iceberg, row ids all equal, 48 snapshots for 48 data commits with
+  only 28-34 Iceberg metadata versions, i.e. conversions collided and the next one replayed what was missed. V2 mixed
+  x3: 3-5 DELETEs refused loudly ("concurrent modification ... Retry the statement", copy-on-write), nothing lost
+  silently, Delta = Iceberg, one snapshot per commit. Control without UniForm (copy-on-write): 10-11 refused, so the
+  refusals are Delta's, not the converter's.
+- Tiers on the bump (payload from the bump alone): hermetic 105/105 - 13725, service 94/94 - 138165 (the floors);
+  hermetic again on the payload with the code change: 105/105 - 13725. ewiceberg suites on the bump (`-IncludeIceberg`
+  payload): 231 / 777 / 377 / 452 / 638, unchanged. (The first ewiceberg run failed on the rig: the REST fixture's
+  SQLite catalog in the container's /tmp had survived an unclean stop as `SQLITE_BUSY`; container recreated.)
+- Not measured: OneLake with V3 (no converter runs there; OneLake's own conversion of V3 tables not checked), a replay
+  beyond 100 pending commits (the one-snapshot fallback), the latency a conversion adds.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:

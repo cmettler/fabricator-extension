@@ -1,5 +1,5 @@
 # name: test/verify_delta_uniform.test
-# description: UniForm for Iceberg on the Delta provider: a table with iceberg_compat v1/v2 and
+# description: UniForm for Iceberg on the Delta provider: a table with iceberg_compat v1/v2/v3 and
 #              "delta.universalFormat.enabledFormats" = 'iceberg' gets engineered-wood's Iceberg converter after each
 #              commit (Fabricator.Delta/DeltaUniForm.cs). After every statement DuckDB's iceberg extension reads the
 #              table folder exactly as the Delta provider does (EXCEPT ALL both ways), partition filters included.
@@ -10,6 +10,8 @@
 require fabricator
 
 require icu
+
+require json
 
 require-env FABRICATOR_EWICEBERG
 
@@ -33,18 +35,18 @@ statement ok
 ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/u' AS l (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}');
 
 # ============================================================================================================
-# 1. Refusals: UniForm for Iceberg needs IcebergCompat V1 or V2, checked before anything is written (the converter
+# 1. Refusals: UniForm for Iceberg needs IcebergCompat, checked before anything is written (the converter
 #    runs after the commit and could only log its failure).
 # ============================================================================================================
 statement error
 CREATE TABLE l.main.r1 (id INTEGER) WITH ("delta.universalFormat.enabledFormats" = 'iceberg');
 ----
-needs iceberg_compat = 'v1' or 'v2'.
+needs iceberg_compat = 'v1', 'v2' or 'v3'.
 
 statement error
-CREATE TABLE l.main.r2 (id INTEGER) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+CREATE TABLE l.main.r2 (id INTEGER) WITH (iceberg_compat = 'none', "delta.universalFormat.enabledFormats" = 'iceberg');
 ----
-converting a V3 table to Iceberg is not supported yet
+needs iceberg_compat = 'v1', 'v2' or 'v3'.
 
 # the property name is case-sensitive for engineered-wood; DuckDB 2.0 keeps a quoted WITH key as written, so the
 # Delta log carries the spec spelling
@@ -57,415 +59,1020 @@ SELECT count(*) FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/k/_delta_log/000
 1
 
 # ============================================================================================================
-# 2. column_mapping 'name', partitioned by region: after every statement the Iceberg view equals the Delta view.
+# 2. iceberg_compat 'v2', column_mapping 'name', partitioned by region: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit.
 # ============================================================================================================
 statement ok
-CREATE TABLE l.main.u_name_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
+CREATE TABLE l.main.u_v2_name_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
 
-# u_name_p step 0: three rows, one with a NULL partition value
+# u_v2_name_p step 0: three rows, one with a NULL partition value
 statement ok
-INSERT INTO l.main.u_name_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+INSERT INTO l.main.u_v2_name_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	3	1	1	0
+0	0	3	1	1	0	1
 
-# u_name_p step 1: an INSERT ... SELECT of 100 rows over three partitions
+# u_v2_name_p step 1: an INSERT ... SELECT of 100 rows over three partitions
 statement ok
-INSERT INTO l.main.u_name_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+INSERT INTO l.main.u_v2_name_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	103	34	34	69
+0	0	103	34	34	69	2
 
-# u_name_p step 2: a DELETE (copy-on-write: IcebergCompat V2 forbids deletion vectors)
+# u_v2_name_p step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
 statement ok
-DELETE FROM l.main.u_name_p WHERE id % 7 = 0;
+DELETE FROM l.main.u_v2_name_p WHERE id % 7 = 0;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	3
 
-# u_name_p step 3: an UPDATE filtered on the partition column
+# u_v2_name_p step 3: an UPDATE filtered on the partition column
 statement ok
-UPDATE l.main.u_name_p SET amount = amount + 1 WHERE region = 'US';
+UPDATE l.main.u_v2_name_p SET amount = amount + 1 WHERE region = 'US';
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	4
 
-# u_name_p step 4: an UPDATE that moves a row to a new partition
+# u_v2_name_p step 4: an UPDATE that moves a row to a new partition
 statement ok
-UPDATE l.main.u_name_p SET region = 'APAC' WHERE id = 2;
+UPDATE l.main.u_v2_name_p SET region = 'APAC' WHERE id = 2;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_name_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+# u_v2_name_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
 statement ok
-ALTER TABLE l.main.u_name_p RENAME COLUMN note TO memo;
+ALTER TABLE l.main.u_v2_name_p RENAME COLUMN note TO memo;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_name_p step 6: an INSERT after the rename
+# u_v2_name_p step 6: an INSERT after the rename
 statement ok
-INSERT INTO l.main.u_name_p VALUES (500, 'US', 5.00, NULL, 'after rename');
+INSERT INTO l.main.u_v2_name_p VALUES (500, 'US', 5.00, NULL, 'after rename');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_name_p step 7: an ADD COLUMN
+# u_v2_name_p step 7: an ADD COLUMN
 statement ok
-ALTER TABLE l.main.u_name_p ADD COLUMN extra INTEGER;
+ALTER TABLE l.main.u_v2_name_p ADD COLUMN extra INTEGER;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_name_p step 8: an INSERT into the new column
+# u_v2_name_p step 8: an INSERT into the new column
 statement ok
-INSERT INTO l.main.u_name_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+INSERT INTO l.main.u_v2_name_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	7
 
-# u_name_p step 9: OPTIMIZE (removes and adds files in one commit)
+# u_v2_name_p step 9: OPTIMIZE (removes and adds files in one commit)
 statement ok
-SELECT fabricator_exec('l', 'OPTIMIZE main.u_name_p');
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v2_name_p');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') EXCEPT ALL SELECT * FROM l.main.u_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') EXCEPT ALL SELECT * FROM l.main.u_v2_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	8
 
 # the renamed and the added column arrive in Iceberg under their names
 query I
-SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_p'));
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p'));
 ----
 id,region,amount,ts,memo,extra
 
+# every metadata.json is format version 2; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_p/metadata/*.puffin'));
+----
+2	false	false
+
 # ============================================================================================================
-# 3. column_mapping 'name', not partitioned: after every statement the Iceberg view equals the Delta view.
+# 3. iceberg_compat 'v2', column_mapping 'name', not partitioned: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit.
 # ============================================================================================================
 statement ok
-CREATE TABLE l.main.u_name_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
+CREATE TABLE l.main.u_v2_name_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
 
-# u_name_np step 0: three rows, one with a NULL partition value
+# u_v2_name_np step 0: three rows, one with a NULL partition value
 statement ok
-INSERT INTO l.main.u_name_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+INSERT INTO l.main.u_v2_name_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	3	1	1	0
+0	0	3	1	1	0	1
 
-# u_name_np step 1: an INSERT ... SELECT of 100 rows over three partitions
+# u_v2_name_np step 1: an INSERT ... SELECT of 100 rows over three partitions
 statement ok
-INSERT INTO l.main.u_name_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+INSERT INTO l.main.u_v2_name_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	103	34	34	69
+0	0	103	34	34	69	2
 
-# u_name_np step 2: a DELETE (copy-on-write: IcebergCompat V2 forbids deletion vectors)
+# u_v2_name_np step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
 statement ok
-DELETE FROM l.main.u_name_np WHERE id % 7 = 0;
+DELETE FROM l.main.u_v2_name_np WHERE id % 7 = 0;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	3
 
-# u_name_np step 3: an UPDATE filtered on the partition column
+# u_v2_name_np step 3: an UPDATE filtered on the partition column
 statement ok
-UPDATE l.main.u_name_np SET amount = amount + 1 WHERE region = 'US';
+UPDATE l.main.u_v2_name_np SET amount = amount + 1 WHERE region = 'US';
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	4
 
-# u_name_np step 4: an UPDATE that moves a row to a new partition
+# u_v2_name_np step 4: an UPDATE that moves a row to a new partition
 statement ok
-UPDATE l.main.u_name_np SET region = 'APAC' WHERE id = 2;
+UPDATE l.main.u_v2_name_np SET region = 'APAC' WHERE id = 2;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_name_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+# u_v2_name_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
 statement ok
-ALTER TABLE l.main.u_name_np RENAME COLUMN note TO memo;
+ALTER TABLE l.main.u_v2_name_np RENAME COLUMN note TO memo;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_name_np step 6: an INSERT after the rename
+# u_v2_name_np step 6: an INSERT after the rename
 statement ok
-INSERT INTO l.main.u_name_np VALUES (500, 'US', 5.00, NULL, 'after rename');
+INSERT INTO l.main.u_v2_name_np VALUES (500, 'US', 5.00, NULL, 'after rename');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_name_np step 7: an ADD COLUMN
+# u_v2_name_np step 7: an ADD COLUMN
 statement ok
-ALTER TABLE l.main.u_name_np ADD COLUMN extra INTEGER;
+ALTER TABLE l.main.u_v2_name_np ADD COLUMN extra INTEGER;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_name_np step 8: an INSERT into the new column
+# u_v2_name_np step 8: an INSERT into the new column
 statement ok
-INSERT INTO l.main.u_name_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+INSERT INTO l.main.u_v2_name_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	7
 
-# u_name_np step 9: OPTIMIZE (removes and adds files in one commit)
+# u_v2_name_np step 9: OPTIMIZE (removes and adds files in one commit)
 statement ok
-SELECT fabricator_exec('l', 'OPTIMIZE main.u_name_np');
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v2_name_np');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') EXCEPT ALL SELECT * FROM l.main.u_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') EXCEPT ALL SELECT * FROM l.main.u_v2_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	8
 
 # the renamed and the added column arrive in Iceberg under their names
 query I
-SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_name_np'));
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np'));
 ----
 id,region,amount,ts,memo,extra
 
+# every metadata.json is format version 2; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_name_np/metadata/*.puffin'));
+----
+2	false	false
+
 # ============================================================================================================
-# 4. column_mapping 'id', partitioned by region: after every statement the Iceberg view equals the Delta view.
+# 4. iceberg_compat 'v2', column_mapping 'id', partitioned by region: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit.
 # ============================================================================================================
 statement ok
-CREATE TABLE l.main.u_id_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
+CREATE TABLE l.main.u_v2_id_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
 
-# u_id_p step 0: three rows, one with a NULL partition value
+# u_v2_id_p step 0: three rows, one with a NULL partition value
 statement ok
-INSERT INTO l.main.u_id_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+INSERT INTO l.main.u_v2_id_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	3	1	1	0
+0	0	3	1	1	0	1
 
-# u_id_p step 1: an INSERT ... SELECT of 100 rows over three partitions
+# u_v2_id_p step 1: an INSERT ... SELECT of 100 rows over three partitions
 statement ok
-INSERT INTO l.main.u_id_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+INSERT INTO l.main.u_v2_id_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	103	34	34	69
+0	0	103	34	34	69	2
 
-# u_id_p step 2: a DELETE (copy-on-write: IcebergCompat V2 forbids deletion vectors)
+# u_v2_id_p step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
 statement ok
-DELETE FROM l.main.u_id_p WHERE id % 7 = 0;
+DELETE FROM l.main.u_v2_id_p WHERE id % 7 = 0;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	3
 
-# u_id_p step 3: an UPDATE filtered on the partition column
+# u_v2_id_p step 3: an UPDATE filtered on the partition column
 statement ok
-UPDATE l.main.u_id_p SET amount = amount + 1 WHERE region = 'US';
+UPDATE l.main.u_v2_id_p SET amount = amount + 1 WHERE region = 'US';
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	4
 
-# u_id_p step 4: an UPDATE that moves a row to a new partition
+# u_v2_id_p step 4: an UPDATE that moves a row to a new partition
 statement ok
-UPDATE l.main.u_id_p SET region = 'APAC' WHERE id = 2;
+UPDATE l.main.u_v2_id_p SET region = 'APAC' WHERE id = 2;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_id_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+# u_v2_id_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
 statement ok
-ALTER TABLE l.main.u_id_p RENAME COLUMN note TO memo;
+ALTER TABLE l.main.u_v2_id_p RENAME COLUMN note TO memo;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_id_p step 6: an INSERT after the rename
+# u_v2_id_p step 6: an INSERT after the rename
 statement ok
-INSERT INTO l.main.u_id_p VALUES (500, 'US', 5.00, NULL, 'after rename');
+INSERT INTO l.main.u_v2_id_p VALUES (500, 'US', 5.00, NULL, 'after rename');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_id_p step 7: an ADD COLUMN
+# u_v2_id_p step 7: an ADD COLUMN
 statement ok
-ALTER TABLE l.main.u_id_p ADD COLUMN extra INTEGER;
+ALTER TABLE l.main.u_v2_id_p ADD COLUMN extra INTEGER;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_id_p step 8: an INSERT into the new column
+# u_v2_id_p step 8: an INSERT into the new column
 statement ok
-INSERT INTO l.main.u_id_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+INSERT INTO l.main.u_v2_id_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	7
 
-# u_id_p step 9: OPTIMIZE (removes and adds files in one commit)
+# u_v2_id_p step 9: OPTIMIZE (removes and adds files in one commit)
 statement ok
-SELECT fabricator_exec('l', 'OPTIMIZE main.u_id_p');
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v2_id_p');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') EXCEPT ALL SELECT * FROM l.main.u_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') EXCEPT ALL SELECT * FROM l.main.u_v2_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	8
 
 # the renamed and the added column arrive in Iceberg under their names
 query I
-SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_p'));
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p'));
 ----
 id,region,amount,ts,memo,extra
 
+# every metadata.json is format version 2; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_p/metadata/*.puffin'));
+----
+2	false	false
+
 # ============================================================================================================
-# 5. column_mapping 'id', not partitioned: after every statement the Iceberg view equals the Delta view.
+# 5. iceberg_compat 'v2', column_mapping 'id', not partitioned: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit.
 # ============================================================================================================
 statement ok
-CREATE TABLE l.main.u_id_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
+CREATE TABLE l.main.u_v2_id_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
 
-# u_id_np step 0: three rows, one with a NULL partition value
+# u_v2_id_np step 0: three rows, one with a NULL partition value
 statement ok
-INSERT INTO l.main.u_id_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+INSERT INTO l.main.u_v2_id_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	3	1	1	0
+0	0	3	1	1	0	1
 
-# u_id_np step 1: an INSERT ... SELECT of 100 rows over three partitions
+# u_v2_id_np step 1: an INSERT ... SELECT of 100 rows over three partitions
 statement ok
-INSERT INTO l.main.u_id_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+INSERT INTO l.main.u_v2_id_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	103	34	34	69
+0	0	103	34	34	69	2
 
-# u_id_np step 2: a DELETE (copy-on-write: IcebergCompat V2 forbids deletion vectors)
+# u_v2_id_np step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
 statement ok
-DELETE FROM l.main.u_id_np WHERE id % 7 = 0;
+DELETE FROM l.main.u_v2_id_np WHERE id % 7 = 0;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	3
 
-# u_id_np step 3: an UPDATE filtered on the partition column
+# u_v2_id_np step 3: an UPDATE filtered on the partition column
 statement ok
-UPDATE l.main.u_id_np SET amount = amount + 1 WHERE region = 'US';
+UPDATE l.main.u_v2_id_np SET amount = amount + 1 WHERE region = 'US';
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	4
 
-# u_id_np step 4: an UPDATE that moves a row to a new partition
+# u_v2_id_np step 4: an UPDATE that moves a row to a new partition
 statement ok
-UPDATE l.main.u_id_np SET region = 'APAC' WHERE id = 2;
+UPDATE l.main.u_v2_id_np SET region = 'APAC' WHERE id = 2;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_id_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+# u_v2_id_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
 statement ok
-ALTER TABLE l.main.u_id_np RENAME COLUMN note TO memo;
+ALTER TABLE l.main.u_v2_id_np RENAME COLUMN note TO memo;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	89	29	29	59
+0	0	89	29	29	59	5
 
-# u_id_np step 6: an INSERT after the rename
+# u_v2_id_np step 6: an INSERT after the rename
 statement ok
-INSERT INTO l.main.u_id_np VALUES (500, 'US', 5.00, NULL, 'after rename');
+INSERT INTO l.main.u_v2_id_np VALUES (500, 'US', 5.00, NULL, 'after rename');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_id_np step 7: an ADD COLUMN
+# u_v2_id_np step 7: an ADD COLUMN
 statement ok
-ALTER TABLE l.main.u_id_np ADD COLUMN extra INTEGER;
+ALTER TABLE l.main.u_v2_id_np ADD COLUMN extra INTEGER;
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	90	30	29	59
+0	0	90	30	29	59	6
 
-# u_id_np step 8: an INSERT into the new column
+# u_v2_id_np step 8: an INSERT into the new column
 statement ok
-INSERT INTO l.main.u_id_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+INSERT INTO l.main.u_v2_id_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	7
 
-# u_id_np step 9: OPTIMIZE (removes and adds files in one commit)
+# u_v2_id_np step 9: OPTIMIZE (removes and adds files in one commit)
 statement ok
-SELECT fabricator_exec('l', 'OPTIMIZE main.u_id_np');
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v2_id_np');
 
-query IIIIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') EXCEPT ALL SELECT * FROM l.main.u_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np') WHERE amount > 50);
+query IIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v2_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') EXCEPT ALL SELECT * FROM l.main.u_v2_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
-0	0	91	30	29	59
+0	0	91	30	29	59	8
 
 # the renamed and the added column arrive in Iceberg under their names
 query I
-SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_id_np'));
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np'));
 ----
 id,region,amount,ts,memo,extra
 
+# every metadata.json is format version 2; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v2_id_np/metadata/*.puffin'));
+----
+2	false	false
+
 # ============================================================================================================
-# 6. Every type the provider writes, NaN / infinities / emoji / pre-1970 values, nested types, partitioned.
+# 6. iceberg_compat 'v3', column_mapping 'name', partitioned by region: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit and Delta's row ids.
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.u_v3_name_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/u' AS r_u_v3_name_p (TYPE fabricator, PROVIDER 'delta', native_read true);
+
+# u_v3_name_p step 0: three rows, one with a NULL partition value
+statement ok
+INSERT INTO l.main.u_v3_name_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	3	1	1	0	1	3
+
+# u_v3_name_p step 1: an INSERT ... SELECT of 100 rows over three partitions
+statement ok
+INSERT INTO l.main.u_v3_name_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	103	34	34	69	2	103
+
+# u_v3_name_p step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
+statement ok
+DELETE FROM l.main.u_v3_name_p WHERE id % 7 = 0;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	89	29	29	59	3	89
+
+# u_v3_name_p step 3: an UPDATE filtered on the partition column
+statement ok
+UPDATE l.main.u_v3_name_p SET amount = amount + 1 WHERE region = 'US';
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	89	29	29	59	4	89
+
+# u_v3_name_p step 4: an UPDATE that moves a row to a new partition
+statement ok
+UPDATE l.main.u_v3_name_p SET region = 'APAC' WHERE id = 2;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_name_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+statement ok
+ALTER TABLE l.main.u_v3_name_p RENAME COLUMN note TO memo;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_name_p step 6: an INSERT after the rename
+statement ok
+INSERT INTO l.main.u_v3_name_p VALUES (500, 'US', 5.00, NULL, 'after rename');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_name_p step 7: an ADD COLUMN
+statement ok
+ALTER TABLE l.main.u_v3_name_p ADD COLUMN extra INTEGER;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_name_p step 8: an INSERT into the new column
+statement ok
+INSERT INTO l.main.u_v3_name_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	91	30	29	59	7	91
+
+# u_v3_name_p step 9: OPTIMIZE (removes and adds files in one commit)
+statement ok
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v3_name_p');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') EXCEPT ALL SELECT * FROM l.main.u_v3_name_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_p.main.u_v3_name_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p')) i USING (id));
+----
+0	0	91	30	29	59	8	91
+
+# the renamed and the added column arrive in Iceberg under their names
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p'));
+----
+id,region,amount,ts,memo,extra
+
+# every metadata.json is format version 3; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_p/metadata/*.puffin'));
+----
+3	true	true
+
+# ============================================================================================================
+# 7. iceberg_compat 'v3', column_mapping 'name', not partitioned: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit and Delta's row ids.
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.u_v3_name_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'name');
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/u' AS r_u_v3_name_np (TYPE fabricator, PROVIDER 'delta', native_read true);
+
+# u_v3_name_np step 0: three rows, one with a NULL partition value
+statement ok
+INSERT INTO l.main.u_v3_name_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	3	1	1	0	1	3
+
+# u_v3_name_np step 1: an INSERT ... SELECT of 100 rows over three partitions
+statement ok
+INSERT INTO l.main.u_v3_name_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	103	34	34	69	2	103
+
+# u_v3_name_np step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
+statement ok
+DELETE FROM l.main.u_v3_name_np WHERE id % 7 = 0;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	89	29	29	59	3	89
+
+# u_v3_name_np step 3: an UPDATE filtered on the partition column
+statement ok
+UPDATE l.main.u_v3_name_np SET amount = amount + 1 WHERE region = 'US';
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	89	29	29	59	4	89
+
+# u_v3_name_np step 4: an UPDATE that moves a row to a new partition
+statement ok
+UPDATE l.main.u_v3_name_np SET region = 'APAC' WHERE id = 2;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_name_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+statement ok
+ALTER TABLE l.main.u_v3_name_np RENAME COLUMN note TO memo;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_name_np step 6: an INSERT after the rename
+statement ok
+INSERT INTO l.main.u_v3_name_np VALUES (500, 'US', 5.00, NULL, 'after rename');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_name_np step 7: an ADD COLUMN
+statement ok
+ALTER TABLE l.main.u_v3_name_np ADD COLUMN extra INTEGER;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_name_np step 8: an INSERT into the new column
+statement ok
+INSERT INTO l.main.u_v3_name_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	91	30	29	59	7	91
+
+# u_v3_name_np step 9: OPTIMIZE (removes and adds files in one commit)
+statement ok
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v3_name_np');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_name_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_name_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') EXCEPT ALL SELECT * FROM l.main.u_v3_name_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_name_np.main.u_v3_name_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np')) i USING (id));
+----
+0	0	91	30	29	59	8	91
+
+# the renamed and the added column arrive in Iceberg under their names
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np'));
+----
+id,region,amount,ts,memo,extra
+
+# every metadata.json is format version 3; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_name_np/metadata/*.puffin'));
+----
+3	true	true
+
+# ============================================================================================================
+# 8. iceberg_compat 'v3', column_mapping 'id', partitioned by region: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit and Delta's row ids.
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.u_v3_id_p (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) PARTITIONED BY (region) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/u' AS r_u_v3_id_p (TYPE fabricator, PROVIDER 'delta', native_read true);
+
+# u_v3_id_p step 0: three rows, one with a NULL partition value
+statement ok
+INSERT INTO l.main.u_v3_id_p VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	3	1	1	0	1	3
+
+# u_v3_id_p step 1: an INSERT ... SELECT of 100 rows over three partitions
+statement ok
+INSERT INTO l.main.u_v3_id_p SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	103	34	34	69	2	103
+
+# u_v3_id_p step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
+statement ok
+DELETE FROM l.main.u_v3_id_p WHERE id % 7 = 0;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	89	29	29	59	3	89
+
+# u_v3_id_p step 3: an UPDATE filtered on the partition column
+statement ok
+UPDATE l.main.u_v3_id_p SET amount = amount + 1 WHERE region = 'US';
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	89	29	29	59	4	89
+
+# u_v3_id_p step 4: an UPDATE that moves a row to a new partition
+statement ok
+UPDATE l.main.u_v3_id_p SET region = 'APAC' WHERE id = 2;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_id_p step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+statement ok
+ALTER TABLE l.main.u_v3_id_p RENAME COLUMN note TO memo;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_id_p step 6: an INSERT after the rename
+statement ok
+INSERT INTO l.main.u_v3_id_p VALUES (500, 'US', 5.00, NULL, 'after rename');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_id_p step 7: an ADD COLUMN
+statement ok
+ALTER TABLE l.main.u_v3_id_p ADD COLUMN extra INTEGER;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_id_p step 8: an INSERT into the new column
+statement ok
+INSERT INTO l.main.u_v3_id_p VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	91	30	29	59	7	91
+
+# u_v3_id_p step 9: OPTIMIZE (removes and adds files in one commit)
+statement ok
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v3_id_p');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_p');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_p EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') EXCEPT ALL SELECT * FROM l.main.u_v3_id_p)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_p.main.u_v3_id_p) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p')) i USING (id));
+----
+0	0	91	30	29	59	8	91
+
+# the renamed and the added column arrive in Iceberg under their names
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p'));
+----
+id,region,amount,ts,memo,extra
+
+# every metadata.json is format version 3; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_p/metadata/*.puffin'));
+----
+3	true	true
+
+# ============================================================================================================
+# 9. iceberg_compat 'v3', column_mapping 'id', not partitioned: after every statement the Iceberg view equals the
+#    Delta view, and the Iceberg table has one snapshot per data-changing commit and Delta's row ids.
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.u_v3_id_np (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg', column_mapping = 'id');
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/u' AS r_u_v3_id_np (TYPE fabricator, PROVIDER 'delta', native_read true);
+
+# u_v3_id_np step 0: three rows, one with a NULL partition value
+statement ok
+INSERT INTO l.main.u_v3_id_np VALUES (1, 'US', 1.50, TIMESTAMPTZ '2026-01-01 10:00:00+00', 'a'), (2, 'EU', 2.25, NULL, 'b'), (3, NULL, 3.00, TIMESTAMPTZ '2026-02-01 00:00:00+00', NULL);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	3	1	1	0	1	3
+
+# u_v3_id_np step 1: an INSERT ... SELECT of 100 rows over three partitions
+statement ok
+INSERT INTO l.main.u_v3_id_np SELECT i, CASE i % 3 WHEN 0 THEN 'US' WHEN 1 THEN 'EU' ELSE NULL END, (i * 1.25)::DECIMAL(10,2), TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_days(i::INT), 'n' || i FROM range(10, 110) r(i);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	103	34	34	69	2	103
+
+# u_v3_id_np step 2: a DELETE (V2: copy-on-write, IcebergCompat V2 forbids deletion vectors; V3: a deletion vector)
+statement ok
+DELETE FROM l.main.u_v3_id_np WHERE id % 7 = 0;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	89	29	29	59	3	89
+
+# u_v3_id_np step 3: an UPDATE filtered on the partition column
+statement ok
+UPDATE l.main.u_v3_id_np SET amount = amount + 1 WHERE region = 'US';
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	89	29	29	59	4	89
+
+# u_v3_id_np step 4: an UPDATE that moves a row to a new partition
+statement ok
+UPDATE l.main.u_v3_id_np SET region = 'APAC' WHERE id = 2;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_id_np step 5: a RENAME COLUMN (Iceberg finds the column by field id / physical name)
+statement ok
+ALTER TABLE l.main.u_v3_id_np RENAME COLUMN note TO memo;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	89	29	29	59	5	89
+
+# u_v3_id_np step 6: an INSERT after the rename
+statement ok
+INSERT INTO l.main.u_v3_id_np VALUES (500, 'US', 5.00, NULL, 'after rename');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_id_np step 7: an ADD COLUMN
+statement ok
+ALTER TABLE l.main.u_v3_id_np ADD COLUMN extra INTEGER;
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	90	30	29	59	6	90
+
+# u_v3_id_np step 8: an INSERT into the new column
+statement ok
+INSERT INTO l.main.u_v3_id_np VALUES (501, 'EU', 6.00, NULL, 'after add', 42);
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	91	30	29	59	7	91
+
+# u_v3_id_np step 9: OPTIMIZE (removes and adds files in one commit)
+statement ok
+SELECT fabricator_exec('l', 'OPTIMIZE main.u_v3_id_np');
+
+statement ok
+SELECT fabricator_refresh_cache('r_u_v3_id_np');
+
+query IIIIIIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.u_v3_id_np EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') EXCEPT ALL SELECT * FROM l.main.u_v3_id_np)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region = 'US'), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE region IS NULL), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np') WHERE amount > 50), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')), (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM (SELECT id, __delta_row_id FROM r_u_v3_id_np.main.u_v3_id_np) d JOIN (SELECT id, _row_id FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np')) i USING (id));
+----
+0	0	91	30	29	59	8	91
+
+# the renamed and the added column arrive in Iceberg under their names
+query I
+SELECT string_agg(column_name, ',') FROM (DESCRIBE SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np'));
+----
+id,region,amount,ts,memo,extra
+
+# every metadata.json is format version 3; deletion vectors in the Delta log and Puffin files
+# in metadata/ only for V3
+query III
+SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np/metadata/v*.metadata.json')), (SELECT count(*) > 0 FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np/_delta_log/*.json') WHERE content LIKE '%"deletionVector":{%'), (SELECT count(*) > 0 FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/u/u_v3_id_np/metadata/*.puffin'));
+----
+3	true	true
+
+# ============================================================================================================
+# 10. iceberg_compat 'v2': every type the provider writes, NaN / infinities / emoji / pre-1970 values,
+#    nested types, partitioned.
 # ============================================================================================================
 statement ok
 CREATE TABLE l.main.ty (b BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT, f FLOAT, d DOUBLE, dec DECIMAL(38,10), dt DATE, ts TIMESTAMP, tstz TIMESTAMPTZ, s VARCHAR, bl BLOB, li INTEGER[], st STRUCT(a INTEGER, b VARCHAR), m MAP(VARCHAR, INTEGER), cat VARCHAR) PARTITIONED BY (cat) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
@@ -479,27 +1086,58 @@ SELECT (SELECT count(*) FROM (SELECT * FROM l.main.ty EXCEPT ALL SELECT * FROM i
 0	0	1
 
 # ============================================================================================================
-# 7. CTAS, then CREATE OR REPLACE: the Iceberg table keeps its history (as Iceberg's own REPLACE does) and
+# 11. iceberg_compat 'v3': every type the provider writes, NaN / infinities / emoji / pre-1970 values,
+#    nested types, partitioned.
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.ty_v3 (b BOOLEAN, i8 TINYINT, i16 SMALLINT, i32 INTEGER, i64 BIGINT, f FLOAT, d DOUBLE, dec DECIMAL(38,10), dt DATE, ts TIMESTAMP, tstz TIMESTAMPTZ, s VARCHAR, bl BLOB, li INTEGER[], st STRUCT(a INTEGER, b VARCHAR), m MAP(VARCHAR, INTEGER), cat VARCHAR) PARTITIONED BY (cat) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+
+statement ok
+INSERT INTO l.main.ty_v3 VALUES (true, -8, -16, -32, -64, 1.5, 2.25, 12345678901234567890.1234567890, DATE '2026-12-08', TIMESTAMP '2026-12-08 01:02:03.456789', TIMESTAMPTZ '2026-12-08 01:02:03.456789+00', 'gr' || chr(252) || chr(223) || 'e ' || chr(127881), '\xAA\x00\xFF'::BLOB, [1, NULL, 3], {'a': 1, 'b': 'x'}, MAP {'k': 1, 'l': NULL}, 'A'), (NULL, NULL, NULL, NULL, NULL, 'NaN'::FLOAT, '-inf'::DOUBLE, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), (false, 127, 32767, 2147483647, 9223372036854775807, -0.0, 1e300, -0.0000000001, DATE '1900-01-01', TIMESTAMP '1960-06-01 00:00:00', TIMESTAMPTZ '1960-06-01 00:00:00+00', '', ''::BLOB, [], {'a': NULL, 'b': NULL}, MAP {}, 'B');
+
+query III
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.ty_v3 EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/ty_v3'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/ty_v3') EXCEPT ALL SELECT * FROM l.main.ty_v3)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/ty_v3') WHERE cat IS NULL);
+----
+0	0	1
+
+# ============================================================================================================
+# 12. CTAS, then CREATE OR REPLACE: the Iceberg table keeps its history (as Iceberg's own REPLACE does) and
 #    shows the replacement.
 # ============================================================================================================
 statement ok
-CREATE TABLE l.main.c1 WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, i % 4 AS g FROM range(50) r(i);
+CREATE TABLE l.main.c1_v2 WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, i % 4 AS g FROM range(50) r(i);
 
 query II
-SELECT count(*), sum(id) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1');
+SELECT count(*), sum(id) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v2');
 ----
 50	1225
 
 statement ok
-CREATE OR REPLACE TABLE l.main.c1 WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, 'x' || i AS s FROM range(5) r(i);
+CREATE OR REPLACE TABLE l.main.c1_v2 WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, 'x' || i AS s FROM range(5) r(i);
 
 query IIII
-SELECT (SELECT count(*) FROM (SELECT * FROM l.main.c1 EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1') EXCEPT ALL SELECT * FROM l.main.c1)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1')), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/c1'));
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.c1_v2 EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v2'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v2') EXCEPT ALL SELECT * FROM l.main.c1_v2)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v2')), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v2'));
+----
+0	0	5	2
+
+statement ok
+CREATE TABLE l.main.c1_v3 WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, i % 4 AS g FROM range(50) r(i);
+
+query II
+SELECT count(*), sum(id) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v3');
+----
+50	1225
+
+statement ok
+CREATE OR REPLACE TABLE l.main.c1_v3 WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT i AS id, 'x' || i AS s FROM range(5) r(i);
+
+query IIII
+SELECT (SELECT count(*) FROM (SELECT * FROM l.main.c1_v3 EXCEPT ALL SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v3'))), (SELECT count(*) FROM (SELECT * FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v3') EXCEPT ALL SELECT * FROM l.main.c1_v3)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v3')), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/c1_v3'));
 ----
 0	0	5	2
 
 # ============================================================================================================
-# 7. The control: the same table without the UniForm property gets no Iceberg metadata at all.
+# 12. The control: the same table without the UniForm property gets no Iceberg metadata at all.
 # ============================================================================================================
 statement ok
 CREATE TABLE l.main.ctl (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false);

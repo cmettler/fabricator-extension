@@ -3219,6 +3219,24 @@ blind claims where one is true.
 Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransaction.IsBlindAppend` and #125's
 interop measurement.
 
+## THE 2026-12-09 BUMP — `3549b3bc → 5921d7f9`, 26 commits, zero patches (a fast-forward)
+
+(The steps `63a3ea26 → 294110d4 → 37e05187 → 3549b3bc` were taken on the ewiceberg experiment and are recorded in
+[iceberg-provider.md](iceberg-provider.md) §0d-§0l; they reached `v2.0-cyanoptera` with its integration, v0.2.17.)
+
+Three strands: UniForm for IcebergCompatV3 (#1130 / #1141 / #1142: Iceberg v3, row lineage from Delta's row tracking,
+deletion vectors as Puffin files, `RewriteFiles` + kept row ids in `EngineeredWood.Iceberg`), the UniForm commit
+replay (#1129 / #1139 / #1140: each missed Delta commit its own Iceberg snapshot, a one-snapshot fallback with a named
+reason), and an LZ4 decoder fix (netstandard2.0 only, not ours). The sweep: of the option records we construct
+nothing changed; NEW is `IcebergConversionOptions` (`MaxPendingCommits` = 100, `OnConverted`), which we now pass to
+log each conversion. `DeltaTable` writes an IcebergCompat table's booleans PLAIN whatever `BooleanEncoding` says —
+measured to change nothing here (our files were PLAIN before, with and without IcebergCompat). `known-issues.md`: the
+"V3 is reported as a failed conversion" entry is gone, the "ONE snapshot per conversion" difference replaced by the
+replay and its fallbacks, two delta-spark 4.4.1 V3 bugs EW does not share (CTAS with data at version 0, OPTIMIZE on V3).
+Our code compiled unchanged; the CREATE refusal of V3 with UniForm was lifted in the same change. Tiers on the bump
+at the floors (hermetic 105/105 - 13725, service 94/94 - 138165), ewiceberg suites unchanged, the UniForm suite
+313 -> 802 on both engines. Record: [iceberg-provider.md](iceberg-provider.md) §0m.
+
 ## THE 2026-12-03 BUMP — `feda5cdd → 63a3ea26`, 467 commits, zero patches (a fast-forward). ⚠⚠ It carries a fix for WRONG VALUES our own writes produced.
 
 Mostly Iceberg (EW's phases 0-2 closed: reader, writer, REST catalog client; see [iceberg-provider.md](iceberg-provider.md)),

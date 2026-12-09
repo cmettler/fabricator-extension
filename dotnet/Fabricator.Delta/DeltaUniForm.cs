@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using EngineeredWood.DeltaLake.Log;
 using EngineeredWood.DeltaLake.UniForm.Iceberg;
 using EngineeredWood.IO;
+using Microsoft.Extensions.Logging;
 
 namespace Fabricator.Bridge;
 
@@ -63,6 +64,8 @@ internal static class DeltaUniForm
         && (r.RootLocation.StartsWith("onelake://", StringComparison.OrdinalIgnoreCase)
             || r.RootLocation.Contains("@onelake.dfs.fabric.microsoft.com", StringComparison.OrdinalIgnoreCase));
 
+    private static readonly ILogger Log = FabricatorLog.CreateLogger("Fabricator.Delta.UniForm");
+
     private sealed class LazyIcebergConverter(ITableFileSystem fs, string location) : IUniversalFormatConverter
     {
         private IcebergUniversalFormatConverter? _inner;
@@ -71,7 +74,19 @@ internal static class DeltaUniForm
 
         public ValueTask ConvertAsync(UniversalFormatConversionContext context, CancellationToken cancellationToken)
         {
-            _inner ??= new IcebergUniversalFormatConverter(new StorageResolver().Register(location, fs), location);
+            // What each conversion did: EW replays every Delta commit since the last conversion as its own Iceberg
+            // snapshot, and falls back to ONE snapshot (Full) for a reason it names. A failure arrives separately,
+            // through OnPostCommitMaintenanceFailure (a warning). SYNCHRONOUS: it runs on the committing call, and
+            // a throw here is reported as the conversion's failure although the Iceberg commit has landed.
+            _inner ??= new IcebergUniversalFormatConverter(
+                new StorageResolver().Register(location, fs), location,
+                new IcebergConversionOptions
+                {
+                    OnConverted = r => Log.LogInformation(
+                        "delta uniform {Location}: iceberg v{From} -> v{To} {Mode} ({Reason}), {Snapshots} snapshot(s)",
+                        location, r.FromVersion?.ToString() ?? "none", r.ToVersion, r.Mode, r.FullConversionReason,
+                        r.SnapshotsAdded),
+                });
             return _inner.ConvertAsync(context, cancellationToken);
         }
     }

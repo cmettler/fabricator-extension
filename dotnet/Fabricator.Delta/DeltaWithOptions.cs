@@ -281,18 +281,18 @@ internal sealed record DeltaWithOptions
                 $"WITH iceberg_compat = '{icebergCompat}' requires column mapping ('id' or 'name'); "
                 + "column_mapping = 'none' contradicts it (leave it out for 'name').");
         }
-        // UniForm for Iceberg needs IcebergCompat V1 or V2 (EW's converter refuses V3, #1130, and a table without
-        // IcebergCompat). The converter runs AFTER the commit and reports a failure only as a log warning, so a
-        // table that cannot be converted is refused here, before anything is written.
+        // UniForm for Iceberg needs IcebergCompat (EW's converter refuses a table without it; V3 converts since EW
+        // #1130, to an Iceberg v3 table with row lineage and Puffin deletion vectors). The converter runs AFTER the
+        // commit and reports a failure only as a log warning, so a table that cannot be converted is refused here,
+        // before anything is written.
         if (props is not null && props.TryGetValue(UniversalFormatKey, out var formats)
             && Array.Exists(formats.Split(','), f => f.Trim().Equals("iceberg", StringComparison.OrdinalIgnoreCase)))
         {
             string? v = icebergCompat?.Trim().ToLowerInvariant();
-            if (v is not ("v1" or "1" or "v2" or "2"))
+            if (v is not ("v1" or "1" or "v2" or "2" or "v3" or "3"))
             {
                 throw new ArgumentException(
-                    $"WITH \"{UniversalFormatKey}\" = 'iceberg' needs iceberg_compat = 'v1' or 'v2'"
-                    + (v is null ? "." : $" (got '{icebergCompat}': converting a V3 table to Iceberg is not supported yet)."));
+                    $"WITH \"{UniversalFormatKey}\" = 'iceberg' needs iceberg_compat = 'v1', 'v2' or 'v3'.");
             }
         }
         return new DeltaWithOptions
