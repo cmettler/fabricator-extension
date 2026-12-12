@@ -33,3 +33,6 @@
 	path = extension-ci-tools
 	url = https://github.com/duckdb/extension-ci-tools.git
 	shallow = true
+[submodule "dbsp-net"]
+	path = dbsp-net
+	url = https://github.com/clast-project/dbsp-net.git

@@ -266,6 +266,10 @@ number of changes.
 
 ### 2.7 Prerequisites, schema changes, retention, availability
 
+- **Columnstore (MEASURED 2026-12-13, [08](08-dbspnet-spike.md) §3):** CDC is refused on any table with a clustered
+  columnstore index (35353, also with a nonclustered primary key); a temporal table with a clustered columnstore
+  index works (it needs a primary key, nonclustered). For columnstore fact tables the temporal table is the source.
+
 - **Prerequisites.** A PRIMARY KEY on the current table; two `datetime2` period columns (`HIDDEN` is
   optional); `SYSTEM_VERSIONING = ON`. Available in every edition since SQL Server 2016 (DOCUMENTED,
   https://learn.microsoft.com/sql/relational-databases/tables/temporal-table-considerations-and-limitations).

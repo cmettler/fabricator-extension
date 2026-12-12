@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Compile check only: dbsp-net's Delta connector (written against the engineered-wood 0.4.0
+       package) built against the engineered-wood source fabricator pins, as a ProjectReference.
+       The assembly name matches the real one because dbsp-net grants it InternalsVisibleTo. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>DbspNet.Connectors.EngineeredWood</AssemblyName>
+    <RootNamespace>DbspNet.Connectors.EngineeredWood</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The one difference to the 0.4.0 package: RowDeleteMode moved to EngineeredWood.TableFormat. -->
+    <Using Include="EngineeredWood.TableFormat" />
+  </ItemGroup>
+
+  <PropertyGroup>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\dbsp-net\src\DbspNet.Connectors.EngineeredWood\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Connectors.Abstractions\DbspNet.Connectors.Abstractions.csproj" />
+    <ProjectReference Include="..\..\engineered-wood\src\EngineeredWood.DeltaLake.Table\EngineeredWood.DeltaLake.Table.csproj" />
+    <ProjectReference Include="..\..\engineered-wood\src\EngineeredWood.Parquet\EngineeredWood.Parquet.csproj" />
+    <PackageReference Include="Apache.Arrow" Version="23.0.0" />
+    <PackageReference Include="Clast.DatabaseDecimal" Version="0.4.0" />
+  </ItemGroup>
+
+</Project>

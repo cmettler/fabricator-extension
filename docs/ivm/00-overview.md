@@ -13,6 +13,7 @@
 > | [05-fabricator-integration.md](05-fabricator-integration.md) | fabricator's side: syntax hooks in DuckDB 2.0.1, DDL on our catalogs, MERGE, delta sources, hosting a C# engine, atomicity, pushdown |
 > | [06-dbspnet-submodule.md](06-dbspnet-submodule.md) | MEASURED follow-up (user: "include dbsp-net like engineered-wood, use .NET 10/11"): build + run of EW and dbsp-net in one process |
 > | [07-fabric-warehouse-delta-time-travel.md](07-fabric-warehouse-delta-time-travel.md) | MEASURED live on Fabric (user challenged my claim that warehouse changes can be time-travelled through the Delta provider): it was wrong in two of three parts |
+> | [08-dbspnet-spike.md](08-dbspnet-spike.md) | **BUILT + MEASURED (step 3, 2026-12-13):** dbsp-net (now a submodule of this branch) keeps a join + GROUP BY view over SQL Server, fed from CDC or from temporal tables (incl. a columnstore table, where CDC is refused), applied by MERGE with the cursor in the target; exact under concurrency, a 15 s open transaction and a crash between apply and snapshot |
 
 ## 1. The question
 
@@ -184,8 +185,8 @@ fabricator_mv_refresh('sales_by_day')
 
 ## 6. Side findings (outside IVM, found on the way)
 
-1. **Defect (released, every version with time travel): `AT (TIMESTAMP => <TIMESTAMPTZ>)` on SQL Server reads the
-   wrong instant** — `DateTime.Parse(at.Value, InvariantCulture)` (`SqlServerBackend.cs:4541`) converts a value
+1. **FIXED in v0.2.19 (`37f22d2`, SQL Server and Delta).** Defect (released, every version with time travel): `AT (TIMESTAMP => <TIMESTAMPTZ>)` on SQL Server reads the
+   wrong instant — `DateTime.Parse(at.Value, InvariantCulture)` (`SqlServerBackend.cs:4541`) converts a value
    carrying an offset to LOCAL time, then sends it as `datetime2`, while system versioning is UTC; measured one
    hour off on a UTC+1 client. Plain `TIMESTAMP` is unaffected. The Fabric Warehouse path shares the parse. Fix:
    parse with `DateTimeStyles.AdjustToUniversal | AssumeUniversal` (and keep 100 ns precision). Not fixed here.
@@ -203,9 +204,9 @@ fabricator_mv_refresh('sales_by_day')
 
 | # | step | size | answers |
 |---|---|---|---|
-| 1 | Fix the TIMESTAMPTZ shift in `AT (TIMESTAMP => …)` (SQL Server + Fabric path) with a gate, and the stale line in `docs/delta-transactions.md` | small | a released wrong-instant read |
+| 1 | **DONE (v0.2.19).** Fix the TIMESTAMPTZ shift in `AT (TIMESTAMP => …)` (SQL Server + Fabric path) with a gate, and the stale line in `docs/delta-transactions.md` | small | a released wrong-instant read |
 | 2 | Spike openivm (built for v2.0.1, loaded into `build/release-v2`): CREATE over `fab.*` → confirm the silent skip; full mode; the A-feeder from CDC/CDF with `EXCEPT ALL` checks; cost of openivm's global hooks on fabricator workloads | days | 01 §10 Q1–Q4 |
-| 3 | Spike dbsp-net in-process on a net8 copy: one view over a SQL Server table fed from `cdc.changes`, output MERGEd into SQL Server; measure compile + restore + first step in a fresh process | days | in-process vs sidecar; 03 open questions |
+| 3 | **DONE 2026-12-13, [08](08-dbspnet-spike.md).** Spike dbsp-net (submodule, net10, standalone process): one view over SQL Server tables fed from CDC **and** from temporal tables, output MERGEd into SQL Server with the cursor; compile + restore + first step measured in fresh processes. Open from it: CDC handoff next to a running capture job, the data-dependent first step after restore, in-process under the bridge | days | in-process vs sidecar; 03 open questions |
 | 4 | Substrait → dbsp-net `LogicalPlan` translator prototype for a small SQL subset (filter, project, join, group by), with a refusal list for the silent-semantics cases | 1–2 weeks | the SQL-frontend gap |
 | 5 | Fabricator change functions: `db.temporal.changes` + `db.temporal.sealed_position()`, a Z-set mode for `cdc.changes` (`_weight`, LOB fill, exact handoff) | 1–2 weeks | delta sources for both engines |
 | 6 | Talk to the dbsp-net author (public operator API; DatabaseDecimal 0.4.0 in EW would be tidy but is not blocking — net8 is no longer needed, [06]) and to the openivm maintainer (provider interface) | — | fork vs upstream |
