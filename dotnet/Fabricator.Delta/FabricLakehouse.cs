@@ -45,6 +45,16 @@ public static class FabricLakehouse
     public static bool IsOneLake(string path) =>
         path.IndexOf(OneLakeHost, StringComparison.OrdinalIgnoreCase) >= 0;
 
+    /// <summary>The scheme of fabricator's own OneLake file system (<c>onelake://&lt;workspace&gt;/&lt;item&gt;/…</c>).</summary>
+    internal const string OneLakeScheme = "onelake://";
+
+    /// <summary>True for an <c>onelake://</c> path. Deliberately separate from <see cref="IsOneLake"/>: such a
+    /// root reaches OneLake through our own file system rather than an <c>abfss://</c> endpoint, so it takes
+    /// neither the Lakehouse API nor the Unity-Catalog listing, which is what lets it name any item that keeps
+    /// its tables under <c>Tables/</c> (a Warehouse, a mirrored or SQL database, not only a Lakehouse).</summary>
+    public static bool IsOneLakeScheme(string path) =>
+        path.TrimStart().StartsWith(OneLakeScheme, StringComparison.OrdinalIgnoreCase);
+
     // ---- credential marker (mirrors DaxTokenAuth) ----
 
     /// <summary>Appends the azure-secret fields as a credential marker to the Delta root connection string, so
@@ -80,7 +90,7 @@ public static class FabricLakehouse
         var fields = JsonSerializer.Deserialize<Dictionary<string, string>>(
                          Encoding.UTF8.GetString(Convert.FromBase64String(b64)))
                      ?? new Dictionary<string, string>();
-        var storage = AdlsCredential.FromFields(fields, entraOnly: IsOneLake(root));
+        var storage = AdlsCredential.FromFields(fields, entraOnly: IsOneLake(root) || IsOneLakeScheme(root));
         return (root, storage.Token, storage);
     }
 

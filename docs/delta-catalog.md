@@ -29,6 +29,20 @@ returns each `Table { Name, Location, Format }`. **Local and S3 roots keep the g
 > duckdb-azure mid-path-wildcard bug below is OneLake-specific — so this is a cost change (O(tables) rather
 > than O(commit files)), not a correctness fix. What WAS a correctness fix is the commit guard and
 > `RENAME`/`DROP`, which the host-FS path cannot serve: [delta-transactions.md](delta-transactions.md) §8.4.
+
+> **Added 2026-12-12 — an `onelake://` root, the route to items that are not lakehouses.** The `abfss://`
+> OneLake form resolves its item through the Lakehouse API, so a Warehouse, a mirrored database or a SQL
+> database answered `ItemNotFound`. An `onelake://<ws>/<item>/Tables` root takes neither that API nor the Unity
+> Catalog listing: with a NAMED azure secret it discovers through the same `AdlsTableDiscovery` walk as a plain
+> account (the root re-spelled as `abfss://<ws>@onelake.dfs.fabric.microsoft.com/…`; `BuildConnectionString`
+> carries the secret's marker for `onelake://` roots now, and every other consumer of that credential stays
+> gated on an `abfss://` root), and without one through `HostFs.Glob`. That glob had never worked there:
+> `OneLakeForwardFs` served ONE `*`, so both discovery's `*/*/_delta_log/*.json` and EW's `_delta_log/**`
+> listing came back empty. `OneLakeGlob` now walks such patterns with DuckDB's semantics, one listing per
+> wildcard segment, and a literal path (the native reader's data files) is still echoed with no IO.
+> Measured live on a Fabric Warehouse (84 tables): ATTACH 4 s with a named secret, 22 s through the glob;
+> `AT (VERSION => n)` exact. On a lakehouse the `abfss://` form stays faster (2.9 s against 6.5 s ATTACH).
+> User-facing form: the README's "Fabric Warehouse, mirrored and SQL databases".
 Workspace + lakehouse are parsed from `abfss://<ws>@onelake…/<lh>[.Lakehouse]/Tables`: GUID segments are used
 directly, display names are resolved via `WorkspacesClient`/`ItemsClient`. Auth = a `TokenCredential` minted from
 the **ATTACH'd azure SP secret** — `ATTACH '…OneLake…/Tables' (TYPE fabricator, PROVIDER 'delta', SECRET <azure_sp>,

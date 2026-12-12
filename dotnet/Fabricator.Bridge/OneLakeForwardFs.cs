@@ -213,6 +213,13 @@ internal static class OneLakeForwardFs
                 ? $"[{{\"path\":\"onelake://{fs}/{p.Replace("\"", "\\\"")}\",\"size\":{knownSize.ToString(System.Globalization.CultureInfo.InvariantCulture)},\"immutable\":true}}]"
                 : $"[{{\"path\":\"onelake://{fs}/{p.Replace("\"", "\\\"")}\"}}]";
         }
+        // More than one '*' (`<root>/*/*/_delta_log/*.json`, `<table>/_delta_log/**`): walked one segment at a time
+        // (OneLakeGlob). Such patterns came back EMPTY before — the second '*' was compared literally — so a Delta
+        // catalog on an onelake:// root found no tables and no commits. One '*' keeps the listing below, unchanged.
+        if (OneLakeGlob.NeedsWalk(p))
+        {
+            return await GlobWalkAsync(fs, p, credJson).ConfigureAwait(false);
+        }
         string beforeStar = star >= 0 ? p.Substring(0, star) : p;
         string afterStar = star >= 0 ? p.Substring(star + 1) : string.Empty;
         int slash = beforeStar.LastIndexOf('/');
@@ -258,26 +265,75 @@ internal static class OneLakeForwardFs
                     sb.Append(',');
                 }
                 firstItem = false;
-                // Everything the listing gives us for FREE rides along: size + last_modified + etag (the
-                // same keys httpfs surfaces) — the C++ side turns them into OpenFileInfo.extended_info so
-                // subsequent opens skip the per-file properties round trip.
-                sb.Append("{\"path\":\"onelake://").Append(fs).Append('/').Append(name.Replace("\"", "\\\""))
-                  .Append("\",\"size\":").Append(item.ContentLength ?? 0);
-                if (item.LastModified != default)
-                {
-                    sb.Append(",\"last_modified\":").Append(item.LastModified.ToUnixTimeMilliseconds());
-                }
-                var etag = item.ETag.ToString();
-                if (!string.IsNullOrEmpty(etag))
-                {
-                    sb.Append(",\"etag\":\"").Append(etag.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
-                }
-                sb.Append('}');
+                AppendGlobItem(sb, fs, name, item);
             }
         }
         catch (RequestFailedException ex) when (ex.Status == 404)
         {
             // directory doesn't exist yet → empty result
+        }
+        sb.Append(']');
+        return sb.ToString();
+    }
+
+    // Everything the listing gives us for FREE rides along: size + last_modified + etag (the same keys httpfs
+    // surfaces) — the C++ side turns them into OpenFileInfo.extended_info so subsequent opens skip the per-file
+    // properties round trip.
+    private static void AppendGlobItem(StringBuilder sb, string fs, string name, PathItem item)
+    {
+        sb.Append("{\"path\":\"onelake://").Append(fs).Append('/').Append(name.Replace("\"", "\\\""))
+          .Append("\",\"size\":").Append(item.ContentLength ?? 0);
+        if (item.LastModified != default)
+        {
+            sb.Append(",\"last_modified\":").Append(item.LastModified.ToUnixTimeMilliseconds());
+        }
+        var etag = item.ETag.ToString();
+        if (!string.IsNullOrEmpty(etag))
+        {
+            sb.Append(",\"etag\":\"").Append(etag.Replace("\\", "\\\\").Replace("\"", "\\\"")).Append('"');
+        }
+        sb.Append('}');
+    }
+
+    /// <summary>A pattern with more than one <c>*</c>, walked one segment at a time (see <see cref="OneLakeGlob"/>):
+    /// one non-recursive listing per directory a wildcard segment reaches, a recursive one only below a <c>**</c>.
+    /// Same JSON as the single-<c>*</c> listing.</summary>
+    private static async System.Threading.Tasks.Task<string> GlobWalkAsync(string fs, string p, string? credJson)
+    {
+        var client = ReadFsClient(fs, Cred(credJson));
+        int listings = 0;
+        var files = await OneLakeGlob.WalkAsync<PathItem>(p, async (dir, recursive) =>
+        {
+            Interlocked.Increment(ref listings);
+            var found = new List<OneLakeGlob.Entry<PathItem>>();
+            try
+            {
+                await foreach (var item in client.GetPathsAsync(dir.Length == 0 ? null : dir, recursive: recursive,
+                                                                userPrincipalName: false, cancellationToken: default)
+                                                  .ConfigureAwait(false))
+                {
+                    found.Add(new OneLakeGlob.Entry<PathItem>((item.Name ?? string.Empty).Replace('\\', '/'),
+                                                              item.IsDirectory == true, item));
+                }
+            }
+            catch (RequestFailedException ex) when (ex.Status == 404)
+            {
+                // the directory does not exist → nothing below it
+            }
+            return found;
+        }).ConfigureAwait(false);
+        if (Log.IsEnabled(LogLevel.Debug))
+        {
+            Log.LogDebug("onelake glob {Pattern} (walked: {Listings} listings, {Files} files)", p, listings, files.Count);
+        }
+        var sb = new StringBuilder("[");
+        for (int i = 0; i < files.Count; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(',');
+            }
+            AppendGlobItem(sb, fs, files[i].Name, files[i].Item);
         }
         sb.Append(']');
         return sb.ToString();

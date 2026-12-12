@@ -4652,6 +4652,37 @@ Turn it off with the ATTACH option `snapshot_cache false`.
 Measured on TPC-H SF1 in OneLake, together with the file cache: 26–28 s instead of 51–71 s for the 22
 queries.
 
+### Fabric Warehouse, mirrored and SQL databases
+
+Fabric publishes the tables of a Warehouse, a mirrored database and a SQL database to OneLake as Delta, under
+`Tables/<schema>/<table>`. The `abfss://` form above cannot attach such an item: it resolves the item through
+the Lakehouse API, which answers `ItemNotFound` for anything that is not a lakehouse. Attach it with an
+`onelake://` root instead, named by the workspace and item IDs (the Fabric UI shows both in a table's
+properties):
+
+```sql
+ATTACH 'onelake://<workspaceId>/<itemId>/Tables' AS wh
+  (TYPE fabricator, PROVIDER 'delta', SECRET fabric_sp, schemas 'onelevel', READ_ONLY);
+
+SELECT count(*) FROM wh.dbo.Date;
+SELECT count(*) FROM wh.dbo.Date AT (VERSION => 1);
+SELECT version, timestamp FROM wh.delta.snapshots('dbo.Date');
+```
+
+- **Attach it `READ_ONLY`.** Fabric writes these logs; nothing else should.
+- **Name the secret.** With a named secret the tables are found by walking the directories, one listing per
+  schema and per table. Without one, discovery lists every commit file of every table instead. Measured on a
+  warehouse with 84 tables, one of them with 21,000 commits: 4 s against 22 s for the ATTACH.
+- **`AT (VERSION => n)` is exact**: the warehouse publishes one Delta version per transaction.
+  **`AT (TIMESTAMP => …)` reads the time a version was PUBLISHED**, which follows the warehouse's commit by
+  2.5 to 28 s (measured). For time travel by time, query the warehouse itself through the SQL Server provider
+  (`AT (TIMESTAMP => …)` there becomes `OPTION (FOR TIMESTAMP AS OF …)`).
+- The published Delta has no change data feed and no row tracking, so `delta.changes` and row ids are not
+  available on these tables.
+- **For a lakehouse keep the `abfss://` form.** An `onelake://` root reads a lakehouse correctly too, but lists
+  tables by walking directories and reads each log through the `onelake://` file system instead of the Azure
+  SDK. Measured on the same lakehouse: ATTACH 6.5 s against 2.9 s, listing all 34 tables 17 s against 4.3 s.
+
 ### Running inside a Fabric notebook
 
 On Fabric compute the extension authenticates with the **ambient notebook token** — no secret, no service

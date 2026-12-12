@@ -162,6 +162,10 @@
     <!-- The CHAIN of a DuckDB azure secret (credential_chain): which sources, in which order. -->
     <Compile Include="..\Fabricator.Bridge\AzureCredentialChain.cs"
              Link="Linked\AzureCredentialChain.cs" />
+    <!-- The onelake:// glob for patterns with more than one '*' (BCL only): its semantics and its segment walk,
+         checked against an in-memory tree. OneLake itself is reachable only live. -->
+    <Compile Include="..\Fabricator.Bridge\OneLakeGlob.cs"
+             Link="Linked\OneLakeGlob.cs" />
     <!-- The AT (TIMESTAMP => …) value as a UTC instant (BCL only). Pinned here because the SQL Server gate only
          catches the old parse on a client east or west of UTC, and every CI runner is UTC. -->
     <Compile Include="..\Fabricator.Bridge\AtTimestamp.cs"

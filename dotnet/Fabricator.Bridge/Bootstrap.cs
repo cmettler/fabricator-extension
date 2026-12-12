@@ -1231,6 +1231,14 @@ public static unsafe class Bootstrap
             *outModifiedMs = modifiedMs;
             return FabricatorStatus.Ok;
         }
+        catch (Azure.RequestFailedException ex) when (ex.Status == 404)
+        {
+            // ⚠ A missing file is an ANSWER here, not a failure: a Delta log read probes _last_checkpoint and
+            // the commit after the last one, so on an onelake:// root every read printed a ~30-line 404 warning
+            // per probe (measured: 2 per table read, without any log level set).
+            SetError(err, ex, expected: true);
+            return FabricatorStatus.Error;
+        }
         catch (Exception ex)
         {
             SetError(err, ex);
@@ -2788,9 +2796,18 @@ public static unsafe class Bootstrap
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     // `op` binds to the calling ABI handler's method name via [CallerMemberName], so EVERY failed bridge
     // crossing is logged centrally with its operation and exception — no per-handler logging needed.
-    private static void SetError(byte** err, Exception ex, [CallerMemberName] string op = "")
+    /// <param name="expected">The failure is an ANSWER the caller asked for (a file that does not exist, probed
+    /// by opening it), so it is logged at Debug instead of Warning. The error still crosses unchanged.</param>
+    private static void SetError(byte** err, Exception ex, bool expected = false, [CallerMemberName] string op = "")
     {
-        BridgeLog.LogWarning(ex, "abi {Op} failed: {Message}", op, ex.Message);
+        if (expected)
+        {
+            BridgeLog.LogDebug("abi {Op}: {Message}", op, ex.Message);
+        }
+        else
+        {
+            BridgeLog.LogWarning(ex, "abi {Op} failed: {Message}", op, ex.Message);
+        }
         if (err is not null)
         {
             *err = (byte*)Marshal.StringToCoTaskMemUTF8(FormatError(ex));

@@ -164,8 +164,12 @@ public sealed class DeltaBackend : IProvider
         // (duckdb-azure's ExclusiveCreate is a client-side existence check; measured losing 7 of 48 concurrent
         // commits, mostly silently). On a OneLake root the same fields additionally authenticate the Fabric
         // REST + Unity-Catalog endpoints used to enumerate tables.
+        // An onelake:// root takes the same marker: there it authenticates the directory-walk discovery
+        // (AdlsTableDiscovery over the OneLake DFS endpoint), the only consumer on such a root, since every
+        // other use of the storage credential is gated on an abfss:// root. Without it discovery falls back to
+        // globbing every commit file of every table (measured: 23,383 files per ATTACH on a Warehouse).
         if (secretType.Equals("azure", System.StringComparison.OrdinalIgnoreCase)
-            && AdlsPath.IsAdlsGen2(baseConnString))
+            && (AdlsPath.IsAdlsGen2(baseConnString) || FabricLakehouse.IsOneLakeScheme(baseConnString)))
         {
             return FabricLakehouse.AppendCredMarker(baseConnString, fields);
         }
@@ -2441,6 +2445,26 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         }
     }
 
+    /// <summary><c>onelake://&lt;workspace&gt;/&lt;path&gt;</c> as the <c>abfss://</c> URI of the same place on the
+    /// OneLake DFS endpoint (the host the onelake:// file system talks to).</summary>
+    internal static bool TryOneLakeAsAbfss(string root, out string abfss)
+    {
+        abfss = string.Empty;
+        if (!FabricLakehouse.IsOneLakeScheme(root))
+        {
+            return false;
+        }
+        var rest = root.Substring(FabricLakehouse.OneLakeScheme.Length);
+        int slash = rest.IndexOf('/');
+        string workspace = slash < 0 ? rest : rest.Substring(0, slash);
+        if (workspace.Length == 0)
+        {
+            return false;
+        }
+        abfss = "abfss://" + workspace + "@onelake.dfs.fabric.microsoft.com/" + (slash < 0 ? string.Empty : rest.Substring(slash + 1));
+        return true;
+    }
+
     /// <summary>Discovers (schema, table) pairs. OneLake → the DFS-resolved list. Non-OneLake → globs the Delta
     /// commit files: flat <c>&lt;root&gt;/*/_delta_log/*.json</c> (schema "main") or, in <c>schemas</c> mode, the
     /// two-level <c>&lt;root&gt;/*/*/_delta_log/*.json</c> (the segment before <c>_delta_log</c> = table, the one
@@ -2467,6 +2491,16 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         if (_adlsCredential is not null && AdlsPath.IsAdlsGen2(_root))
         {
             return AdlsTableDiscovery.Discover(_root, _adlsCredential, _schemas, MainSchema);
+        }
+
+        // An onelake:// root — the way to a Fabric item that is not a lakehouse (a warehouse, a mirrored database),
+        // since an abfss:// OneLake root is resolved through the LAKEHOUSE API: the same directory walk over the
+        // OneLake DFS endpoint, when the ATTACH named a secret. The glob below would list every commit of every
+        // table (measured on a warehouse of 89 tables: 23,383 files per discovery, ~4.5 s each, five per ATTACH).
+        // Without a secret the glob still works (onelake:// globs with several '*' since 2026-12-12).
+        if (_adlsCredential is not null && TryOneLakeAsAbfss(_root, out var oneLakeAbfss))
+        {
+            return AdlsTableDiscovery.Discover(oneLakeAbfss, _adlsCredential, _schemas, MainSchema);
         }
 
         // PLAIN LOCAL root (incl. the Fabric notebook fuse mount /lakehouse/default/Tables): discover via

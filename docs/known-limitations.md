@@ -513,6 +513,16 @@ file-layout check.
   listed and readable, one column short. A Delta table carrying a struct column therefore reaches T-SQL
   consumers (and anything built on the endpoint) without it; flatten the struct into scalar columns if a
   T-SQL reader needs the values. ⚠ Arrays and maps were not part of the probe.
+- **The Delta that Fabric publishes for a Warehouse (and a mirrored or SQL database) is a COPY written after
+  the fact, and its timestamps say so.** Measured 2026-12-12 on a Fabric Warehouse: one Delta version per
+  warehouse transaction (so `AT (VERSION => n)` reproduces every committed state exactly), but each version's
+  timestamp is the time it was PUBLISHED, 2.5 to 28 s after the warehouse's commit. `AT (TIMESTAMP => …)` over
+  that Delta therefore answers "what had been published by then", which for an instant just after a commit is
+  the state before it. No change data feed, no row tracking, deletion vectors inline. Such an item attaches only
+  through an `onelake://` root (the `abfss://` form resolves through the Lakehouse API and gets `ItemNotFound`);
+  the README's "Fabric Warehouse, mirrored and SQL databases" section has the form. ⚠ Not measured: what
+  OneLake does with a write into a Warehouse item's `Tables/` (the suite attaches `READ_ONLY`), and publishing
+  under many concurrent writers.
 
 ---
 
