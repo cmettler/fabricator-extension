@@ -50,6 +50,13 @@ Scripts and raw outputs are in the session scratchpad, folder `whtt`
 
 ## 1. Attaching a Warehouse's OneLake area with the Delta provider — fails
 
+> **Update 2026-12-12 — fixed on branch `feat/onelake-glob` (fabricator, not yet merged).** The `onelake://`
+> root now works: `OneLakeGlob` serves patterns with more than one `*` (DuckDB's semantics, one listing per
+> wildcard segment), and with a named secret discovery walks directories (`AdlsTableDiscovery`). Measured live
+> on "Test Warehouse": `ATTACH 'onelake://<wsGuid>/<itemGuid>/Tables' (…, SECRET fabric_sp, schemas 'onelevel',
+> READ_ONLY)` in 4 s, 80 tables, `dbo.Date` 5844 rows equal to `fabricator_delta_scan` both ways,
+> `AT (VERSION => 0|1)` = 0 | 5844 rows. The section below is the state before the fix.
+
 | ATTACH root (all with `TYPE fabricator, PROVIDER 'delta', SECRET fabric_sp`) | result (MEASURED) |
 |---|---|
 | `abfss://<wsGuid>@onelake.dfs.fabric.microsoft.com/<itemGuid>/Tables` | `catalog_schemas failed: … 404 … "errorCode":"ItemNotFound"` |
