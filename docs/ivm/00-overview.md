@@ -12,6 +12,7 @@
 > | [04-sqlserver-delta-capture.md](04-sqlserver-delta-capture.md) | SQL Server delta capture: temporal tables (MEASURED race), CDC, Change Tracking, rowversion, ledger, Fabric Warehouse |
 > | [05-fabricator-integration.md](05-fabricator-integration.md) | fabricator's side: syntax hooks in DuckDB 2.0.1, DDL on our catalogs, MERGE, delta sources, hosting a C# engine, atomicity, pushdown |
 > | [06-dbspnet-submodule.md](06-dbspnet-submodule.md) | MEASURED follow-up (user: "include dbsp-net like engineered-wood, use .NET 10/11"): build + run of EW and dbsp-net in one process |
+> | [07-fabric-warehouse-delta-time-travel.md](07-fabric-warehouse-delta-time-travel.md) | MEASURED live on Fabric (user challenged my claim that warehouse changes can be time-travelled through the Delta provider): it was wrong in two of three parts |
 
 ## 1. The question
 
@@ -107,6 +108,16 @@ The local checkout is on the unpushed `feature/pit-operator` branch (T-PIT / ASO
    VIEW` (and sets the parser override to `fallback`). `DROP MATERIALIZED VIEW` parses natively and throws
    NotImplemented, so no extension can claim it. Fabricator registers four optimizer extensions and the 2.0
    remote-pushdown hooks, but no parser/planner/operator extension, and plugins cannot register one. [05 §1]
+
+10. **Fabric Warehouse as a delta source — MEASURED live [07], and it corrects an earlier claim of mine.** The
+    warehouse publishes each transaction as exactly ONE Delta version (also multi-statement ones), but (a)
+    fabricator's Delta provider cannot ATTACH a Warehouse item's `Tables` area today (`FabricLakehouse.Resolve`
+    only knows Lakehouse items; `onelake://` finds no tables), (b) Delta `AT (TIMESTAMP)` gives PUBLISH time, 2.5-28 s
+    after the commit (no commitInfo / in-commit timestamps; 15 of 26 instants disagreed with the warehouse), (c)
+    no change data feed, no row tracking, deletion vectors inline. The warehouse's OWN time travel
+    (`OPTION (FOR TIMESTAMP AS OF)`) is exact and commit-stamped (25/25, a 33 s transaction stamped at commit).
+    ⇒ today: diff two warehouse `AT (TIMESTAMP)` reads (two scans per refresh); later: accept Warehouse items as a
+    Delta root + a version-diff change function, cursors = Delta versions, never timestamps.
 
 ## 4. The options compared
 
