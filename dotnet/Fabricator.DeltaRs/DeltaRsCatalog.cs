@@ -361,7 +361,7 @@ public sealed class DeltaRsCatalog : IProviderCatalog
             }
             else if (string.Equals(at.Unit, "timestamp", StringComparison.OrdinalIgnoreCase))
             {
-                timestamp = DateTimeOffset.Parse(at.Value, System.Globalization.CultureInfo.InvariantCulture);
+                timestamp = AtTimestamp.ToInstant(at.Value); // offset-free = UTC, not the client's local time
             }
             else
             {

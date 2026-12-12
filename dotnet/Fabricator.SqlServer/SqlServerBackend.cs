@@ -4538,7 +4538,9 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                     $"fabricator: AT ({at.Unit} => ...) time travel is not supported by the SQL Server provider; " +
                     "use AT (TIMESTAMP => ...) (a temporal table on box, or any table on Fabric Warehouse)");
             }
-            var ts = DateTime.Parse(at.Value, System.Globalization.CultureInfo.InvariantCulture);
+            // UTC, whatever the client's zone: a TIMESTAMPTZ arrives with its offset, and DateTime.Parse turned it
+            // into LOCAL time (an hour off on a UTC+1 client) while system versioning and FOR TIMESTAMP AS OF are UTC.
+            var ts = AtTimestamp.ToUtc(at.Value);
             if (Profile.IsWarehouse)
             {
                 // Truncate to milliseconds (>= 4 fractional digits is rejected by Fabric, error 22440).

@@ -425,6 +425,32 @@ that. It now throws only for a column that is read.
 
 ---
 
+### ~~1.35~~ FIXED 2026-12-12 — `AT (TIMESTAMP => …)` read an instant shifted by the client's time zone: a TIMESTAMPTZ on SQL Server, a value without an offset on Delta
+
+The SQL Server provider parsed the AT value with `DateTime.Parse` and no styles. DuckDB hands a TIMESTAMPTZ across
+with its offset (`2020-06-01 11:30:00+00`), and that parse turned it into the client machine's LOCAL time, which
+went to SQL Server as a `datetime2` while system versioning (box / Azure SQL) and Fabric's `FOR TIMESTAMP AS OF` are
+UTC. Measured on a UTC+1 client: a read half an hour before a version boundary returned the version after it
+(`verify_time_travel:103`, 20 instead of 10). A string literal with an offset was shifted the same way; a plain
+TIMESTAMP (no offset) was always right. Every release with SQL Server time travel is affected, on any client east
+or west of UTC; a UTC machine (CI runners, Fabric) never showed it. Found by the IVM analysis
+(branch `ivm`, docs/ivm/04 §2.9).
+
+Fix: `AtTimestamp.ToUtc` (Fabricator.Bridge) reads a value with an offset as that instant and one without as UTC,
+for both the box and the warehouse path. Gate: `verify_time_travel` (14 -> 30; a temporal table with a version
+boundary at a KNOWN instant, built from an existing table and its history) fails on 0.2.18 on a UTC+1 client;
+because no CI runner is east or west of UTC, `AtTimestampTests` in Fabricator.Bridge.Tests pins the same
+contract on every machine (the old parse fails all 8).
+
+The Delta providers had the mirror defect: `DateTimeOffset.Parse` without styles took a value WITHOUT an offset (a
+plain TIMESTAMP or a string) as LOCAL time. `delta.snapshots()` reports commit times exactly that way (naive, UTC),
+so feeding one back into `AT (TIMESTAMP => …)` missed by the client's offset — measured on a UTC+1 client: *No commit
+found at or before the specified timestamp*. Same helper (`AtTimestamp.ToInstant`) in `DeltaReader` (native and codec
+engine) and the opt-in delta-rs provider; ewiceberg already read it as UTC. Gate: `verify_delta_catalog_time_travel`
+(98 -> 105; commit times from `delta.snapshots()` back into AT, naive, as a string, and with `+00`), fails on 0.2.18 on
+a UTC+1 client at the first naive read. ⚠ A behaviour change for anyone on a non-UTC client who wrote LOCAL wall-clock
+times into a Delta AT clause: such a value is now read as UTC; write a TIMESTAMPTZ (or an offset) to mean local time.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

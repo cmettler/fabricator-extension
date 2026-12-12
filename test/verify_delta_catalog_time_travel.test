@@ -102,6 +102,44 @@ SELECT count(*) FROM lake.main.t AT (TIMESTAMP => '1999-01-01 00:00:00');
 ----
 No commit found
 
+# ── An AT value without an offset is UTC, not the client's local time (fixed 2026-12-12, known-limitations 1.35) ──
+# delta.snapshots() reports a commit's time as a naive TIMESTAMP in UTC; fed back into AT it must find that commit.
+# The old parse (DateTimeOffset.Parse, no styles) took an offset-free value as LOCAL time, so on a UTC+1 client this
+# pointed an hour earlier, before v0: "No commit found at or before the specified timestamp". ⚠ Only a client east or
+# west of UTC sees the old behaviour; Fabricator.Bridge.Tests' AtTimestampTests pins the contract on every machine.
+statement ok
+SET VARIABLE tt_v1 = (SELECT timestamp FROM lake.delta.snapshots('main.t') WHERE version = 1);
+
+statement ok
+SET VARIABLE tt_v2 = (SELECT timestamp FROM lake.delta.snapshots('main.t') WHERE version = 2);
+
+# The naive TIMESTAMP as reported.
+query I
+SELECT count(*) FROM lake.main.t AT (TIMESTAMP => getvariable('tt_v1'));
+----
+1
+
+query I
+SELECT count(*) FROM lake.main.t AT (TIMESTAMP => getvariable('tt_v2'));
+----
+2
+
+# The same instant as a string without an offset, and with an explicit +00 (string and TIMESTAMPTZ).
+query I
+SELECT count(*) FROM lake.main.t AT (TIMESTAMP => strftime(getvariable('tt_v1'), '%Y-%m-%d %H:%M:%S.%f'));
+----
+1
+
+query I
+SELECT count(*) FROM lake.main.t AT (TIMESTAMP => strftime(getvariable('tt_v1'), '%Y-%m-%d %H:%M:%S.%f') || '+00');
+----
+1
+
+query I
+SELECT count(*) FROM lake.main.t AT (TIMESTAMP => (strftime(getvariable('tt_v1'), '%Y-%m-%d %H:%M:%S.%f') || '+00')::TIMESTAMPTZ);
+----
+1
+
 # A VERSION PAST THE END OF THE LOG is an error, not the latest snapshot wearing the requested label.
 # Pinned because the old behaviour was to return the newest version SILENTLY — a caller asking for v99 of a
 # 3-version table got 3 rows and no indication it had not been given what it asked for, which is the shape a

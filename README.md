@@ -529,8 +529,9 @@ What the profile drives automatically:
   ```
 - **Time travel.** `FROM t AT (TIMESTAMP => ts)` maps to the statement-level `OPTION (FOR TIMESTAMP AS OF
   '<ts>')` hint on a warehouse (works on any table; UTC, truncated to milliseconds), and to `FOR SYSTEM_TIME
-  AS OF` on box SQL Server (which needs a system-versioned/temporal table). `AT (VERSION => n)` is not supported
-  (no SQL Server equivalent).
+  AS OF` on box SQL Server (which needs a system-versioned/temporal table). A `TIMESTAMPTZ` value is read as its
+  instant, a plain `TIMESTAMP` or a string without an offset as UTC (up to v0.2.18 a `TIMESTAMPTZ` was shifted by the
+  client's time zone). `AT (VERSION => n)` is not supported (no SQL Server equivalent).
   ```sql
   SELECT * FROM wh.dbo.dimension_customer AT (TIMESTAMP => '2024-05-02 20:44:13.700');
   ```
@@ -4995,6 +4996,10 @@ SELECT *, _row_id FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
 -- Time travel + history
 SELECT * FROM lake.main.t AT (VERSION => 3);
 SELECT version, operation, timestamp FROM lake.delta.snapshots('main.t') ORDER BY version;
+-- AT (TIMESTAMP => ts): a TIMESTAMPTZ is its instant; a plain TIMESTAMP or a string without an offset is UTC,
+-- like the snapshots' timestamp column (up to v0.2.18 it was read as the client's local time)
+SET VARIABLE v1 = (SELECT timestamp FROM lake.delta.snapshots('main.t') WHERE version = 1);
+SELECT * FROM lake.main.t AT (TIMESTAMP => getvariable('v1'));
 
 -- Change Data Feed (enable per catalog at ATTACH, then read the row-level feed)
 ATTACH '/lake/root' AS cdf (TYPE fabricator, PROVIDER 'delta', change_data_feed true);

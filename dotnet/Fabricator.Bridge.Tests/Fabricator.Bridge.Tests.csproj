@@ -162,6 +162,10 @@
     <!-- The CHAIN of a DuckDB azure secret (credential_chain): which sources, in which order. -->
     <Compile Include="..\Fabricator.Bridge\AzureCredentialChain.cs"
              Link="Linked\AzureCredentialChain.cs" />
+    <!-- The AT (TIMESTAMP => …) value as a UTC instant (BCL only). Pinned here because the SQL Server gate only
+         catches the old parse on a client east or west of UTC, and every CI runner is UTC. -->
+    <Compile Include="..\Fabricator.Bridge\AtTimestamp.cs"
+             Link="Linked\AtTimestamp.cs" />
   </ItemGroup>
 
 </Project>

@@ -2261,7 +2261,9 @@ internal static class DeltaReader
         }
         if (string.Equals(unit, "timestamp", System.StringComparison.OrdinalIgnoreCase))
         {
-            var ts = System.DateTimeOffset.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+            // A value without an offset is UTC (as delta.snapshots() reports commit times), never the client's local
+            // time: a plain DateTimeOffset.Parse assumed local, so on a UTC+1 client every naive AT missed by an hour.
+            var ts = AtTimestamp.ToInstant(value);
             return await table.GetSnapshotAtTimestampAsync(ts, ct).ConfigureAwait(false);
         }
         throw new System.NotSupportedException(
