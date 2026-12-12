@@ -11,6 +11,7 @@
 > | [03-dbspnet.md](03-dbspnet.md) | dbsp-net: embedding API, SQL frontend vs DuckDB SQL, state, dependency conflicts, T-PIT as an operator template |
 > | [04-sqlserver-delta-capture.md](04-sqlserver-delta-capture.md) | SQL Server delta capture: temporal tables (MEASURED race), CDC, Change Tracking, rowversion, ledger, Fabric Warehouse |
 > | [05-fabricator-integration.md](05-fabricator-integration.md) | fabricator's side: syntax hooks in DuckDB 2.0.1, DDL on our catalogs, MERGE, delta sources, hosting a C# engine, atomicity, pushdown |
+> | [06-dbspnet-submodule.md](06-dbspnet-submodule.md) | MEASURED follow-up (user: "include dbsp-net like engineered-wood, use .NET 10/11"): build + run of EW and dbsp-net in one process |
 
 ## 1. The question
 
@@ -91,6 +92,16 @@ The local checkout is on the unpushed `feature/pit-operator` branch (T-PIT / ASO
    internal APIs (fork or `InternalsVisibleTo`). Snapshot fingerprints include assembly versions (an upgrade =
    rebuild state). Cold start: restore ~150 ms, but the first batch runs 2.5–5× slower (JIT) — every REFRESH in a
    short-lived Airflow process pays it. [03 §5, §8]
+   **⇒ RESOLVED by the user's route, MEASURED [06]: dbsp-net as an in-tree submodule beside engineered-wood, the IVM
+   part built for net10.0/net11.0 only.** Restore and build with SDK 11 raise no NuGet warning; `Clast.DatabaseDecimal`
+   resolves to 0.4.0, which removes only two `init` setters EW never uses (0.3.0 is not an option: dbsp-net needs
+   `DecimalBinary`); a dbsp-net GROUP BY over DECIMAL and an EW DECIMAL(38,10) Delta write/read ran correctly in ONE
+   process on .NET 10.0.16 and 11.0.1, for both the PIT branch and origin/main. Remaining: pin DatabaseDecimal 0.4.0
+   directly in the composition root (the one-folder publish keeps whichever DLL is newest on disk — measured: the 0.3.0
+   file winning breaks the IVM part with a TypeLoadException); never reference `DbspNet.Connectors.EngineeredWood`
+   (NuGet then swaps in released EW 0.4.0 and a Delta write fails); push the local PIT branch before pinning it; add
+   the `dbsp-net` gitlink to the CI path filters and a net10 publish to a tier. Cost: 4 projects, ~3 s build, ~2.4 MB.
+   Consequence of net10/11 only: no IVM in the net8 payloads (Linux Standard SKU, Fabric notebooks).
 9. **Syntax.** DuckDB 2.0.1 (PEG parser) does not know `CREATE MATERIALIZED VIEW`; parser extensions get tokens,
    the first loaded extension that claims them wins, and openivm already claims `CREATE`/`ALTER MATERIALIZED
    VIEW` (and sets the parser override to `fallback`). `DROP MATERIALIZED VIEW` parses natively and throws
@@ -186,7 +197,7 @@ fabricator_mv_refresh('sales_by_day')
 | 3 | Spike dbsp-net in-process on a net8 copy: one view over a SQL Server table fed from `cdc.changes`, output MERGEd into SQL Server; measure compile + restore + first step in a fresh process | days | in-process vs sidecar; 03 open questions |
 | 4 | Substrait → dbsp-net `LogicalPlan` translator prototype for a small SQL subset (filter, project, join, group by), with a refusal list for the silent-semantics cases | 1–2 weeks | the SQL-frontend gap |
 | 5 | Fabricator change functions: `db.temporal.changes` + `db.temporal.sealed_position()`, a Z-set mode for `cdc.changes` (`_weight`, LOB fill, exact handoff) | 1–2 weeks | delta sources for both engines |
-| 6 | Talk to the dbsp-net author (net8 multi-target, DatabaseDecimal/EW versions, public operator API) and to the openivm maintainer (provider interface) | — | fork vs upstream |
+| 6 | Talk to the dbsp-net author (public operator API; DatabaseDecimal 0.4.0 in EW would be tidy but is not blocking — net8 is no longer needed, [06]) and to the openivm maintainer (provider interface) | — | fork vs upstream |
 
 Open, not measured: Fabric Warehouse time-travel semantics and cost, Fabric SQL database support for
 temporal/CT/CDC, whether a key-path MERGE's target scan gets the source keys as a join filter, snapshot restore
