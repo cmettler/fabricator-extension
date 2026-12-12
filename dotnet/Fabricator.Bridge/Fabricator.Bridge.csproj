@@ -63,6 +63,14 @@
          DROP TABLE (DuckDB's azure FileSystem has no RemoveDirectory). The Fabric API is kept only for the
          schema-enabled flag (GetLakehouse.DefaultSchema) + name->GUID resolution. Same SP credential throughout. -->
     <PackageReference Include="Azure.Storage.Files.DataLake" Version="12.28.0" />
+    <!-- ⚠ PINNED FOR A CVE, net8.0 only. Azure.Core (via System.ClientModel and System.Memory.Data) brings
+         System.Text.Json 10.0.9, and on net8.0 that package is what ships: it lands in the framework-dependent
+         payload (fabricator-managed.zip) and wins over the .NET 8 runtime's own copy. 10.0.0-10.0.15 are
+         affected by GHSA-jhxf-6qff-p2jg and GHSA-mr7c-36pq-2g89 (denial of service, published 2026-12-10/11),
+         fixed in 10.0.16. net10.0/net11.0 use the runtime's System.Text.Json and are not affected by the
+         package; a self-contained payload carries the runtime it was published with. Drop this line once
+         Azure.Core itself depends on 10.0.16 or later. -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16" Condition="'$(TargetFramework)' == 'net8.0'" />
     <!-- ⚠ Microsoft.Data.SqlClient + Microsoft.Data.SqlClient.Extensions.Azure were declared HERE until
          2026-08-18 and used by NOTHING in this assembly. The only two matches in Bridge source are a comment
          in Bootstrap.cs saying it duck-types the provider error number "rather than reference
