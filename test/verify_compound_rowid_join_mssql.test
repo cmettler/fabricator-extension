@@ -1,0 +1,238 @@
+# name: test/verify_compound_rowid_join_mssql.test
+# description: A compound-key rowid through a hash join on SQL Server. On the DuckDB 2.0 line a vector carries its
+#              own row count; the scan built the STRUCT rowid over the key columns without one, and a hash join whose
+#              probe payload began with that rowid returned NO rows whenever every probe row of a chunk matched. A
+#              join filter pushed into the remote scan makes that the rule (the server returns only matching rows),
+#              and an UPDATE that touches every row meets it without one. So `SELECT t.rowid ... JOIN` returned
+#              nothing, and UPDATE ... FROM, DELETE ... USING and MERGE INTO a table with a compound primary key
+#              changed nothing, without an error. Found 2026-12-15 by the IVM work, measured on 0.2.20; the 1.5 line
+#              is not affected. The rowid begins the payload unless a key column of the target is read too, which
+#              is the DML shape. Needs MSSQL_TESTDB_DSN.
+# group: [fabricator]
+
+require fabricator
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
+
+statement ok
+SELECT fabricator_exec('db', 'DROP TABLE IF EXISTS dbo.crj_t; DROP TABLE IF EXISTS dbo.crj_s;
+CREATE TABLE dbo.crj_t (segment NVARCHAR(50) NOT NULL, region NVARCHAR(50) NOT NULL, n BIGINT, total DECIMAL(38,2),
+  PRIMARY KEY (segment, region));
+CREATE TABLE dbo.crj_s (k INT NOT NULL PRIMARY KEY, v INT);', refresh_cache := true);
+
+# the change rows: a small local table, so DuckDB builds the hash table on it and pushes its keys into the remote scan
+statement ok
+CREATE TEMP TABLE s AS SELECT * FROM (VALUES ('U', 'retail', 'eu', 1::BIGINT, 5.50::DECIMAL(38,2)),
+  ('U', 'corp', 'eu', 1, 1.00)) v(op, segment, region, n, total);
+
+statement ok
+CREATE TEMP TABLE m AS SELECT * FROM (VALUES ('D', 'corp', 'us', 1::BIGINT, 7.25::DECIMAL(38,2)),
+  ('U', 'retail', 'eu', 1, 5.50), ('U', 'corp', 'eu', 1, 1.00)) v(op, segment, region, n, total);
+
+statement ok
+SELECT fabricator_exec('db', 'DELETE FROM dbo.crj_t; INSERT INTO dbo.crj_t VALUES (N''retail'', N''eu'', 2, 6.50),
+  (N''corp'', N''us'', 1, 7.25), (N''retail'', N''us'', 3, 1.00), (N''gov'', N''eu'', 4, 2.00);');
+
+# --- 0. the precondition: the join filter reaches the remote scan (without it nothing here tests the defect) ---------
+
+query II
+EXPLAIN ANALYZE SELECT t.rowid, t.n FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment AND t.region = s.region;
+----
+analyzed_plan	<REGEX>:.*FABRICATOR_SCAN.*Dynamic Filters.*segment IN.*
+
+# --- 1. reads: the rowid first in the join's payload ------------------------------------------------------------------
+
+query II
+SELECT t.rowid, t.n FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment AND t.region = s.region;
+----
+{'segment': retail, 'region': eu}	2
+
+query I
+SELECT t.rowid FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment AND t.region = s.region;
+----
+{'segment': retail, 'region': eu}
+
+# a join on one key column: three rows of the table match
+query I rowsort
+SELECT t.rowid FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment;
+----
+{'segment': corp, 'region': us}
+{'segment': retail, 'region': eu}
+{'segment': retail, 'region': us}
+
+# the forms that were right before: a key column beside the rowid, and no rowid
+query II
+SELECT t.rowid, t.segment FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment AND t.region = s.region;
+----
+{'segment': retail, 'region': eu}	retail
+
+query I
+SELECT t.n FROM db.dbo.crj_t t JOIN s ON t.segment = s.segment AND t.region = s.region;
+----
+2
+
+# --- 2. UPDATE ... FROM -----------------------------------------------------------------------------------------------
+
+query I
+UPDATE db.dbo.crj_t t SET n = s.n, total = s.total FROM s WHERE t.segment = s.segment AND t.region = s.region;
+----
+1
+
+query IIII
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n, total FROM dbo.crj_t ORDER BY segment, region');
+----
+corp	us	1	7.25
+gov	eu	4	2.00
+retail	eu	1	5.50
+retail	us	3	1.00
+
+# --- 3. DELETE ... USING ----------------------------------------------------------------------------------------------
+
+query I
+DELETE FROM db.dbo.crj_t t USING s WHERE t.segment = s.segment AND t.region = s.region;
+----
+1
+
+query IIII
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n, total FROM dbo.crj_t ORDER BY segment, region');
+----
+corp	us	1	7.25
+gov	eu	4	2.00
+retail	us	3	1.00
+
+# --- 4. MERGE INTO with every action kind, autocommit -----------------------------------------------------------------
+
+statement ok
+SELECT fabricator_exec('db', 'DELETE FROM dbo.crj_t; INSERT INTO dbo.crj_t VALUES (N''retail'', N''eu'', 2, 6.50),
+  (N''corp'', N''us'', 1, 7.25), (N''retail'', N''us'', 3, 1.00), (N''gov'', N''eu'', 4, 2.00);');
+
+query I
+MERGE INTO db.dbo.crj_t t USING m ON t.segment = m.segment AND t.region = m.region
+  WHEN MATCHED AND m.op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = m.n, total = m.total
+  WHEN NOT MATCHED AND m.op = 'U' THEN INSERT VALUES (m.segment, m.region, m.n, m.total);
+----
+3
+
+query IIII
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n, total FROM dbo.crj_t ORDER BY segment, region');
+----
+corp	eu	1	1.00
+gov	eu	4	2.00
+retail	eu	1	5.50
+retail	us	3	1.00
+
+# --- 5. MERGE INTO in an explicit transaction, beside an UPDATE of another table (the IVM commit shape) --------------
+
+statement ok
+SELECT fabricator_exec('db', 'DELETE FROM dbo.crj_t; INSERT INTO dbo.crj_t VALUES (N''retail'', N''eu'', 2, 6.50),
+  (N''corp'', N''us'', 1, 7.25), (N''retail'', N''us'', 3, 1.00), (N''gov'', N''eu'', 4, 2.00);
+  DELETE FROM dbo.crj_s; INSERT INTO dbo.crj_s VALUES (1, 0);');
+
+statement ok
+BEGIN
+
+query I
+MERGE INTO db.dbo.crj_t t USING (SELECT * FROM m WHERE op IN ('U', 'D')) m ON t.segment = m.segment AND t.region = m.region
+  WHEN MATCHED AND m.op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = m.n, total = m.total
+  WHEN NOT MATCHED AND m.op = 'U' THEN INSERT VALUES (m.segment, m.region, m.n, m.total);
+----
+3
+
+query I
+UPDATE db.dbo.crj_s SET v = 7 WHERE k = 1 AND v = 0;
+----
+1
+
+statement ok
+COMMIT
+
+query IIII
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n, total FROM dbo.crj_t ORDER BY segment, region');
+----
+corp	eu	1	1.00
+gov	eu	4	2.00
+retail	eu	1	5.50
+retail	us	3	1.00
+
+query II
+SELECT * FROM fabricator_query('db', 'SELECT k, v FROM dbo.crj_s');
+----
+1	7
+
+# --- 6. RETURNING through the same join (the DELETE's result chunk carries the rowid STRUCT after the table's columns)
+
+query III rowsort
+UPDATE db.dbo.crj_t t SET n = t.n + 10 FROM s WHERE t.segment = s.segment RETURNING segment, region, n;
+----
+corp	eu	11
+retail	eu	11
+retail	us	13
+
+query IIII rowsort
+DELETE FROM db.dbo.crj_t t USING s WHERE t.segment = s.segment AND t.region = s.region RETURNING *;
+----
+corp	eu	11	1.00
+retail	eu	11	5.50
+
+query IIII
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n, total FROM dbo.crj_t ORDER BY segment, region');
+----
+gov	eu	4	2.00
+retail	us	13	1.00
+
+# --- 7. no join filter at all: every row of the target matches --------------------------------------------------------
+
+statement ok
+SELECT fabricator_exec('db', 'DELETE FROM dbo.crj_t; INSERT INTO dbo.crj_t VALUES (N''retail'', N''eu'', 2, 6.50),
+  (N''corp'', N''us'', 1, 7.25);');
+
+statement ok
+CREATE TEMP TABLE every_row AS SELECT * FROM (VALUES ('retail', 'eu', 10::BIGINT), ('corp', 'us', 20)) v(segment, region, n);
+
+statement ok
+SET disabled_optimizers = 'join_filter_pushdown';
+
+query II
+EXPLAIN ANALYZE SELECT t.rowid FROM db.dbo.crj_t t JOIN every_row e ON t.segment = e.segment AND t.region = e.region;
+----
+analyzed_plan	<!REGEX>:.*Dynamic Filters.*
+
+query I rowsort
+SELECT t.rowid FROM db.dbo.crj_t t JOIN every_row e ON t.segment = e.segment AND t.region = e.region;
+----
+{'segment': corp, 'region': us}
+{'segment': retail, 'region': eu}
+
+query I
+UPDATE db.dbo.crj_t t SET n = e.n FROM every_row e WHERE t.segment = e.segment AND t.region = e.region;
+----
+2
+
+query III
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n FROM dbo.crj_t ORDER BY segment, region');
+----
+corp	us	20
+retail	eu	10
+
+# one of two rows matches: the join slices its probe rows, which was right before the fix too
+query I
+DELETE FROM db.dbo.crj_t t USING (SELECT * FROM every_row WHERE segment = 'corp') e
+  WHERE t.segment = e.segment AND t.region = e.region;
+----
+1
+
+query III
+SELECT * FROM fabricator_query('db', 'SELECT segment, region, n FROM dbo.crj_t ORDER BY segment, region');
+----
+retail	eu	10
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+SELECT fabricator_exec('db', 'DROP TABLE IF EXISTS dbo.crj_t; DROP TABLE IF EXISTS dbo.crj_s;', refresh_cache := true);

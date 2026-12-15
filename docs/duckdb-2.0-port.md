@@ -583,3 +583,37 @@
     - ⚠ OPEN AND THE USER'S TO ANSWER: **how long 1.5 keeps shipping.** It changes only how much is
       backported, not the structure above.
 
+
+## Found after the port
+
+### A vector carries its own row count (found 2026-12-15, released up to 0.2.20)
+
+On 2.0 a `Vector` has its own size beside the chunk's count (`Vector::size()`, set by `FlatVector::SetSize`,
+`Vector::Append`, `Reference`; reset to 0 by the vector cache before an operator writes). `DataChunk::SetCardinality`
+is deprecated and sets the CHUNK count only. It compiles silently and mostly works, which is why the port missed it.
+
+What broke: the scan builds a compound-key rowid as a STRUCT whose children `Reference` the key columns. That sizes
+the children, not the STRUCT, which stayed at 0. A hash join whose probe payload began with that rowid then returned
+NO rows whenever every probe row of a chunk matched. A join filter pushed into the remote scan makes that the rule
+(the server returns only matching rows), and an UPDATE that touches every row of the target meets it without one.
+The rowid begins the payload unless a key column of the target is read too, which is the shape of every
+`UPDATE ... FROM`, `DELETE ... USING` and `MERGE INTO`: on a SQL Server table with a compound primary key they changed
+nothing, without an error, and `SELECT t.rowid ... JOIN` returned nothing. Measured on 0.2.20; the 1.5 line (0.0.16,
+DuckDB 1.5.6) answers right. Found by the IVM work (the `ivm` branch, its doc 09 §8.2).
+
+Fix: size the STRUCT buffer the way DuckDB's own `struct_pack` does, `out.BufferMutable().SetVectorSizeOnly(count)`
+(the children reference result vectors that need not be flat, so propagating a size into them could throw). Same
+line for the rowid STRUCT in the DML RETURNING chunk, which never begins a payload. Gate
+`test/verify_compound_rowid_join_mssql.test` (service): reads, UPDATE ... FROM, DELETE ... USING, MERGE INTO
+(autocommit and inside BEGIN), RETURNING, and the case without a join filter.
+
+What is NOT established, so do not build on it: the DuckDB line that takes the count from the vector. A BIGINT
+output vector left at size 0 (`fabricator_wait`, which writes with `GetDataMutable` + `SetCardinality`) on the probe
+side of the same kind of join, every row matching, gave the right rows (measured), so "an unsized vector loses rows"
+is not the rule; an unsized STRUCT was. ⚠ A first probe of `fabricator_wait` seemed to show the same defect: it had
+passed the arguments in the wrong order (`fabricator_wait(rows, millis)`) and joined an empty result.
+
+⚠ For new code: when building a vector by hand (`Reference` into children, `SetVectorType`, `GetDataMutable` writes),
+give it its size. `DataChunk::SetChildCardinality` does that for a chunk but is not `DUCKDB_API`, so a loadable
+extension cannot link it against a stock DuckDB on Linux or macOS; use the inline `FlatVector::SetSize` or
+`BufferMutable().SetVectorSizeOnly`.

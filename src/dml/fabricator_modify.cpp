@@ -180,6 +180,9 @@ static SourceResultType EmitCount(ClientContext &context, const FabricatorModify
 						for (idx_t k = 0; k < keys.size(); k++) {
 							entries[k].Reference(rows.data[keys[k]]);
 						}
+						// the STRUCT carries its own row count in DuckDB 2.0; referencing the children does not set it
+						// (see BuildRowId in arrow_ingest.cpp)
+						out.BufferMutable().SetVectorSizeOnly(rows.size());
 						filled = true;
 					}
 				}

@@ -2727,6 +2727,13 @@ static void BuildRowId(const vector<idx_t> &sources, DataChunk &all_columns, Vec
 	for (idx_t i = 0; i < sources.size(); i++) {
 		entries[i].Reference(all_columns.data[sources[i]]);
 	}
+	// DuckDB 2.0: a vector carries its own row count. Referencing the children does not size the STRUCT itself, which
+	// stayed 0, and a hash join whose probe payload began with this rowid then returned NO rows whenever every probe row
+	// of a chunk matched — which a pushed join filter makes the rule. So a compound-key UPDATE ... FROM, DELETE ... USING
+	// or MERGE INTO changed nothing and a SELECT of the rowid through the join returned nothing (measured on 0.2.20).
+	// Sized like DuckDB's own struct_pack: the struct buffer only, since the children reference result vectors that
+	// need not be flat.
+	out.BufferMutable().SetVectorSizeOnly(count);
 }
 
 // The provider's stream carries a different type than the plan was bound with. It happens when the table was
