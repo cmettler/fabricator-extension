@@ -1,0 +1,624 @@
+# name: test/verify_ivm_delta_commit.test
+# description: EXPERIMENT (docs/ivm/09-table-function.md §2): the commit protocol of ivm_delta with target :=. The
+#              function reads the committed run from the target's marker; the caller merges and moves the marker with
+#              a compare-and-set in one transaction. Two targets: a Delta table (the marker is Delta's application
+#              transaction, compared at COMMIT) and a DuckDB table (the marker is a row of a marker table, compared by
+#              UPDATE ... WHERE run = base plus a check). For each: first run, incremental run, a rolled-back merge,
+#              two runs computed from the same committed run (only the first commits), a run without change.
+#              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
+# group: [fabricator]
+
+require fabricator
+
+require json
+
+require parquet
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/lake' AS lake (TYPE fabricator, PROVIDER 'delta', change_data_feed true);
+
+statement ok
+CREATE TABLE lake.main.customers AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'retail')) v(cust, segment);
+
+statement ok
+CREATE TABLE lake.main.orders AS SELECT * FROM (VALUES
+  (10, 1, 'eu', 5.50::DECIMAL(18,2)), (11, 2, 'us', 7.25::DECIMAL(18,2)), (12, 3, 'eu', 1.00::DECIMAL(18,2)))
+  v(id, cust, region, amount);
+
+# the view recomputed by DuckDB at the source versions in the variables vo and vc
+statement ok
+SET VARIABLE vo = 0;
+
+statement ok
+SET VARIABLE vc = 0;
+
+statement ok
+CREATE MACRO truth() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM lake.main.orders AT (VERSION => getvariable('vo'))) o
+  JOIN (SELECT * FROM lake.main.customers AT (VERSION => getvariable('vc'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+# ==== A. a Delta target: the marker is Delta's application transaction 'fabricator.ivm' ====
+
+statement ok
+CREATE TABLE lake.main.mv (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+CREATE MACRO sales_lake() AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_lake', target := 'lake.main.mv');
+
+# ---- A1. first run: no marker yet, so 'R', base NULL; the marker describes how to write it ----
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+query TTTT
+SELECT _ivm_op, _ivm_base IS NULL, json_extract_string(_ivm_cursor, '$.marker.kind'),
+       json_extract_string(_ivm_cursor, '$.marker.app_id')
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	true	delta_txn	fabricator.ivm
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM lake.main.mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO lake.main.mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+# expected := NULL means: the table records nothing for this producer yet
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+COMMIT;
+
+query I
+SELECT version = getvariable('new') FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm');
+----
+true
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM lake.main.mv));
+----
+0	0
+
+# ---- A2. changes; the next run reads its base from the marker (no committed_run passed) ----
+
+statement ok
+INSERT INTO lake.main.orders VALUES (13, 1, 'us', 2.00);
+
+statement ok
+UPDATE lake.main.customers SET segment = 'corp' WHERE cust = 3;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+query TI
+SELECT _ivm_op, _ivm_base = getvariable('new') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	true
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO lake.main.mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM lake.main.mv));
+----
+0	0
+
+# ---- A3. a rolled-back merge leaves the marker where it was; the next run carries both changes ----
+
+statement ok
+UPDATE lake.main.orders SET amount = 9.00 WHERE id = 13;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+statement ok
+SET VARIABLE committed = getvariable('new');
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO lake.main.mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT version = getvariable('committed') FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm');
+----
+true
+
+statement ok
+INSERT INTO lake.main.orders VALUES (14, 2, 'eu', 3.00);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+U	corp	eu	2	4.00
+U	retail	us	1	9.00
+
+query I
+SELECT _ivm_base = getvariable('committed') FROM d WHERE _ivm_op = 'C';
+----
+true
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO lake.main.mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM lake.main.mv));
+----
+0	0
+
+# ---- A4. two runs computed from the same committed run: the first commits, the second fails its compare-and-set
+# at COMMIT and changes nothing; the next run starts from the first ----
+
+statement ok
+DELETE FROM lake.main.orders WHERE id = 10;
+
+statement ok con1
+CREATE TEMP TABLE d1 AS SELECT * FROM sales_lake();
+
+statement ok
+INSERT INTO lake.main.orders VALUES (15, 1, 'eu', 4.00);
+
+statement ok con2
+CREATE TEMP TABLE d2 AS SELECT * FROM sales_lake();
+
+# both are based on the same committed run
+query I con2
+SELECT _ivm_base = (SELECT version FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm')) FROM d2 WHERE _ivm_op = 'C';
+----
+true
+
+statement ok con1
+SET VARIABLE new = (SELECT _ivm_run FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+SET VARIABLE base = (SELECT _ivm_base FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+MERGE INTO lake.main.mv t USING (SELECT * FROM d1 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con1
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok con1
+COMMIT;
+
+statement ok con2
+SET VARIABLE new = (SELECT _ivm_run FROM d2 WHERE _ivm_op = 'C');
+
+statement ok con2
+SET VARIABLE base = (SELECT _ivm_base FROM d2 WHERE _ivm_op = 'C');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+MERGE INTO lake.main.mv t USING (SELECT * FROM d2 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con2
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement error con2
+COMMIT;
+----
+transaction version conflict
+
+# the target holds the first run's view
+statement ok con1
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d1 WHERE _ivm_op = 'C');
+
+query II con1
+SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM lake.main.mv));
+----
+0	0
+
+query I con1
+SELECT version = (SELECT _ivm_run FROM d1 WHERE _ivm_op = 'C') FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm');
+----
+true
+
+# the next run starts from the first run and brings the change only the second had seen
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+U	retail	eu	1	4.00
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO lake.main.mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM lake.main.mv));
+----
+0	0
+
+# ---- A5. a run without change: only the marker row; committing the marker alone writes a Delta version that
+# carries no data change ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
+
+query T
+SELECT _ivm_op FROM d;
+----
+C
+
+statement ok
+SET VARIABLE mvversion = (SELECT max(version) FROM lake.delta.snapshots('main.mv'));
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op = 'C');
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op = 'C');
+
+statement ok
+BEGIN;
+
+statement ok
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT max(version) FROM lake.delta.snapshots('main.mv')) - getvariable('mvversion'),
+       (SELECT version FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm')) = (SELECT _ivm_run FROM d);
+----
+1	true
+
+# ==== B. a DuckDB table: the marker is a row of a marker table in the target's catalog ====
+
+statement ok
+CREATE TABLE mvn (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+CREATE MACRO sales_native() AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_native', target := 'memory.main.mvn');
+
+# no marker table yet: the refusal says how to create it
+statement error
+SELECT * FROM sales_native();
+----
+CREATE TABLE "memory"."main"."ivm_state" (target VARCHAR PRIMARY KEY, run BIGINT NOT NULL)
+
+statement ok
+CREATE TABLE ivm_state (target VARCHAR PRIMARY KEY, run BIGINT NOT NULL);
+
+# ---- B1. first run: insert the marker row; the check fails the transaction if the row does not hold the new run ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_native();
+
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.marker.kind'), json_extract_string(_ivm_cursor, '$.marker.target')
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	table	memory.main.mvn
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mvn WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mvn t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+INSERT INTO ivm_state SELECT 'memory.main.mvn', getvariable('new') WHERE getvariable('base') IS NULL;
+
+statement ok
+UPDATE ivm_state SET run = getvariable('new') WHERE target = 'memory.main.mvn' AND run = getvariable('base');
+
+statement ok
+SELECT CASE WHEN (SELECT run FROM ivm_state WHERE target = 'memory.main.mvn') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mvn EXCEPT ALL SELECT * FROM lake.main.mv)),
+       (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FROM mvn));
+----
+0	0
+
+# ---- B2. two runs from the same committed run: the first commits; the second's UPDATE finds no row with its base,
+# the check fails, the transaction rolls back ----
+
+statement ok
+UPDATE lake.main.orders SET amount = 8.00 WHERE id = 12;
+
+statement ok con1
+CREATE TEMP TABLE e1 AS SELECT * FROM sales_native();
+
+statement ok con2
+CREATE TEMP TABLE e2 AS SELECT * FROM sales_native();
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+MERGE INTO mvn t USING (SELECT * FROM e1 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con1
+UPDATE ivm_state SET run = (SELECT _ivm_run FROM e1 WHERE _ivm_op = 'C')
+  WHERE target = 'memory.main.mvn' AND run = (SELECT _ivm_base FROM e1 WHERE _ivm_op = 'C');
+
+statement ok con1
+SELECT CASE WHEN (SELECT run FROM ivm_state WHERE target = 'memory.main.mvn') IS DISTINCT FROM (SELECT _ivm_run FROM e1 WHERE _ivm_op = 'C')
+            THEN error('ivm: the committed run moved') END;
+
+statement ok con1
+COMMIT;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+MERGE INTO mvn t USING (SELECT * FROM e2 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con2
+UPDATE ivm_state SET run = (SELECT _ivm_run FROM e2 WHERE _ivm_op = 'C')
+  WHERE target = 'memory.main.mvn' AND run = (SELECT _ivm_base FROM e2 WHERE _ivm_op = 'C');
+
+statement error con2
+SELECT CASE WHEN (SELECT run FROM ivm_state WHERE target = 'memory.main.mvn') IS DISTINCT FROM (SELECT _ivm_run FROM e2 WHERE _ivm_op = 'C')
+            THEN error('ivm: the committed run moved') END;
+----
+ivm: the committed run moved
+
+statement ok con2
+ROLLBACK;
+
+query I con1
+SELECT run = (SELECT _ivm_run FROM e1 WHERE _ivm_op = 'C') FROM ivm_state;
+----
+true
+
+# ---- B3. a second first run (base NULL while a marker row exists) violates the primary key ----
+
+statement ok
+BEGIN;
+
+statement error
+INSERT INTO ivm_state VALUES ('memory.main.mvn', 1);
+----
+Duplicate key
+
+statement ok
+ROLLBACK;
+
+# ---- B4. a marker row that another transaction has updated but not committed: the second update conflicts ----
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE ivm_state SET run = run + 1 WHERE target = 'memory.main.mvn';
+
+statement ok con2
+BEGIN;
+
+statement error con2
+UPDATE ivm_state SET run = run + 2 WHERE target = 'memory.main.mvn';
+----
+Conflict
+
+statement ok con2
+ROLLBACK;
+
+statement ok con1
+ROLLBACK;
+
+# ==== C. refusals ====
+
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', committed_run := 1, target := 'lake.main.mv');
+----
+pass committed_run or target, not both
+
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', marker := 'memory.main.ivm_state');
+----
+marker := needs target :=
+
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', target := 'memory.main.mvn',
+  marker := 'lake.main.ivm_state');
+----
+must be in the target's catalog
+
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', target := 'memory.main.nosuchtable');
+----
+nosuchtable

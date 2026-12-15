@@ -224,7 +224,73 @@ PolyBase Delta suites would be the ones to run before shipping). The default pay
 | # | step | status |
 |---|---|---|
 | 1 | in-process run: `Fabricator.Ivm` loads dbsp-net in the bridge (DatabaseDecimal check), `ivm_delta` over Delta with change data feed into a native DuckDB target, checked against time travel | **built** (§6) |
-| 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | |
+| 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **Delta and DuckDB targets built** (§8); SQL Server target **blocked** by a fabricator defect (§8.2) |
 | 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | |
 | 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | |
 | 5 | dbt materialization with a chain of two models | |
+
+## 8. Step 2 as built (2026-12-15): the marker read by the function
+
+`target := 'cat.schema.table'` (instead of `committed_run`) makes the function read the committed run itself, at
+EXECUTION (committed state; never at bind). `IvmMarker` picks the kind:
+
+- a Delta target of the fabricator provider: Delta's application transaction under app id `fabricator.ivm`
+  (`get_transaction_version` answers `version` NULL when nothing is recorded);
+- any other target: the row `target = 'cat.schema.table'` of a marker table in the target's catalog, by default
+  `<cat>.<schema>.ivm_state`, or `marker := 'cat.schema.table'` (refused outside the target's catalog: one DuckDB
+  transaction writes one attached catalog). A missing marker table is refused at execution with the CREATE to run.
+
+The result gains `_ivm_base` (the run it was computed from = the compare-and-set's expected value), and
+`_ivm_cursor.marker` says how to write it (`kind`, `target`, `table`, `app_id`). The caller's commit, MEASURED in
+`test/verify_ivm_delta_commit.test` (gated FABRICATOR_IVM, **173 assertions**, two mutants caught: a marker ignored,
+a marker row looked up under the wrong key):
+
+```sql
+-- Delta target: compared at COMMIT; expected := NULL means "nothing recorded yet"
+SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
+-- marker table: insert on the first run, otherwise move it from base, then check
+INSERT INTO ivm_state SELECT 'memory.main.mvn', getvariable('new') WHERE getvariable('base') IS NULL;
+UPDATE ivm_state SET run = getvariable('new') WHERE target = 'memory.main.mvn' AND run = getvariable('base');
+SELECT CASE WHEN (SELECT run FROM ivm_state WHERE target = 'memory.main.mvn') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+```
+
+MEASURED for both kinds: a rolled-back merge leaves the marker and the next run carries its changes too; of two
+runs computed from the same committed run only the first commits (Delta: "transaction version conflict" at
+COMMIT; table: the check fails and the caller rolls back), and the next run brings what only the loser had seen.
+DuckDB refuses a second concurrent update of the same marker row at once ("Conflict"), and a second first run
+violates the primary key. ⚠ A Delta run without change commits a Delta version that carries only the `txn` action
+(one empty version per refresh on the target).
+
+Neither the run id nor the base can be a subquery argument (`set_transaction_version` refuses one like
+`ivm_delta` does): read them into variables first.
+
+### 8.1 Not built
+
+The extended property as a SQL Server marker (§2: transactional, but Sch-M on the target until commit); a helper
+that writes the marker for the caller (DuckDB has no dynamic DML, so a dbt macro will do it, step 5).
+
+### 8.2 Found: UPDATE / DELETE / MERGE on a SQL Server table with a COMPOUND primary key change nothing
+
+MEASURED 2026-12-15 on the released v0.2.20 payload (`build/release-v2`), docker SQL Server 2025. A table with
+`PRIMARY KEY (segment, region)`: `UPDATE db.dbo.t SET ... FROM s WHERE t.segment = s.segment AND t.region =
+s.region` with a two-row DuckDB temp table `s` changes NOTHING and reports no error; `DELETE ... USING` and
+`MERGE INTO` (single or several actions) behave the same; a MERGE INTO still inserts its NOT MATCHED rows.
+`EXPLAIN ANALYZE`: the target scan returns the matching row (`rows=1`, with the dynamic join filter pushed into it),
+the hash join above it emits 0 rows, so the DML operator receives nothing (`rowid DML complete rows=0`).
+`SET disabled_optimizers = 'join_filter_pushdown'` makes the same UPDATE correct, and a single-column primary key
+is not affected.
+
+**Cause (found the same day; it is a READ defect too).** On the DuckDB 2.0 line a vector carries its own row count.
+The scan builds a compound rowid as a STRUCT whose children reference the key columns, and never set the STRUCT's
+own count, which stayed 0. On the join-filter path the hash join evidently takes the count of its probe payload from
+the first payload column (inferred from which select lists fail; the DuckDB line was not located), and with the rowid
+first that is 0: no rows. So `SELECT t.rowid, t.n FROM db.dbo.t JOIN s ...`
+returned nothing as well, while `SELECT t.rowid, t.segment ...` (a key column first in scan order) or a query without
+the rowid were right. A DML statement has the rowid first unless it also reads a key column of the target. The 1.5 line (0.0.16, DuckDB 1.5.6) answers right.
+The first version of this section said a SELECT of `t.rowid` through the join was correct: that probe had selected
+the key columns beside it. Fix (one line in `BuildRowId`, sizing the struct as DuckDB's own `struct_pack` does) and
+the gate `test/verify_compound_rowid_join_mssql.test` (113; fails on 0.2.20 at the read and, on its own, at the
+UPDATE) are built on the release line, not merged yet. The SQL Server part of step 2
+(`test/verify_ivm_delta_mssql.test`, written) waits for it.
+

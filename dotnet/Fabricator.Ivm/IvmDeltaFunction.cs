@@ -19,8 +19,10 @@ namespace Fabricator.Ivm;
 
 /// <summary>
 /// <c>ivm_delta(sql, sources := {alias: 'cat.schema.table', ...}, key := 'a,b', state := 'dir',
-/// committed_run := n)</c>: keeps a dbsp-net materialized view of <c>sql</c> (dbsp-net's SQL dialect) over the
-/// given DuckDB tables and returns its change since run <c>committed_run</c>, one row per changed key.
+/// committed_run := n | target := 'cat.schema.table' [, marker := 'cat.schema.table'])</c>: keeps a dbsp-net
+/// materialized view of <c>sql</c> (dbsp-net's SQL dialect) over the given DuckDB tables and returns its change
+/// since the committed run, one row per changed key. The committed run is given (<c>committed_run</c>) or read
+/// from the target's marker (<c>target</c>, see <see cref="IvmMarker"/>).
 /// </summary>
 /// <remarks>
 /// <para><b>The caller owns the commit.</b> The function cannot see whether the caller's MERGE commits, so it never
@@ -31,7 +33,8 @@ namespace Fabricator.Ivm;
 /// <para><b>Rows.</b> <c>_ivm_op</c> 'U' = the key's whole new row (insert or update), 'D' = the key is gone (the
 /// row carries its last values). One marker row closes the result: 'C' = apply the rows, 'R' = replace the target
 /// with the rows (no committed state matched, so the result is the whole view). Its <c>_ivm_run</c> is the run to
-/// store, its <c>_ivm_cursor</c> the source versions the view is at. Re-applying a result is harmless: every row
+/// store, <c>_ivm_base</c> the committed run it was computed from (the compare-and-set's expected value), its
+/// <c>_ivm_cursor</c> the source versions the view is at and, with <c>target</c>, how to write the marker. Re-applying a result is harmless: every row
 /// states its key's whole row.</para>
 /// </remarks>
 internal sealed class IvmDeltaFunction : ITableFunction
@@ -48,6 +51,8 @@ internal sealed class IvmDeltaFunction : ITableFunction
         Params.Named("key", StringType.Default),
         Params.Named("state", StringType.Default),
         Params.Named("committed_run", Int64Type.Default),
+        Params.Named("target", StringType.Default),
+        Params.Named("marker", StringType.Default),
     }, metadata: null);
 
     public ITableFunctionBinding Bind(RecordBatch args)
@@ -70,6 +75,21 @@ internal sealed class IvmDeltaFunction : ITableFunction
 
         var committedArray = (Int64Array)args.Column(4);
         long? committed = committedArray.IsNull(0) ? null : committedArray.GetValue(0);
+        var target = ReadString(args, 5, "target");
+        var markerTable = ReadString(args, 6, "marker");
+        if (target is not null && committed is not null)
+        {
+            throw new ArgumentException(
+                $"{FunctionName}: pass committed_run or target, not both: with target the committed run is read "
+                + "from the target's marker.");
+        }
+
+        if (markerTable is not null && target is null)
+        {
+            throw new ArgumentException($"{FunctionName}: marker := needs target :=.");
+        }
+
+        var marker = target is null ? null : IvmMarker.Resolve(target, markerTable);
 
         var sources = sourceNames.Select(p => IvmSource.Resolve(p.Alias, p.Table)).ToList();
         var statements = Statements(sql, sources);
@@ -95,11 +115,12 @@ internal sealed class IvmDeltaFunction : ITableFunction
             .Select(f => new Field(f.Name, f.DataType, nullable: true))
             .Append(new Field("_ivm_op", StringType.Default, nullable: false))
             .Append(new Field("_ivm_run", Int64Type.Default, nullable: false))
+            .Append(new Field("_ivm_base", Int64Type.Default, nullable: true))
             .Append(new Field("_ivm_cursor", StringType.Default, nullable: true));
         var outputSchema = new Schema(fields, metadata: null);
 
         var definition = Fingerprint(sql, key, sources);
-        return new IvmDeltaBinding(statements, sources, keyIndexes, state, committed, definition, outputSchema);
+        return new IvmDeltaBinding(statements, sources, keyIndexes, state, committed, marker, definition, outputSchema);
     }
 
     internal static CompiledProgram Compile(IReadOnlyList<string> statements)
@@ -215,16 +236,18 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
     private readonly int[] _keyIndexes;
     private readonly string _state;
     private readonly long? _committed;
+    private readonly IvmMarker? _marker;
     private readonly string _definition;
 
     internal IvmDeltaBinding(IReadOnlyList<string> statements, IReadOnlyList<IvmSource> sources, int[] keyIndexes,
-                             string state, long? committed, string definition, Schema outputSchema)
+                             string state, long? committed, IvmMarker? marker, string definition, Schema outputSchema)
     {
         _statements = statements;
         _sources = sources;
         _keyIndexes = keyIndexes;
         _state = state;
         _committed = committed;
+        _marker = marker;
         _definition = definition;
         OutputSchema = outputSchema;
     }
@@ -264,10 +287,13 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
     {
         var program = IvmDeltaFunction.Compile(_statements);
 
+        // The committed run: given, or read from the target's marker NOW (committed state), never at bind.
+        var committedRun = _marker is null ? _committed : _marker.ReadCommitted();
+
         // Restore the committed run's state, or start from nothing (reset).
         Dictionary<string, long>? restored = null;
         string? resetReason = null;
-        if (_committed is not long committed)
+        if (committedRun is not long committed)
         {
             resetReason = "no committed run";
         }
@@ -314,14 +340,15 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                 if (!restored.TryGetValue(source.Alias, out var from))
                 {
                     throw new InvalidDataException(
-                        $"run {_committed}: no cursor for source '{source.Alias}' in the snapshot.");
+                        $"run {committedRun}: no cursor for source '{source.Alias}' in the snapshot.");
                 }
 
                 if (to < from)
                 {
                     throw new InvalidOperationException(
                         $"{IvmDeltaFunction.FunctionName}: source '{source.Alias}' = '{source.Given}' is at version "
-                        + $"{to}, the state of run {_committed} at {from}. Rebuild with committed_run := NULL.");
+                        + $"{to}, the state of run {committedRun} at {from}. Rebuild from nothing "
+                        + "(committed_run := NULL, or reset the target's marker).");
                 }
 
                 chunks = to == from ? System.Array.Empty<SourceChunk>() : source.ReadChanges(from, to);
@@ -346,7 +373,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
         // The new run's snapshot is written before any row is handed over: by the time a caller can store the new
         // run id with its target, the state it names exists.
-        var run = NewRunId(_committed);
+        var run = NewRunId(committedRun);
         var runDir = RunDirectory(run);
         Directory.CreateDirectory(runDir);
         await Snapshot.WriteAsync(
@@ -355,31 +382,32 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
             {
                 ["definition"] = _definition,
                 ["cursors"] = JsonSerializer.Serialize(cursors),
-                ["base"] = _committed?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
+                ["base"] = committedRun?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
             },
             retainCount: 1, ct).ConfigureAwait(false);
-        DeleteOlderThan(_committed);
+        DeleteOlderThan(committedRun);
 
         var cursorJson = JsonSerializer.Serialize(new
         {
             run,
-            @base = _committed,
+            @base = committedRun,
             reset = resetReason,
+            marker = _marker?.Describe(),
             sources = _sources.ToDictionary(s => s.Alias, s => new { table = s.Given, version = cursors[s.Alias] }),
         });
         var marker = restored is null ? "R" : "C";
         var result = new List<RecordBatch>();
         if (output.Upserts.Length > 0)
         {
-            result.Add(WithRunColumns(output.Upserts, "U", run, null));
+            result.Add(WithRunColumns(output.Upserts, "U", run, committedRun, null));
         }
 
         if (output.Deletes.Length > 0)
         {
-            result.Add(WithRunColumns(output.Deletes, "D", run, null));
+            result.Add(WithRunColumns(output.Deletes, "D", run, committedRun, null));
         }
 
-        result.Add(WithRunColumns(output.Marker, marker, run, cursorJson));
+        result.Add(WithRunColumns(output.Marker, marker, run, committedRun, cursorJson));
         return result;
     }
 
@@ -410,16 +438,26 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         ArrowExtensions.ToArrowChanges(schema, rows.Select(r => new KeyValuePair<StructuralRow, Z64>(r, Z64.One)))
             .Inserts;
 
-    private RecordBatch WithRunColumns(RecordBatch rows, string op, long run, string? cursor)
+    private RecordBatch WithRunColumns(RecordBatch rows, string op, long run, long? @base, string? cursor)
     {
         var n = rows.Length;
         var ops = new StringArray.Builder();
         var runs = new Int64Array.Builder();
+        var bases = new Int64Array.Builder();
         var cursors = new StringArray.Builder();
         for (var i = 0; i < n; i++)
         {
             ops.Append(op);
             runs.Append(run);
+            if (@base is long b)
+            {
+                bases.Append(b);
+            }
+            else
+            {
+                bases.AppendNull();
+            }
+
             if (cursor is null)
             {
                 cursors.AppendNull();
@@ -444,6 +482,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
         columns.Add(ops.Build());
         columns.Add(runs.Build());
+        columns.Add(bases.Build());
         columns.Add(cursors.Build());
         return new RecordBatch(OutputSchema, columns, n);
     }
