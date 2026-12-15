@@ -224,7 +224,7 @@ PolyBase Delta suites would be the ones to run before shipping). The default pay
 | # | step | status |
 |---|---|---|
 | 1 | in-process run: `Fabricator.Ivm` loads dbsp-net in the bridge (DatabaseDecimal check), `ivm_delta` over Delta with change data feed into a native DuckDB target, checked against time travel | **built** (§6) |
-| 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **Delta and DuckDB targets built** (§8); SQL Server target **blocked** by a fabricator defect (§8.2) |
+| 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **built** (§8): Delta, DuckDB and SQL Server targets; the SQL Server one needed a fabricator fix first (§8.2, §8.3) |
 | 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | |
 | 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | |
 | 5 | dbt materialization with a chain of two models | |
@@ -290,7 +290,21 @@ returned nothing as well, while `SELECT t.rowid, t.segment ...` (a key column fi
 the rowid were right. A DML statement has the rowid first unless it also reads a key column of the target. The 1.5 line (0.0.16, DuckDB 1.5.6) answers right.
 The first version of this section said a SELECT of `t.rowid` through the join was correct: that probe had selected
 the key columns beside it. Fix (one line in `BuildRowId`, sizing the struct as DuckDB's own `struct_pack` does) and
-the gate `test/verify_compound_rowid_join_mssql.test` (113; fails on 0.2.20 at the read and, on its own, at the
-UPDATE) are built on the release line, not merged yet. The SQL Server part of step 2
-(`test/verify_ivm_delta_mssql.test`, written) waits for it.
+the gate `test/verify_compound_rowid_join_mssql.test` (service, 132; fails on 0.2.20 at the read and, on its own,
+at the UPDATE) are on `v2.0-cyanoptera` as `fa2c5f0` (local, not released). It is wider than this case: without any
+join filter, an UPDATE ... FROM that matches EVERY row of a compound-key table changed nothing on 0.2.20 either
+(measured), because then too every probe row of the chunk matches. Record:
+`docs/duckdb-2.0-port.md` §Found after the port.
 
+### 8.3 The SQL Server target (on the fix)
+
+`test/verify_ivm_delta_mssql.test` (gated FABRICATOR_IVM + MSSQL_TESTDB_DSN, **101 assertions**): Delta sources, the
+view merged into a SQL Server table `db.dbo.ivm_mv` (primary key `(segment, region)`) and the run moved in the marker
+table `db.dbo.ivm_state` next to it, both in ONE DuckDB transaction (one pinned SQL Server connection). First run,
+incremental run (the base read from the server), a rolled-back merge (nothing on the server, marker unchanged), and
+two runs from the same committed run: the first commits; the second's marker UPDATE finds no row with its base, the
+check fails, its merge is rolled back on the server, and the target equals the truth (time travel on the sources).
+MEASURED on the fix, with the committed `Fabricator.Ivm` freshly built; on the 0.2.20 binary with the same payload it
+fails at line 189 (the first incremental merge changed nothing). Not measured: two such transactions OPEN at once on
+SQL Server (the second's marker UPDATE should wait for the first's row lock and then find no row; the suite runs them
+one after the other).

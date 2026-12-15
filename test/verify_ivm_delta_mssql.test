@@ -1,0 +1,328 @@
+# name: test/verify_ivm_delta_mssql.test
+# description: EXPERIMENT (docs/ivm/09-table-function.md §2): ivm_delta with a SQL Server target. Delta sources, the
+#              view merged into a SQL Server table through the fabricator catalog, the marker a row of a SQL Server
+#              marker table, both written in ONE DuckDB transaction (one pinned SQL Server connection). First run,
+#              incremental run, a rolled-back merge, and two runs from the same committed run (the second fails its
+#              compare-and-set and its merge is rolled back on the server).
+#              Needs the SQL Server rig (MSSQL_TESTDB_DSN), a payload published with `publish-managed.ps1 -IncludeIvm`
+#              and FABRICATOR_IVM=1. Re-runnable: the server tables are dropped first. Needs the compound-key rowid
+#              fix fa2c5f0: on 0.2.20 the first incremental merge into the compound-key target changed nothing
+#              (doc 09 §8.2).
+# group: [fabricator]
+
+require fabricator
+
+require json
+
+require parquet
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/lake' AS lake (TYPE fabricator, PROVIDER 'delta', change_data_feed true);
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
+
+statement ok
+SELECT fabricator_exec('db', 'DROP TABLE IF EXISTS dbo.ivm_mv; DROP TABLE IF EXISTS dbo.ivm_state;
+  CREATE TABLE dbo.ivm_mv (segment NVARCHAR(50) NOT NULL, region NVARCHAR(50) NOT NULL, n BIGINT, total DECIMAL(38,2),
+                           PRIMARY KEY (segment, region));
+  CREATE TABLE dbo.ivm_state (target NVARCHAR(400) NOT NULL PRIMARY KEY, run BIGINT NOT NULL);');
+
+statement ok
+SELECT fabricator_refresh_cache('db');
+
+statement ok
+CREATE TABLE lake.main.customers AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'retail')) v(cust, segment);
+
+statement ok
+CREATE TABLE lake.main.orders AS SELECT * FROM (VALUES
+  (10, 1, 'eu', 5.50::DECIMAL(18,2)), (11, 2, 'us', 7.25::DECIMAL(18,2)), (12, 3, 'eu', 1.00::DECIMAL(18,2)))
+  v(id, cust, region, amount);
+
+statement ok
+SET VARIABLE vo = 0;
+
+statement ok
+SET VARIABLE vc = 0;
+
+statement ok
+CREATE MACRO truth() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM lake.main.orders AT (VERSION => getvariable('vo'))) o
+  JOIN (SELECT * FROM lake.main.customers AT (VERSION => getvariable('vc'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+statement ok
+CREATE MACRO sales() AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/state', target := 'db.dbo.ivm_mv');
+
+# ---- 1. first run: 'R', the marker is the default table next to the target ----
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales();
+
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.marker.kind'), json_extract_string(_ivm_cursor, '$.marker.table')
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	table	"db"."dbo"."ivm_state"
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM db.dbo.ivm_mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO db.dbo.ivm_mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment = s.segment AND t.region = s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+INSERT INTO db.dbo.ivm_state SELECT 'db.dbo.ivm_mv', getvariable('new') WHERE getvariable('base') IS NULL;
+
+statement ok
+UPDATE db.dbo.ivm_state SET run = getvariable('new') WHERE target = 'db.dbo.ivm_mv' AND run = getvariable('base');
+
+statement ok
+SELECT CASE WHEN (SELECT run FROM db.dbo.ivm_state WHERE target = 'db.dbo.ivm_mv') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM db.dbo.ivm_mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM db.dbo.ivm_mv));
+----
+0	0
+
+# the marker row on the server holds the run (read with T-SQL, past DuckDB)
+query I
+SELECT run = getvariable('new') FROM fabricator_query('db', 'SELECT run FROM dbo.ivm_state WHERE target = N''db.dbo.ivm_mv''');
+----
+true
+
+# ---- 2. changes, the next run reads its base from the server ----
+
+statement ok
+INSERT INTO lake.main.orders VALUES (13, 1, 'us', 2.00);
+
+statement ok
+DELETE FROM lake.main.orders WHERE id = 11;
+
+statement ok
+UPDATE lake.main.customers SET segment = 'corp' WHERE cust = 3;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales();
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	corp	us	1	7.25
+U	corp	eu	1	1.00
+U	retail	eu	1	5.50
+U	retail	us	1	2.00
+
+query I
+SELECT _ivm_base = getvariable('new') FROM d WHERE _ivm_op = 'C';
+----
+true
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO db.dbo.ivm_mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment = s.segment AND t.region = s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE db.dbo.ivm_state SET run = getvariable('new') WHERE target = 'db.dbo.ivm_mv' AND run = getvariable('base');
+
+statement ok
+SELECT CASE WHEN (SELECT run FROM db.dbo.ivm_state WHERE target = 'db.dbo.ivm_mv') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM db.dbo.ivm_mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM db.dbo.ivm_mv));
+----
+0	0
+
+# ---- 3. a rolled-back merge changes nothing on the server, the marker stays ----
+
+statement ok
+UPDATE lake.main.orders SET amount = 9.00 WHERE id = 13;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales();
+
+statement ok
+SET VARIABLE committed = getvariable('new');
+
+statement ok
+SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO db.dbo.ivm_mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment = s.segment AND t.region = s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE db.dbo.ivm_state SET run = getvariable('new') WHERE target = 'db.dbo.ivm_mv' AND run = getvariable('base');
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT run = getvariable('committed') FROM fabricator_query('db', 'SELECT run FROM dbo.ivm_state WHERE target = N''db.dbo.ivm_mv''');
+----
+true
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM db.dbo.ivm_mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM db.dbo.ivm_mv));
+----
+0	0
+
+# ---- 4. two runs from the same committed run: the first commits; the second's marker update finds no row with its
+# base, the check fails, and its merge is rolled back on the server ----
+
+statement ok con1
+CREATE TEMP TABLE d1 AS SELECT * FROM sales();
+
+statement ok
+INSERT INTO lake.main.orders VALUES (14, 2, 'eu', 3.00);
+
+statement ok con2
+CREATE TEMP TABLE d2 AS SELECT * FROM sales();
+
+statement ok con1
+SET VARIABLE new = (SELECT _ivm_run FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+SET VARIABLE base = (SELECT _ivm_base FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+MERGE INTO db.dbo.ivm_mv t USING (SELECT * FROM d1 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment = s.segment AND t.region = s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con1
+UPDATE db.dbo.ivm_state SET run = getvariable('new') WHERE target = 'db.dbo.ivm_mv' AND run = getvariable('base');
+
+statement ok con1
+SELECT CASE WHEN (SELECT run FROM db.dbo.ivm_state WHERE target = 'db.dbo.ivm_mv') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+
+statement ok con1
+COMMIT;
+
+statement ok con2
+SET VARIABLE new = (SELECT _ivm_run FROM d2 WHERE _ivm_op = 'C');
+
+statement ok con2
+SET VARIABLE base = (SELECT _ivm_base FROM d2 WHERE _ivm_op = 'C');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+MERGE INTO db.dbo.ivm_mv t USING (SELECT * FROM d2 WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment = s.segment AND t.region = s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok con2
+UPDATE db.dbo.ivm_state SET run = getvariable('new') WHERE target = 'db.dbo.ivm_mv' AND run = getvariable('base');
+
+statement error con2
+SELECT CASE WHEN (SELECT run FROM db.dbo.ivm_state WHERE target = 'db.dbo.ivm_mv') IS DISTINCT FROM getvariable('new')
+            THEN error('ivm: the committed run moved') END;
+----
+ivm: the committed run moved
+
+statement ok con2
+ROLLBACK;
+
+statement ok con1
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d1 WHERE _ivm_op = 'C');
+
+statement ok con1
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d1 WHERE _ivm_op = 'C');
+
+query II con1
+SELECT (SELECT count(*) FROM (SELECT * FROM db.dbo.ivm_mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM db.dbo.ivm_mv));
+----
+0	0
+
+query I con1
+SELECT run = getvariable('new') FROM fabricator_query('db', 'SELECT run FROM dbo.ivm_state WHERE target = N''db.dbo.ivm_mv''');
+----
+true
+
+statement ok
+SELECT fabricator_exec('db', 'DROP TABLE IF EXISTS dbo.ivm_mv; DROP TABLE IF EXISTS dbo.ivm_state;');
