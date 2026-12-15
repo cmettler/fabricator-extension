@@ -1,0 +1,434 @@
+# name: test/verify_ivm_delta.test
+# description: EXPERIMENT (docs/ivm/09-table-function.md): ivm_delta keeps a dbsp-net view over Delta tables with
+#              change data feed and returns its change since the committed run. After each run the result is merged
+#              into a DuckDB table, which must then equal the view recomputed by DuckDB over the sources AT the
+#              versions the run reports, in both directions. Also: a run whose merge is rolled back is ignored, an
+#              older result applied again changes nothing, a missing snapshot or a changed definition resets, and
+#              older snapshots are deleted.
+#              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
+# group: [fabricator]
+
+require fabricator
+
+require json
+
+require parquet
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/lake' AS lake (TYPE fabricator, PROVIDER 'delta', change_data_feed true);
+
+statement ok
+CREATE TABLE lake.main.customers AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'retail')) v(cust, segment);
+
+statement ok
+CREATE TABLE lake.main.orders AS SELECT * FROM (VALUES
+  (10, 1, 'eu', 5.50::DECIMAL(18,2)), (11, 2, 'us', 7.25::DECIMAL(18,2)), (12, 3, 'eu', 1.00::DECIMAL(18,2)))
+  v(id, cust, region, amount);
+
+# the target and its committed run, kept by the caller
+statement ok
+CREATE TABLE mv (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+CREATE TABLE mv_state (run BIGINT);
+
+statement ok
+INSERT INTO mv_state VALUES (NULL);
+
+statement ok
+CREATE MACRO sales(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate', committed_run := committed);
+
+# the view recomputed by DuckDB at the source versions in the variables vo and vc (an AT clause takes no macro
+# parameter: the binder reads one as a column name)
+# (set first: the macro body is bound when it is created)
+statement ok
+SET VARIABLE vo = 0;
+
+statement ok
+SET VARIABLE vc = 0;
+
+statement ok
+CREATE MACRO truth() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM lake.main.orders AT (VERSION => getvariable('vo'))) o
+  JOIN (SELECT * FROM lake.main.customers AT (VERSION => getvariable('vc'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+# ---- 1. first run: no committed run, so 'R' (replace) and the whole view ----
+
+# (later runs pass the committed run through a variable: a table function argument cannot be a subquery)
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(NULL);
+
+query II
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+R	1
+U	2
+
+query T
+SELECT json_extract_string(_ivm_cursor, '$.reset') FROM d WHERE _ivm_op = 'R';
+----
+no committed run
+
+# every row of one result carries the same run id
+query I
+SELECT count(DISTINCT _ivm_run) FROM d;
+----
+1
+
+# apply: replace on 'R', merge the rows, store the run id, in one transaction
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM mv;
+----
+2
+
+# ---- 2. changes in both sources: an insert, an update, a delete, a customer moving segment ----
+
+statement ok
+INSERT INTO lake.main.orders VALUES (13, 1, 'us', 2.00);
+
+statement ok
+UPDATE lake.main.orders SET amount = 6.00 WHERE id = 10;
+
+statement ok
+DELETE FROM lake.main.orders WHERE id = 11;
+
+statement ok
+UPDATE lake.main.customers SET segment = 'corp' WHERE cust = 3;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	corp	us	1	7.25
+U	corp	eu	1	1.00
+U	retail	eu	1	6.00
+U	retail	us	1	2.00
+
+# the result is based on the committed run
+query I
+SELECT json_extract(_ivm_cursor, '$.base')::BIGINT = (SELECT run FROM mv_state) FROM d WHERE _ivm_op = 'C';
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 3. no change: only the marker, same versions, a new run; the snapshot of the run before the committed one
+# is deleted, so two restorable snapshots remain: the committed run's and the new one's. (Counted by their
+# current.txt: on Windows dbsp-net's process-wide block cache can keep the deleted run's data files open, so the
+# directory itself may stay until a later run; docs/ivm/09-table-function.md.) ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TII
+SELECT _ivm_op,
+       json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT = getvariable('vo'),
+       json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT = getvariable('vc')
+FROM d;
+----
+C	true	true
+
+query I
+SELECT _ivm_run > (SELECT run FROM mv_state) FROM d;
+----
+true
+
+query I
+SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/ivmstate/run-*/current.txt');
+----
+2
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# ---- 4. a run whose merge rolls back is ignored: the next run starts from the committed run again and carries
+# both changes ----
+
+statement ok
+UPDATE lake.main.orders SET amount = 9.00 WHERE id = 13;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+ROLLBACK;
+
+statement ok
+INSERT INTO lake.main.orders VALUES (14, 2, 'eu', 3.00);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+U	corp	eu	2	4.00
+U	retail	us	1	9.00
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+SET VARIABLE older = (SELECT run FROM mv_state);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 5. a result applied twice changes nothing: run again from the older committed run (its snapshot is still
+# there) and merge, without storing the run ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('older'));
+
+query I
+SELECT count(*) FROM d WHERE _ivm_op = 'U';
+----
+2
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 6. a committed run without a snapshot resets: 'R' and the whole view ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(42);
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	no snapshot for run 42
+
+query I
+SELECT count(*) FROM d WHERE _ivm_op = 'U';
+----
+3
+
+# ---- 7. a different definition (here: another key order is the same key, another SQL is not) resets ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust WHERE o.amount > 0 GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate', committed_run := getvariable('run'));
+
+query T
+SELECT _ivm_op FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R
+
+query T
+SELECT json_extract_string(_ivm_cursor, '$.reset') LIKE '%different definition%' FROM d WHERE _ivm_op = 'R';
+----
+true
+
+# ---- 8. refusals ----
+
+# a key that does not identify a row of the view
+statement error
+SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
+----
+more than one row for key
+
+# a key column the view does not have
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'cust', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
+----
+is not a column of the view
+
+# a Delta table without change data feed
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/nocdf' AS nocdf (TYPE fabricator, PROVIDER 'delta');
+
+statement ok
+CREATE TABLE nocdf.main.t AS SELECT 1 AS a;
+
+statement error
+SELECT * FROM ivm_delta('SELECT a FROM t', sources := {'t': 'nocdf.main.t'}, key := 'a',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
+----
+has no change data feed
+
+# a table that is not a Delta table
+statement ok
+CREATE TABLE plain AS SELECT 1 AS a;
+
+statement error
+SELECT * FROM ivm_delta('SELECT a FROM t', sources := {'t': 'memory.main.plain'}, key := 'a',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
+----
+is not a Delta catalog
+
+# state on an object store is not supported yet
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'segment', state := 's3://bucket/state');
+----
+only a local directory is supported
+
+# no key
+statement error
+SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
+----
+key := 'col1,col2' is required

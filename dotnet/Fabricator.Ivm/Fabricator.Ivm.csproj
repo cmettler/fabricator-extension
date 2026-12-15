@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- dbsp-net targets net10.0 only, so this assembly cannot ride in the net8.0 payload. -->
+    <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
+    <OutputType>Library</OutputType>
+    <RootNamespace>Fabricator.Ivm</RootNamespace>
+    <AssemblyName>Fabricator.Ivm</AssemblyName>
+    <Description>
+      EXPERIMENT (docs/ivm/09-table-function.md): ivm_delta, a table function that keeps a dbsp-net materialized
+      view over source tables of the hosting DuckDB and returns its change since the last committed run. Published
+      only on request (publish-managed.ps1 -IncludeIvm).
+    </Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Apache.Arrow" Version="23.0.0" />
+    <!-- dbsp-net needs 0.4.0; engineered-wood asks for 0.3.0. One copy can be loaded, so the payload carries 0.4.0
+         and engineered-wood runs on it (docs/ivm/09-table-function.md, "Clast.DatabaseDecimal"). -->
+    <PackageReference Include="Clast.DatabaseDecimal" Version="0.4.0" />
+    <ProjectReference Include="..\Fabricator.Abstractions\Fabricator.Abstractions.csproj" />
+    <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Sql\DbspNet.Sql.csproj" />
+    <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Arrow\DbspNet.Arrow.csproj" />
+    <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Persistence\DbspNet.Persistence.csproj" />
+  </ItemGroup>
+
+</Project>

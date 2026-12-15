@@ -52,6 +52,11 @@ param(
     # Opt-in: the EXPERIMENTAL ewiceberg provider (Fabricator.Iceberg, docs/iceberg-provider.md §0), an Iceberg catalog
     # that does everything through engineered-wood to validate it against DuckDB's iceberg extension. Not a product.
     [switch]$IncludeIceberg,
+    # Opt-in: the EXPERIMENTAL ivm functions (Fabricator.Ivm, docs/ivm/09-table-function.md): ivm_delta keeps a
+    # dbsp-net materialized view over Delta tables. dbsp-net targets net10.0 only, so this needs -Framework net10.0
+    # or net11.0 (the default self-contained payload is net10.0). It brings Clast.DatabaseDecimal 0.4.0, which
+    # replaces engineered-wood's 0.3.0 in the payload.
+    [switch]$IncludeIvm,
     # Wipe the output dir first. Needed after MOVING a PackageReference between assemblies that publish into
     # it — see the clean block below for the measurement; the failure is silent and only the service tier
     # catches it.
@@ -160,6 +165,15 @@ if (-not $ExcludeAdbc) {
 if ($IncludeIceberg) {
     $icebergProj = Join-Path $PSScriptRoot "../dotnet/Fabricator.Iceberg/Fabricator.Iceberg.csproj" | Resolve-Path
     Publish-Project $icebergProj "Fabricator.Iceberg"
+}
+
+# The ivm experiment (see -IncludeIvm): nothing else references it, so this is what ships it. Published after every
+# other project on purpose: it brings Clast.DatabaseDecimal 0.4.0 (dbsp-net's), and the last publish into the
+# directory decides which copy of a shared dll lands there.
+if ($IncludeIvm) {
+    if ($Framework -eq "net8.0") { throw "-IncludeIvm needs net10.0 or net11.0: dbsp-net does not target net8.0" }
+    $ivmProj = Join-Path $PSScriptRoot "../dotnet/Fabricator.Ivm/Fabricator.Ivm.csproj" | Resolve-Path
+    Publish-Project $ivmProj "Fabricator.Ivm"
 }
 
 # Optional third provider: Fabricator.DeltaRs (delta-rs via delta-dotnet). Published into the SAME fabricator/

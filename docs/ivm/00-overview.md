@@ -211,6 +211,9 @@ fabricator_mv_refresh('sales_by_day')
 | 5 | Fabricator change functions: `db.temporal.changes` + `db.temporal.sealed_position()`, a Z-set mode for `cdc.changes` (`_weight`, LOB fill, exact handoff) | 1–2 weeks | delta sources for both engines |
 | 6 | Talk to the dbsp-net author (public operator API; DatabaseDecimal 0.4.0 in EW would be tidy but is not blocking — net8 is no longer needed, [06]) and to the openivm maintainer (provider interface) | — | fork vs upstream |
 
+**2026-12-15:** the table-function design (`ivm_delta`: the caller owns the commit, sources of every kind, dbt)
+and its step 1 are in [09](09-table-function.md). It takes dbsp-net's SQL, so step 4 above is not needed for it.
+
 Open, not measured: Fabric Warehouse time-travel semantics and cost, Fabric SQL database support for
 temporal/CT/CDC, whether a key-path MERGE's target scan gets the source keys as a join filter, snapshot restore
 across net8/net10 payloads, consistency of one REFRESH across several CDC tables (one LSN cut vs per-table
