@@ -493,6 +493,27 @@ variable set inside the first query became visible to the second). Fixed in the 
 query restores what it found. Record and gate: [host-query.md](host-query.md) (the 2026-12-16 section),
 `verify_plugin`'s `plug_host_ambient` cases.
 
+### ~~1.39~~ FIXED 2026-12-16 — a transaction isolation level travelled through the SQL Server connection pool
+
+`sp_reset_connection` does not reset a session's transaction isolation level, so a pooled connection came back out
+of the pool at whatever level it last had, and every later statement of the process on it — scans, DML, other
+users' queries — ran there. Measured: after `fabricator_query(db, 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+SELECT …')` every following unrelated query ran at SERIALIZABLE (range locks, blocking), after
+`fabricator_exec(db, 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')` at REPEATABLE READ, and the same after a
+transaction begun at `mssql_read_isolation` and after a lateral TVF session at `mssql_isolation_level`. Our own
+SNAPSHOT reads were already reset (`SqlServerSnapshotStream`, 2026-08-25). Found by the IVM analysis
+(fx-ivm docs/ivm/09 §9.1).
+
+Fix (Fabricator.SqlServer): a connection is reset to READ COMMITTED before the pool gets it back when its level may
+have changed — a pooled connection after a user batch naming `ISOLATION` (fabricator_query / fabricator_exec; a level
+set inside a procedure, `sp_executesql` or `EXEC(…)` SQL Server restores itself), a transaction's pinned connection
+when the transaction ends if it began at another level or such a batch ran on it (inside the transaction the level
+stays: it is the user's statement), and a lateral TVF session run at another level. A connection whose reset fails is
+evicted (`ClearPool`). Never on a warehouse engine (SNAPSHOT is the only level there). A batch that merely contains
+the word costs one extra round trip. Gate: `verify_isolation_pool_mssql` (service, `Max Pool Size=1` so every pooled
+statement reuses one physical connection), fails on 0.2.21 at its first check after a SET; one mutant per half of
+the fix, all caught.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

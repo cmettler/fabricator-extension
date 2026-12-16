@@ -1185,6 +1185,15 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         public SqlTransaction? Transaction;
 
         /// <summary>
+        /// True when <see cref="Connection"/> may be at an isolation level other than READ COMMITTED when the
+        /// transaction ends: it began at another level (<c>mssql_isolation_level</c> / the ATTACH option), or a user
+        /// batch naming ISOLATION ran on it. <see cref="Complete"/> then resets it before the pool gets it back —
+        /// the level outlives the transaction and sp_reset_connection does not restore it. Never set on a
+        /// warehouse engine.
+        /// </summary>
+        public bool IsolationMayHaveChanged;
+
+        /// <summary>
         /// True once SQL Server has ended the provider transaction ON ITS OWN and rolled its work back — a
         /// deadlock victim, an error that aborts the transaction (XACT_ABORT, some severities), a raw ROLLBACK
         /// through <c>fabricator_exec</c>. SqlClient then "zombies" the <see cref="SqlTransaction"/>
@@ -1293,6 +1302,10 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             finally
             {
                 Transaction?.Dispose();
+                if (IsolationMayHaveChanged && Connection is not null)
+                {
+                    SqlServerSnapshotStream.RestoreReadCommitted(Connection);
+                }
                 Connection?.Dispose();
                 Transaction = null;
                 Connection = null;
@@ -1497,6 +1510,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                 state.Transaction = level == IsolationLevel.Unspecified
                     ? conn.BeginTransaction()
                     : conn.BeginTransaction(level);
+                state.IsolationMayHaveChanged = LeavesIsolation(level);
             }
             return state;
         }
@@ -2343,6 +2357,10 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         var token = interrupt?.Token ?? default;
         if (route.Pinned is not null)
         {
+            if (MayChangeIsolation(sql))
+            {
+                MarkIsolationChanged(txnId);
+            }
             // The gate is non-null only on the no-MARS read_isolation route, where Drain is forced true — so
             // it is released with the reader already drained and closed, never held across a stream the
             // caller is still pulling from.
@@ -2397,7 +2415,9 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             command.CommandTimeout = ResolveCommandTimeout();
             AddParameters(command, parameters);
             var reader = command.ExecuteReaderAsync(token).GetAwaiter().GetResult();
-            IArrowArrayStream pooledStream = route.Snapshot
+            // A user batch that may set the level (fabricator_query) goes back to the pool reset, like our own
+            // snapshot reads: otherwise every later query of this process on that connection runs at its level.
+            IArrowArrayStream pooledStream = route.Snapshot || (MayChangeIsolation(sql) && !Profile.IsWarehouse)
                 // ⚠ The wrapper owns the connection so it can restore the isolation level before the pool
                 // gets it back; ownsConnection: false is what hands that responsibility over.
                 ? new SqlServerSnapshotStream(
@@ -2454,9 +2474,21 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         }
         finally
         {
+            // fabricator_exec('SET TRANSACTION ISOLATION LEVEL …') changes the SESSION: reset a pooled connection
+            // before it goes back; on a transaction's pinned connection the level stays for the rest of that
+            // transaction (the user's statement) and is reset when the transaction ends.
+            bool mayChange = MayChangeIsolation(sql) && !Profile.IsWarehouse;
             if (owns)
             {
+                if (mayChange)
+                {
+                    SqlServerSnapshotStream.RestoreReadCommitted(connection);
+                }
                 connection.Dispose();
+            }
+            else if (mayChange)
+            {
+                MarkIsolationChanged(AmbientTransaction.Current);
             }
         }
     }
@@ -5844,6 +5876,64 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         var level = ParseIsolationLevel(isolation);
         var txn = level == IsolationLevel.Unspecified ? connection.BeginTransaction() : connection.BeginTransaction(level);
         return (connection, txn);
+    }
+
+    /// <summary>Ends a <see cref="BeginInOutScope"/>: commit (it read only), then the connection goes back to the
+    /// pool AT READ COMMITTED when the scope ran at another level — a level set by <c>BeginTransaction</c> outlives
+    /// the transaction and the pool keeps it (see <see cref="SqlServerSnapshotStream"/>).</summary>
+    internal void ReleaseInOutScope(SqlConnection? connection, SqlTransaction? transaction)
+    {
+        bool restore = transaction is not null && LeavesIsolation(transaction.IsolationLevel);
+        try
+        {
+            transaction?.Commit(); // read-only: releases the view
+        }
+        catch
+        {
+            // best-effort: a broken connection has nothing left to release
+        }
+        transaction?.Dispose();
+        if (connection is not null)
+        {
+            if (restore)
+            {
+                SqlServerSnapshotStream.RestoreReadCommitted(connection);
+            }
+            connection.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// True when <paramref name="sql"/> may change the session's transaction isolation level, which then travels
+    /// with the connection back into the pool and into whatever runs on it next — other statements, other users
+    /// of this process (MEASURED 2026-12-16: after <c>fabricator_query(db, 'SET TRANSACTION ISOLATION LEVEL
+    /// SERIALIZABLE; SELECT …')</c> every later unrelated query ran at SERIALIZABLE; sp_reset_connection does not
+    /// reset the level).
+    /// </summary>
+    /// <remarks>Only the BATCH text matters: SQL Server itself restores a level set inside a procedure,
+    /// <c>sp_executesql</c> or <c>EXEC(…)</c> when that call returns. A false positive (the word in a string or a
+    /// comment) costs one reset round trip.</remarks>
+    internal static bool MayChangeIsolation(string sql) =>
+        sql.Contains("ISOLATION", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>True when a connection that ran at <paramref name="level"/> must be reset before the pool gets it
+    /// back. Never on a warehouse engine: SNAPSHOT is the only level there, and a reset statement there would be
+    /// one issued in order to swallow its failure (warehouse-support.md §6.5).</summary>
+    private bool LeavesIsolation(IsolationLevel level) =>
+        level is not (IsolationLevel.Unspecified or IsolationLevel.ReadCommitted) && !Profile.IsWarehouse;
+
+    /// <summary>Marks the transaction <paramref name="txnId"/> as one whose pinned connection may carry another
+    /// isolation level when it goes back to the pool (see <see cref="SqlServerTransaction.IsolationMayHaveChanged"/>).
+    /// </summary>
+    private void MarkIsolationChanged(long txnId)
+    {
+        if (!Profile.IsWarehouse && _txns.TryGet(txnId) is { } state)
+        {
+            lock (state)
+            {
+                state.IsolationMayHaveChanged = true;
+            }
+        }
     }
 
     // Drops any DEFAULT constraint bound to a column (no-op if none).

@@ -208,16 +208,8 @@ internal sealed class SqlServerTvfLateral : ILateralFunctionBinding
 
         public void Dispose()
         {
-            try
-            {
-                _txn?.Commit(); // read-only: releases the view
-            }
-            catch
-            {
-                // best-effort: a broken connection has nothing left to release
-            }
-            _txn?.Dispose();
-            _conn?.Dispose();
+            // commit, then back to the pool at READ COMMITTED if the scope ran at another level
+            _b._owner.ReleaseInOutScope(_conn, _txn);
         }
     }
 }

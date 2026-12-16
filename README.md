@@ -1267,6 +1267,11 @@ commit that connection. If you need a statement to be reliably part of the trans
 transaction has written first. (To tag connections for monitoring, use `SET mssql_session_context`, which
 needs no transaction at all.)
 
+A `SET TRANSACTION ISOLATION LEVEL` in a `fabricator_query` / `fabricator_exec` batch applies to that batch — or,
+on a transaction's pinned connection, to the rest of that transaction — and to nothing after it: the connection is
+put back to READ COMMITTED before it is reused (SQL Server's pool does not do that itself; until 0.2.21 the level
+carried over into later, unrelated statements).
+
 #### Parameters
 
 Both functions take an optional **parameter bag** — values that reach the provider as real bound

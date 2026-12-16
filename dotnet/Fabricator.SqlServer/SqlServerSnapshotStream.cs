@@ -45,6 +45,9 @@ namespace Fabricator.SqlServer;
 /// default, and this class is only ever wrapped around a connection WE set to SNAPSHOT for one read — never
 /// around a transaction's pinned connection, whose level the caller chose
 /// (<c>mssql_read_isolation</c> / the ATTACH option) and which is not returned to the pool mid-transaction.
+/// Since 2026-12-16 <see cref="RestoreReadCommitted"/> also runs where the level may have been changed by
+/// something else: a pinned connection when its transaction ENDS (it began at another level, or a user batch
+/// named ISOLATION), a pooled one after a user batch naming ISOLATION, and an in-out scope run at another level.
 /// </para>
 /// </remarks>
 internal sealed class SqlServerSnapshotStream : IArrowArrayStream
@@ -109,44 +112,50 @@ internal sealed class SqlServerSnapshotStream : IArrowArrayStream
             }
             if (connection is not null)
             {
-                try
-                {
-                    if (connection.State == System.Data.ConnectionState.Open)
-                    {
-                        using var reset = connection.CreateCommand();
-                        reset.CommandText = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-                        reset.CommandType = System.Data.CommandType.Text;
-                        reset.ExecuteNonQuery();
-                    }
-                }
-                catch (Exception)
-                {
-                    // ⚠⚠ A CONNECTION WE COULD NOT RESET MUST NOT GO BACK TO THE POOL, and Dispose() ALONE
-                    // does not prevent that — it RETURNS a healthy connection to the pool rather than
-                    // closing it. An earlier comment here claimed "SqlClient retires a broken connection
-                    // rather than pooling it", which is true of a BROKEN one and says nothing about a
-                    // healthy connection whose reset failed for another reason (a command timeout, an
-                    // attention). That connection is still at SNAPSHOT, and handing it back is exactly the
-                    // leak this class exists to close.
-                    //
-                    // ⚠ ClearPool is the only tool SqlClient offers — there is no per-connection "do not
-                    // pool this" — so it is a blunt instrument on a path that should never fire: it evicts
-                    // every idle connection for this connection string, and other threads simply reconnect.
-                    // Acceptable precisely BECAUSE it is unreachable in normal operation; if it ever starts
-                    // firing, that is a signal worth having rather than a cost worth avoiding.
-                    try
-                    {
-                        SqlConnection.ClearPool(connection);
-                    }
-                    catch (Exception)
-                    {
-                        // Nothing further is available. The connection is disposed below either way.
-                    }
-                }
-                finally
-                {
-                    connection.Dispose();
-                }
+                RestoreReadCommitted(connection);
+                connection.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Puts a connection about to go back to the pool at READ COMMITTED, SQL Server's own default: the
+    /// pool does not (see the class remarks). A connection that cannot be reset is evicted from the pool instead.
+    /// Used for our own SNAPSHOT reads and for any connection on which a user statement or a transaction may have
+    /// changed the level (<see cref="SqlServerBackend.MayChangeIsolation"/>).</summary>
+    internal static void RestoreReadCommitted(SqlConnection connection)
+    {
+        try
+        {
+            if (connection.State == System.Data.ConnectionState.Open)
+            {
+                using var reset = connection.CreateCommand();
+                reset.CommandText = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+                reset.CommandType = System.Data.CommandType.Text;
+                reset.ExecuteNonQuery();
+            }
+        }
+        catch (Exception)
+        {
+            // ⚠⚠ A CONNECTION WE COULD NOT RESET MUST NOT GO BACK TO THE POOL, and Dispose() ALONE
+            // does not prevent that — it RETURNS a healthy connection to the pool rather than
+            // closing it. An earlier comment here claimed "SqlClient retires a broken connection
+            // rather than pooling it", which is true of a BROKEN one and says nothing about a
+            // healthy connection whose reset failed for another reason (a command timeout, an
+            // attention). That connection is still at SNAPSHOT, and handing it back is exactly the
+            // leak this class exists to close.
+            //
+            // ⚠ ClearPool is the only tool SqlClient offers — there is no per-connection "do not
+            // pool this" — so it is a blunt instrument on a path that should never fire: it evicts
+            // every idle connection for this connection string, and other threads simply reconnect.
+            // Acceptable precisely BECAUSE it is unreachable in normal operation; if it ever starts
+            // firing, that is a signal worth having rather than a cost worth avoiding.
+            try
+            {
+                SqlConnection.ClearPool(connection);
+            }
+            catch (Exception)
+            {
+                // Nothing further is available. The caller disposes the connection either way.
             }
         }
     }

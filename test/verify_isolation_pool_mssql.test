@@ -1,0 +1,187 @@
+# name: test/verify_isolation_pool_mssql.test
+# description: A transaction isolation level set on a SQL Server connection must not travel through the connection
+#              pool into later, unrelated statements. sp_reset_connection does not reset it (measured, see
+#              SqlServerSnapshotStream), so before 2026-12-16 a user's `SET TRANSACTION ISOLATION LEVEL` in
+#              fabricator_query / fabricator_exec, a transaction begun at mssql_read_isolation, or a lateral TVF
+#              session at mssql_isolation_level left the connection at that level, and every later query of the
+#              process on it ran there (SERIALIZABLE: range locks for everyone). The catalog attaches with
+#              Max Pool Size=1, so every pooled statement provably reuses the one physical connection.
+# group: [mssql]
+
+require fabricator
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN};Max Pool Size=1;Application Name=fabricator_iso_pool' AS iso (TYPE fabricator);
+
+# The level of the request that runs the query itself (dm_exec_sessions reports the level at the START of the
+# batch, so it cannot see a SET earlier in the same batch). Behind a VIEW so that the probe's own text does not
+# contain the word ISOLATION: a batch naming it is itself reset afterwards (a false positive by design), which hid two
+# of the fix's halves from this suite until the probe moved here.
+statement ok
+SELECT fabricator_exec('iso', 'CREATE OR ALTER VIEW dbo.iso_pool_lvl AS SELECT CAST(transaction_isolation_level AS INT) AS lvl FROM sys.dm_exec_requests WHERE session_id = @@SPID');
+
+statement ok
+CREATE MACRO lvl() AS TABLE
+SELECT lvl FROM fabricator_query('iso', 'SELECT lvl FROM dbo.iso_pool_lvl');
+
+# ============================================================================
+# 1. Control: the pool starts at READ COMMITTED (2).
+# ============================================================================
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ============================================================================
+# 2. A SET inside fabricator_query applies to that batch, and the next query is back at READ COMMITTED (was 4).
+# ============================================================================
+query I
+SELECT lvl FROM fabricator_query('iso', 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT CAST(transaction_isolation_level AS INT) AS lvl FROM sys.dm_exec_requests WHERE session_id = @@SPID');
+----
+4
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ... also when the read stops early (the stream is disposed with rows left).
+query I
+SELECT count(*) FROM (SELECT * FROM fabricator_query('iso', 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT value AS v FROM GENERATE_SERIES(1, 100000)') LIMIT 3);
+----
+3
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ============================================================================
+# 3. fabricator_exec changes the session; the next query is back at READ COMMITTED (was 3).
+# ============================================================================
+statement ok
+SELECT fabricator_exec('iso', 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ============================================================================
+# 4. A transaction begun at mssql_read_isolation: the pinned connection runs at that level for the transaction,
+#    and is back at READ COMMITTED when it returns to the pool after COMMIT (was 4).
+# ============================================================================
+statement ok
+SET mssql_read_isolation = 'serializable';
+
+statement ok
+BEGIN;
+
+# the read pins the transaction's connection (mssql_read_isolation routes it there)
+query I
+SELECT * FROM lvl();
+----
+4
+
+statement ok
+COMMIT;
+
+statement ok
+RESET mssql_read_isolation;
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ... and after ROLLBACK.
+statement ok
+SET mssql_read_isolation = 'serializable';
+
+statement ok
+BEGIN;
+
+query I
+SELECT * FROM lvl();
+----
+4
+
+statement ok
+ROLLBACK;
+
+statement ok
+RESET mssql_read_isolation;
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ============================================================================
+# 5. A SET through fabricator_exec inside a transaction, on the transaction's own connection, stays for that
+#    transaction (it is the user's statement) and is reset when the transaction ends (was 4). fabricator_exec only
+#    JOINS a pinned connection, it opens none: the read before it pins one.
+# ============================================================================
+statement ok
+SET mssql_read_isolation = 'read committed';
+
+statement ok
+BEGIN;
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+statement ok
+SELECT fabricator_exec('iso', 'SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
+
+query I
+SELECT * FROM lvl();
+----
+4
+
+statement ok
+COMMIT;
+
+statement ok
+RESET mssql_read_isolation;
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+# ============================================================================
+# 6. A lateral TVF session at mssql_isolation_level (one pinned connection + transaction per session): back at
+#    READ COMMITTED afterwards (was 4).
+# ============================================================================
+statement ok
+SELECT fabricator_exec('iso', 'CREATE OR ALTER FUNCTION dbo.tf_iso_pool(@d INT) RETURNS TABLE AS RETURN (SELECT CAST(transaction_isolation_level AS INT) AS iso FROM sys.dm_exec_sessions WHERE session_id = @@SPID)');
+
+statement ok
+SELECT fabricator_refresh_cache('iso');
+
+statement ok
+SET mssql_isolation_level = 'serializable';
+
+query I
+SELECT DISTINCT iso FROM (VALUES (1), (2)) v(n), iso.dbo.tf_iso_pool(v.n);
+----
+4
+
+statement ok
+RESET mssql_isolation_level;
+
+query I
+SELECT * FROM lvl();
+----
+2
+
+statement ok
+SELECT fabricator_exec('iso', 'DROP FUNCTION dbo.tf_iso_pool');
+
+statement ok
+SELECT fabricator_exec('iso', 'DROP VIEW dbo.iso_pool_lvl');
