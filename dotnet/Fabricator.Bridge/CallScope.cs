@@ -62,6 +62,12 @@ internal readonly struct CallScope : IDisposable
         AmbientTransaction.Current = txn;
     }
 
+    /// <summary>A scope that changes nothing and puts back the current ambients on dispose: wrapped around a call
+    /// that can run a NESTED fabricator scan (a host query), whose <c>set_active_opener</c> would otherwise leave
+    /// the nested connection's context behind for the rest of the caller's crossing.</summary>
+    public static CallScope Preserve() =>
+        new(AmbientOpener.Current, ProviderSettingsStore.CurrentSession, AmbientTransaction.Current);
+
     public void Dispose()
     {
         AmbientOpener.Current = _opener;

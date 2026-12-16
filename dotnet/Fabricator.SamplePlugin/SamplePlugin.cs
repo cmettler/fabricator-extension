@@ -30,7 +30,7 @@ public sealed class SamplePluginBackend : IProvider
         {
             new PlugGreetFunction(), new PlugSleepFunction(),
             new PlugReadFileFunction(), new PlugGlobCountFunction(), new PlugLogFunction(),
-            new PlugSupportFunction(), new PlugHostExecFunction(),
+            new PlugSupportFunction(), new PlugHostExecFunction(), new PlugHostAmbientFunction(),
         };
 
     public IEnumerable<ITableFunction> GlobalTableFunctions =>
@@ -474,6 +474,67 @@ internal sealed class PlugHostExecFunction : IScalarFunction
                 continue;
             }
             b.Append(host.ExecuteNonQuery(sqls.GetString(i), inherit.GetValue(i) ?? true));
+        }
+        return b.Build();
+    }
+}
+
+/// <summary>
+/// <c>plug_host_ambient(first_sql, second_sql) -&gt; VARCHAR</c> — runs <c>first_sql</c> through
+/// <see cref="IHostQuery.Query"/>, reads its first batch and keeps that stream OPEN, then runs <c>second_sql</c>
+/// with <c>inheritSession: true</c> and returns its first cell as text. The gate for a host query leaving the
+/// caller's ambients as it found them.
+/// </summary>
+/// <remarks>
+/// When <c>first_sql</c> reads a fabricator source, that nested scan sets the per-call ambients (opener, settings
+/// session, transaction) to the NESTED connection's context. Before the bridge restored them, the second query
+/// therefore inherited the nested connection's session instead of the caller's: with
+/// <c>first_sql = 'SET VARIABLE x = 2; SELECT … FROM &lt;a fabricator source&gt;'</c> and
+/// <c>second_sql = 'SELECT getvariable(''x'')'</c> it answered 2 where the caller has 1. The first stream is kept
+/// open on purpose: closed, the leaked context would be FREED and the same call a use-after-free, whose outcome is
+/// up to the allocator and so no test.
+/// </remarks>
+internal sealed class PlugHostAmbientFunction : IScalarFunction
+{
+    public string Name => "plug_host_ambient";
+
+    public Schema Parameters => new(new[]
+    {
+        new Field("first_sql", StringType.Default, nullable: true),
+        new Field("second_sql", StringType.Default, nullable: true),
+    }, metadata: null);
+
+    public Field Result => new("value", StringType.Default, nullable: true);
+
+    public IArrowArray Invoke(RecordBatch args)
+    {
+        var first = (StringArray)args.Column(0);
+        var second = (StringArray)args.Column(1);
+        var host = FabricatorServices.GetRequired<IHostQuery>();
+        var b = new StringArray.Builder().Reserve(args.Length);
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (first.IsNull(i) || second.IsNull(i))
+            {
+                b.AppendNull();
+                continue;
+            }
+            using var open = host.Query(first.GetString(i));
+            using var firstBatch = open.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult();
+            using var answer = host.Query(second.GetString(i), inheritSession: true);
+            using var batch = answer.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult();
+            if (batch is null || batch.Length == 0 || batch.Column(0).IsNull(0))
+            {
+                b.AppendNull();
+                continue;
+            }
+            b.Append(batch.Column(0) switch
+            {
+                StringArray s => s.GetString(0),
+                Int64Array l => l.GetValue(0)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                Int32Array n => n.GetValue(0)!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                var other => $"<{other.Data.DataType.Name}>",
+            });
         }
         return b.Build();
     }

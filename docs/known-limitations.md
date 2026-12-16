@@ -484,6 +484,15 @@ have to read each version's change files with the mapping in force at that versi
 range that ends BEFORE the replace's `CHANGE COLUMNS` version reads right; the replace's own delete rows stay NULL in
 every range (their old values are what `AT (VERSION => <the version before the CHANGE COLUMNS commit>)` returns).
 
+### ~~1.38~~ FIXED 2026-12-16 — a host query that read a fabricator source left the NESTED connection's context behind
+
+A host query (`IHostQuery`, `Host.Query`) whose SQL scans a fabricator catalog table or provider table function used
+to leave the per-call ambients pointing at the nested connection's context. In the same managed call a later
+host-FS / HTTP call then used a freed `ClientContext`, and a later inheriting query copied the nested session (a
+variable set inside the first query became visible to the second). Fixed in the bridge: every native step of a host
+query restores what it found. Record and gate: [host-query.md](host-query.md) (the 2026-12-16 section),
+`verify_plugin`'s `plug_host_ambient` cases.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

@@ -795,3 +795,42 @@ RESET TimeZone;
 
 statement ok
 RESET VARIABLE plug_n;
+
+# ============================================================================
+# A host query that runs a fabricator scan leaves the caller's ambients as it found them (2026-12-16). The nested
+# scan's set_active_opener used to leave the NESTED connection's context behind for the rest of the plugin's call,
+# so a second, inheriting query copied the nested session: plug_host_ambient answered 2 for the catalog and the
+# plugin table function below, where the caller has 1. The first stream stays open inside the function, so the
+# leaked context was still alive (closed, it would be a use-after-free, not a test). The control has no fabricator
+# source and answered 1 before the fix too.
+# ============================================================================
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/plugamb' AS amb (TYPE fabricator, PROVIDER 'delta', READ_ONLY false);
+
+statement ok
+CREATE TABLE amb.main.t AS SELECT 1 AS a;
+
+statement ok
+SET VARIABLE plug_x = 1;
+
+query T
+SELECT plug_host_ambient('SET VARIABLE plug_x = 2; SELECT 42', 'SELECT getvariable(''plug_x'')::VARCHAR');
+----
+1
+
+query T
+SELECT plug_host_ambient('SET VARIABLE plug_x = 2; SELECT * FROM amb.main.t', 'SELECT getvariable(''plug_x'')::VARCHAR');
+----
+1
+
+query T
+SELECT plug_host_ambient('SET VARIABLE plug_x = 2; SELECT * FROM plug_slow_range(1, 0)', 'SELECT getvariable(''plug_x'')::VARCHAR');
+----
+1
+
+statement ok
+RESET VARIABLE plug_x;
+
+statement ok
+DETACH amb;

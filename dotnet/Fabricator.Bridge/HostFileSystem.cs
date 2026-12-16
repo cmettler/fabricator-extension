@@ -382,7 +382,11 @@ internal static unsafe class HostFs
         }
         nint handle = 0;
         byte* err = null;
-        int rc = _h.HostConnectionOpen(clientSession, &handle, &err);
+        int rc;
+        using (CallScope.Preserve())
+        {
+            rc = _h.HostConnectionOpen(clientSession, &handle, &err);
+        }
         if (rc != 0)
         {
             throw HostError("host_connection_open", err);
@@ -403,7 +407,12 @@ internal static unsafe class HostFs
         {
             return;
         }
-        _h.HostConnectionClose(connection);
+        // Closing may roll back the connection's open transaction, and a fabricator rollback sets the opener
+        // ambient itself (to 0, before its own connection dies): put back what the caller had.
+        using (CallScope.Preserve())
+        {
+            _h.HostConnectionClose(connection);
+        }
     }
 
     /// <summary>
@@ -473,8 +482,19 @@ internal static unsafe class HostFs
             // Request the interrupt handle only when the v66 pair is available (defensive vs an older host).
             bool cancellable = _h.HostQueryInterrupt != null && _h.HostQueryInterruptFree != null;
             void* interruptHandle = null;
-            int rc = _h.HostQuery((byte*)sqlPtr, paramStream, hiPtr, clientSession, connection, batchRows,
+            // ⚠ The query may run a NESTED fabricator scan (a catalog table, a provider table function), and that
+            // scan's set_active_opener ASSIGNS the three ambients to the nested connection's context and never puts
+            // them back. Without the restore the rest of the caller's crossing ran against that context: a later
+            // host-FS / HTTP call used it after the nested connection was closed (freed), and a later query with
+            // an inherited session copied the NESTED session (MEASURED with plug_host_ambient: 2 where the caller
+            // has 1). So every native step of a host query — this call, each batch read, the dispose — puts back
+            // what it found, as CallScope does for a crossing.
+            int rc;
+            using (CallScope.Preserve())
+            {
+                rc = _h.HostQuery((byte*)sqlPtr, paramStream, hiPtr, clientSession, connection, batchRows,
                                   cstream, cancellable ? &interruptHandle : null, &err);
+            }
             if (rc != 0)
             {
                 throw HostError("host_query", err);
@@ -483,9 +503,9 @@ internal static unsafe class HostFs
             cstream = null; // ownership transferred to the imported stream (it frees the alloc on dispose)
             if (interruptHandle == null)
             {
-                return imported;
+                return new AmbientPreservingStream(imported);
             }
-            return new InterruptibleQueryStream(imported, (nint)interruptHandle, ct);
+            return new AmbientPreservingStream(new InterruptibleQueryStream(imported, (nint)interruptHandle, ct));
         }
         finally
         {
@@ -699,6 +719,42 @@ internal static unsafe class HostFs
     /// order matters: the registration is disposed FIRST (waits out an in-flight interrupt callback), the
     /// handle is freed LAST — so the callback can never touch a freed handle.
     /// </summary>
+    /// <summary>
+    /// A host query's result stream whose batch reads and dispose put the three per-call ambients back as they
+    /// found them (see <see cref="Query"/>): the query runs as the stream is READ, so a nested fabricator scan
+    /// sets them during a read, not only during the call that started it.
+    /// </summary>
+    /// <remarks>⚠ Not an <c>async</c> method, deliberately: an async method restores its caller's execution context
+    /// on return by itself, so it could neither leak nor restore; the host stream completes synchronously, and a
+    /// read that ever did not is waited for here so the restore follows it.</remarks>
+    private sealed class AmbientPreservingStream : IArrowArrayStream
+    {
+        private readonly IArrowArrayStream _inner;
+
+        public AmbientPreservingStream(IArrowArrayStream inner) => _inner = inner;
+
+        public Schema Schema => _inner.Schema;
+
+        public System.Threading.Tasks.ValueTask<RecordBatch?> ReadNextRecordBatchAsync(
+            System.Threading.CancellationToken cancellationToken = default)
+        {
+            using (CallScope.Preserve())
+            {
+                var read = _inner.ReadNextRecordBatchAsync(cancellationToken);
+                var batch = read.IsCompletedSuccessfully ? read.Result : read.AsTask().GetAwaiter().GetResult();
+                return new System.Threading.Tasks.ValueTask<RecordBatch?>(batch);
+            }
+        }
+
+        public void Dispose()
+        {
+            using (CallScope.Preserve())
+            {
+                _inner.Dispose();
+            }
+        }
+    }
+
     private sealed class InterruptibleQueryStream : IArrowArrayStream
     {
         private readonly IArrowArrayStream _inner;

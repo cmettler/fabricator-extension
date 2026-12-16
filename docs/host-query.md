@@ -386,6 +386,26 @@ fail that way. Mutation-tested afterwards: restoring `temporary: false` kills th
 line after 53 assertions pass.
 
 
+## ✅ A host query leaves the caller's ambients as it found them — a SHIPPED DEFECT, measured and fixed (2026-12-16)
+
+A host query whose SQL reads a fabricator source (a catalog table, a provider table function) runs that scan on the
+calling thread, and the scan's `set_active_opener` ASSIGNS the three per-call ambients — the opener
+(`AmbientOpener`), the settings session and the transaction id — to the NESTED connection's context and never puts
+them back. So for the rest of the managed call: a host-FS or HTTP call (`IHostFileSystem`, `IHostHttp`,
+`DuckDbTableFileSystem`) used that context after the nested connection was closed, i.e. a freed `ClientContext`
+(MEASURED in `Fabricator.Ivm` as a crash in `fs_create_dir`, fx-ivm docs/ivm/09 §10.2), and a later query with an
+inherited session copied the NESTED session instead of the caller's (MEASURED: `plug_host_ambient` answered 2 where
+the caller set 1). Every release with host queries had it; a plugin met it as soon as it queried a fabricator source
+and then did anything else in the same call.
+
+Fix (Fabricator.Bridge, no ABI change): every native step of a host query puts back what it found —
+`CallScope.Preserve()` around the `host_query` call, each batch read and the dispose of the returned stream (the
+query runs as the stream is READ, so both halves are needed: a mutant without either fails the gate), and around
+opening and closing a pinned connection (a closing connection may roll back, and a rollback sets the opener itself;
+not gated). Gate: `verify_plugin` (the sample plugin's `plug_host_ambient`, which keeps the first stream open so the
+leaked context is still alive; closed, the same call would be a use-after-free, not a test), fails on 0.2.21 at the
+catalog case; a control without a fabricator source answers 1 either way.
+
 ## ✅ Session state, reworked (2026-11-04): INHERIT copies everything the caller set, NEUTRAL is UTC
 
 The two modes below (2026-07-30, ABI v83) stay; what each one MEANS changed, because both kept producing bugs:
