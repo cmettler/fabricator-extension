@@ -320,9 +320,20 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                 }
                 else
                 {
-                    await Snapshot.ReadAsync(program.Circuit, fs, ct).ConfigureAwait(false);
-                    restored = ReadCursors(meta["cursors"])
-                               ?? throw new InvalidDataException($"run {committed}: no cursors in the snapshot.");
+                    var cursorsOfRun = ReadCursors(meta["cursors"])
+                                       ?? throw new InvalidDataException($"run {committed}: no cursors in the snapshot.");
+                    var invalidated = _sources
+                        .Select(s => s.Invalidated(cursorsOfRun.TryGetValue(s.Alias, out var c) ? c : null))
+                        .FirstOrDefault(r => r is not null);
+                    if (invalidated is not null)
+                    {
+                        resetReason = $"run {committed}: {invalidated}";
+                    }
+                    else
+                    {
+                        await Snapshot.ReadAsync(program.Circuit, fs, ct).ConfigureAwait(false);
+                        restored = cursorsOfRun;
+                    }
                 }
             }
         }

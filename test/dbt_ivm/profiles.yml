@@ -1,0 +1,31 @@
+# Everything comes from the environment run_dbt_ivm.py sets; no secrets.
+dbt_ivm_test:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('IVM_DBT_WORK') }}/ivm.duckdb"
+      schema: main
+      threads: "{{ env_var('IVM_DBT_THREADS', '1') | int }}"
+      config_options:
+        allow_unsigned_extensions: true
+        # the docker rig's S3 (a state on s3://) has a self-signed certificate
+        enable_curl_server_cert_verification: false
+      extensions:
+        - "{{ env_var('FABRICATOR_EXTENSION') }}"
+      # a state on the docker rig's S3 (IVM_DBT_S3=1 in run_dbt_ivm.py); harmless otherwise
+      secrets:
+        - type: s3
+          key_id: "{{ env_var('IVM_S3_KEY_ID', 'none') }}"
+          secret: "{{ env_var('IVM_S3_SECRET', 'none') }}"
+          endpoint: "{{ env_var('FABRICATOR_S3_ENDPOINT', 'localhost:9000') }}"
+          url_style: path
+          region: us-east-1
+          use_ssl: true
+      attach:
+        - path: "{{ env_var('IVM_DBT_WORK') }}/lake"
+          alias: lake
+          options:
+            type: fabricator
+            provider: delta
+            change_data_feed: true

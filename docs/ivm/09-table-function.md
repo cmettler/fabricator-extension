@@ -235,7 +235,7 @@ PolyBase Delta suites would be the ones to run before shipping). The default pay
 | 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **built** (§8): Delta, DuckDB and SQL Server targets; the SQL Server one needed a fabricator fix first (§8.2, §8.3) |
 | 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | **built** (§9) |
 | 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | **built** (§10), as a local cache that is fetched from and published to the remote root, not as an adapter dbsp-net reads through (§10.1 says why) |
-| 5 | dbt materialization with a chain of two models | |
+| 5 | dbt materialization with a chain of two models | **built** (§11): the `ivm` materialization in [`dbt/fabricator_ivm`](../../dbt/fabricator_ivm), a chain Delta → DuckDB, plus a source identity check in `ivm_delta` |
 
 ## 8. Step 2 as built (2026-12-15): the marker read by the function
 
@@ -511,3 +511,114 @@ and passes `inheritSession: false`).
   safe; the caller's compare-and-set decides which commits).
 - Pruning cache directories of abandoned states; a size cap on the cache.
 - A state too large for the local disk (the cache holds the base run and the new one).
+
+## 11. Step 5 as built (2026-12-16): the dbt materialization
+
+A dbt package, [`dbt/fabricator_ivm`](../../dbt/fabricator_ivm) (dbt-duckdb), with the materialization `ivm` and two
+macros. The model body is the view in dbsp-net's SQL; each source is written with a macro that registers the
+dependency with dbt and leaves a plain alias for dbsp-net:
+
+```sql
+{{ config(materialized='ivm', database='lake', key='segment,region', state='s3://bucket/ivm/seg_region') }}
+SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+FROM {{ fabricator_ivm.ivm_source('lake', 'orders') }} o
+JOIN {{ fabricator_ivm.ivm_ref('customers') }} cu ON o.cust = cu.cust
+GROUP BY cu.segment, o.region
+```
+
+`ivm_ref` / `ivm_source` render `/*ivm:<alias>=<relation>*/<alias>`; the materialization collects the marks into
+`sources := {...}` and strips them. (Package macros need the package prefix; `alias := '...'` when two sources share an
+identifier.) config: `key`, `state` (directory or URL, §10), `state_cache`.
+
+**A run** (statement order checked in dbt's log):
+
+1. `describe select * from ivm_delta(..., committed_run := NULL)`: the view's columns (bind only, no snapshot);
+2. the target's columns with `describe <target>` through `run_query`. The target is created (`create or replace
+   table`) when it is new, when its columns differ from the view's, and on `--full-refresh` of a non-Delta target;
+3. `create or replace temp table ivm_delta__<model> as select * from ivm_delta(...)`, with `target := '<this>'`
+   (the function reads the committed run from the marker) or, after a (re)creation or on `--full-refresh`,
+   `committed_run := NULL`;
+4. then ONE transaction: on `R` `delete from <target>`; the `MERGE` per key; the marker. A Delta target of the
+   fabricator provider: `<cat>.delta.set_transaction_version('<schema.table>', 'fabricator.ivm', run, expected :=
+   base)`, compared at COMMIT. Any other target: a row in `<cat>.<schema>.ivm_state` (insert on the first run, else
+   `update ... where run = base`, then an `error()` if the row does not hold the new run);
+5. the temp table is dropped; one log line `ivm <target>: <op> run <id> base <id> changed <n> cursor <json>`.
+
+**`--full-refresh` of a Delta target keeps the table** when its columns did not change and replaces its rows in one
+commit (`R`), with `expected :=` the run recorded before. Creating it again would start a new log (below), and a model
+that reads its change data feed would then have to start from nothing as well.
+
+**Chaining.** A model whose target is a Delta table with change data feed (a catalog attached with
+`change_data_feed true`) can be the source of the next ivm model: the MERGE writes the feed (insert, delete, update
+pre/postimage) and the next model reads it like any Delta source. A DuckDB target can only be the last model.
+
+### 11.1 `ivm_delta`: a Delta source dropped and created again
+
+MEASURED: `CREATE OR REPLACE TABLE t (...)` on a Delta table of our provider starts a NEW log at version 0 (it is not a
+new version of the old log), and a plain `DROP` + `CREATE` does the same. The version numbers then start over, so a
+committed cursor "version 3" can name a version of the old table or of the new one. Before this step a model reading
+such a table either refused (`is at version 1, the state of run ... at 3`, measured in the chain) or, once the new log
+had passed the old version number, would have read the new table's changes after a version of the old one: wrong rows,
+no error.
+
+Now a Delta source's cursor is `version@commit time` (the `timestamp` of `delta.snapshots` for that version). Before a
+run restores its state, `IvmSource.Invalidated` checks that the cursor's version still exists with that commit time; if
+not, the run starts from nothing (`R`) and `reset` says why: `source 'x' = 'cat.s.t' was created again (its version 2
+was committed at ..., the table's version 2 now at ...)` or `... has no version 8 any more (the table was created again,
+or its log was cleaned up past it)`. `_ivm_cursor` still reports the version as a number. Cursors of runs made before
+hold the version only and are not checked. Cost: one `delta.snapshots` query per Delta source per run.
+
+### 11.2 MEASURED
+
+- Driver [`test/dbt_ivm/run_dbt_ivm.py`](../../test/dbt_ivm/run_dbt_ivm.py) (**100 checks**, ~100 s; with
+  `IVM_DBT_S3=1` the second model's state is on the rig's S3, ~130 s, also 100). The chain `seg_region` (orders ⋈
+  customers by segment and region, a Delta target with change data feed) → `seg_totals` (by segment, over
+  `seg_region`'s changes, a DuckDB target). After every `dbt run`: both targets equal their views recomputed over the
+  current sources, both ways; the Delta marker and the marker row hold the runs the materialization logged; each model
+  took the expected path. Steps: first run (`R`, `R`); changes in both sources (`C`, `C`); no change (`C` with 0 rows);
+  `--full-refresh -s seg_region` (`R`), then `seg_totals` alone **incremental** (`C`) across it; changes with 4
+  threads; `seg_totals` with a new column (`--vars`: recreated, `R`); `--full-refresh` of both; changes; a change only
+  the first model sees (`C` with rows, `C` with 0); `seg_region`'s table **dropped outside dbt** (`R`, and `seg_totals`
+  `R` with the reason "has no version 8 any more"); a run after that (`C`, `C`).
+- `verify_ivm_delta` 130 → **153** (§7b: a source dropped, created again and brought to the same version number →
+  `R` "was created again"; created again with fewer versions → `R` "has no version 2 any more").
+- **Mutants caught:** the identity check off (`verify_ivm_delta` at the "created again" assertion; the driver at step
+  10, where dbt fails with the old "is at version" refusal); a Delta target created again on every `--full-refresh`
+  (the driver at step 4b: `seg_totals` starts from nothing, "has no version 3 any more", instead of `C`).
+- Unchanged on the final payload: `verify_ivm_delta_commit` 173, `verify_ivm_delta_mssql` 101,
+  `verify_ivm_sqlserver_sources` 171, `verify_ivm_delta_remote_state` 113.
+- Environment: a scratch venv with `duckdb==2.0.1`, `dbt-duckdb==1.11.1` (dbt-core 1.12.8), the shared 0.2.21
+  loadable, payload `build/scratch/ivm`.
+
+### 11.3 Found on the way
+
+- **dbt opens the transaction earlier than it looks.** `adapter.get_columns_in_relation` issues its query with
+  `auto_begin`, so every later `statement(..., auto_begin=False)` ran INSIDE that transaction (dbt's log showed `BEGIN`
+  before the `create or replace table`). The materialization now reads the target's columns with `run_query` and
+  nothing before the merge opens a transaction.
+- **Side finding in fabricator's Delta provider, not fixed (released 0.2.21), found through that:**
+  - `BEGIN; CREATE OR REPLACE TABLE t (...); ROLLBACK;` on an EXISTING Delta table leaves NO table: the replace is
+    immediate (documented: [delta-transactions.md](../delta-transactions.md) lists CREATE OR REPLACE as "not undone
+    by ROLLBACK", so the old rows are gone by design), and the rollback then drops the new table as one "created in
+    the transaction" (delta-transaction-hoist slice 5). MEASURED in the DuckDB shell, with and without a read of `t`
+    before; the table directory is empty afterwards. The documented behaviour would leave an empty table.
+  - A read of `t` in the transaction BEFORE the `CREATE OR REPLACE` pins the old snapshot, and the next DML on `t` in
+    the same transaction fails: `Delta log is incomplete: version 1 is missing or unreadable ... Building a snapshot at
+    version N requires every version in [0..N]`.
+  - Through dbt both together: a materialization whose replace ran inside dbt's implicit transaction failed at the
+    DELETE, the ROLLBACK dropped the target, and the next model could not find it.
+- dbt: `log-path` / `target-path` in `dbt_project.yml` are deprecated and do NOT render `env_var` (dbt created a
+  directory literally named `{{ env_var('IVM_DBT_WORK') }}` in the project); the driver sets `DBT_LOG_PATH` /
+  `DBT_TARGET_PATH`. A `schema` config is appended to the target schema (`main_main`).
+
+### 11.4 Not built / not measured
+
+- A SQL Server target through dbt (the marker-table path is the one measured in step 2 with SQL; not run through the
+  materialization), a temporal or CDC source in a dbt model, and the identity of a SQL Server source dropped and
+  created again (a temporal cursor is an instant, so a recreated table would read only its rows after that instant;
+  not checked).
+- Two dbt runs of one model at the same time (the marker's compare-and-set decides; not run through dbt).
+- Column names are compared and keyed case-insensitively, but quoted mixed-case names are not tested; types of an
+  existing target are not compared (a type change without a name change keeps the table).
+- Hooks run at the usual points; grants, docs persistence and contracts are not handled.
+- The driver is in no CI tier (it needs a dbt-duckdb environment).

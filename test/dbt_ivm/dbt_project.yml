@@ -1,0 +1,7 @@
+# The dbt test project of the ivm materialization (docs/ivm/09-table-function.md §11), driven by run_dbt_ivm.py.
+name: dbt_ivm_test
+version: "0.0.1"
+config-version: 2
+profile: dbt_ivm_test
+model-paths: ["models"]
+packages-install-path: "{{ env_var('IVM_DBT_WORK') }}/dbt_packages"

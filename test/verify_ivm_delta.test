@@ -3,8 +3,8 @@
 #              change data feed and returns its change since the committed run. After each run the result is merged
 #              into a DuckDB table, which must then equal the view recomputed by DuckDB over the sources AT the
 #              versions the run reports, in both directions. Also: a run whose merge is rolled back is ignored, an
-#              older result applied again changes nothing, a missing snapshot or a changed definition resets, and
-#              older snapshots are deleted.
+#              older result applied again changes nothing, a missing snapshot, a changed definition or a source
+#              dropped and created again resets, and older snapshots are deleted.
 #              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
 # group: [fabricator]
 
@@ -377,6 +377,86 @@ query T
 SELECT json_extract_string(_ivm_cursor, '$.reset') LIKE '%different definition%' FROM d WHERE _ivm_op = 'R';
 ----
 true
+
+# ---- 7b. a source dropped and created again: its version numbers start over, so the committed cursor names a
+# version of the OLD table; the run must start from nothing rather than read the new table's changes after it ----
+
+statement ok
+CREATE TABLE lake.main.src (k VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO lake.main.src VALUES ('a', 1), ('b', 2);
+
+statement ok
+INSERT INTO lake.main.src VALUES ('a', 3);
+
+statement ok
+CREATE MACRO kv(committed) AS TABLE SELECT * FROM ivm_delta('SELECT k, COUNT(*) AS n FROM src GROUP BY k',
+  sources := {'src': 'lake.main.src'}, key := 'k', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate3',
+  committed_run := committed);
+
+statement ok
+CREATE TEMP TABLE r1 AS SELECT * FROM kv(NULL);
+
+statement ok
+SET VARIABLE krun = (SELECT _ivm_run FROM r1 WHERE _ivm_op = 'R');
+
+query I
+SELECT json_extract(_ivm_cursor, '$.sources.src.version')::BIGINT FROM r1 WHERE _ivm_op = 'R';
+----
+2
+
+# created again and brought to the same version number: same version, another commit
+statement ok
+DROP TABLE lake.main.src;
+
+statement ok
+CREATE TABLE lake.main.src (k VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO lake.main.src VALUES ('c', 1);
+
+statement ok
+INSERT INTO lake.main.src VALUES ('c', 2);
+
+statement ok
+CREATE TEMP TABLE r2 AS SELECT * FROM kv(getvariable('krun'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%''src'' = ''lake.main.src'' was created again (its version 2 was committed at %'
+FROM r2 WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+# the whole view of the new table, nothing of the old one
+query TI
+SELECT k, n FROM r2 WHERE _ivm_op = 'U' ORDER BY k;
+----
+c	2
+
+statement ok
+SET VARIABLE krun = (SELECT _ivm_run FROM r2 WHERE _ivm_op = 'R');
+
+# created again with fewer versions: the committed version does not exist
+statement ok
+DROP TABLE lake.main.src;
+
+statement ok
+CREATE TABLE lake.main.src (k VARCHAR, v INTEGER);
+
+statement ok
+CREATE TEMP TABLE r3 AS SELECT * FROM kv(getvariable('krun'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%''src'' = ''lake.main.src'' has no version 2 any more%'
+FROM r3 WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+query I
+SELECT count(*) FROM r3 WHERE _ivm_op = 'U';
+----
+0
 
 # ---- 8. refusals ----
 

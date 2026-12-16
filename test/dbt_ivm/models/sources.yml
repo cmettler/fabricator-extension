@@ -1,0 +1,8 @@
+version: 2
+sources:
+  - name: lake
+    database: lake
+    schema: main
+    tables:
+      - name: orders
+      - name: customers

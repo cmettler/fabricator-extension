@@ -1,0 +1,6 @@
+# fabricator_ivm: the `ivm` materialization (docs/ivm/09-table-function.md §11). EXPERIMENT.
+name: fabricator_ivm
+version: "0.0.1"
+config-version: 2
+require-dbt-version: ">=1.8.0"
+macro-paths: ["macros"]

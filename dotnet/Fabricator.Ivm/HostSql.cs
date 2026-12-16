@@ -91,12 +91,12 @@ internal static class HostSql
         var batches = ReadAll(sql);
         try
         {
-            if (batches.Count == 0)
+            var b = batches.FirstOrDefault(x => x.Length > 0);
+            if (b is null)
             {
                 return null;
             }
 
-            var b = batches[0];
             return Enumerable.Range(0, b.ColumnCount)
                 .Select(i => b.Column(i) is StringArray s && !s.IsNull(0) ? s.GetString(0) : null)
                 .ToArray();

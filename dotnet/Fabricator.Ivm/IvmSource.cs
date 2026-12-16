@@ -177,6 +177,12 @@ internal abstract class IvmSource
     /// <summary>The cursor as it appears in <c>_ivm_cursor</c>.</summary>
     public virtual object? CursorJson(string? cursor) => cursor;
 
+    /// <summary>Why a committed cursor no longer names a position of THIS source (the table was dropped and created
+    /// again, or the position was cleaned up), or null when it still does. Checked before the state is restored: a
+    /// state built from another instance of the table would read changes it never saw, so the run starts from
+    /// nothing instead.</summary>
+    public virtual string? Invalidated(string? cursor) => null;
+
     /// <summary>Weights by Delta change type, which <c>cdc.changes</c> spells the same way: an insert or a
     /// postimage +1, a delete or a preimage -1.</summary>
     protected static long[] WeightsByChangeType(StringArray types)
@@ -286,16 +292,56 @@ internal sealed class DeltaSource : IvmSource
         return new DeltaSource(alias, given, catalog, schemaName, table, columns);
     }
 
-    public override string? Pin(IvmPins pins) =>
-        HostSql.ScalarLong($"SELECT max(version) FROM {DeltaFunction("snapshots")}({DeltaArg})")
-            .ToString(System.Globalization.CultureInfo.InvariantCulture);
+    /// <summary>The cursor is <c>version@commit time</c>: the version alone does not identify a position, because a
+    /// table dropped and created again (a dbt full refresh does that) starts a new log at version 0 and reaches the
+    /// old version numbers again. The commit time of the cursor's version tells the two instances apart
+    /// (<see cref="Invalidated"/>). A cursor of a run made before that holds the version only and is not checked.
+    /// </summary>
+    public override string? Pin(IvmPins pins)
+    {
+        var row = HostSql.FirstRowStrings(
+            $"SELECT CAST(version AS VARCHAR), CAST(timestamp AS VARCHAR) FROM {DeltaFunction("snapshots")}({DeltaArg}) "
+            + "ORDER BY version DESC LIMIT 1")
+                  ?? throw new InvalidOperationException(
+                      $"{IvmDeltaFunction.FunctionName}: source '{Alias}' = '{Given}' has no version.");
+        return row[0] + "@" + row[1];
+    }
 
-    public override object? CursorJson(string? cursor) =>
-        cursor is null ? null : long.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture);
+    private static long VersionOf(string cursor)
+    {
+        var at = cursor.IndexOf('@', StringComparison.Ordinal);
+        return long.Parse(at < 0 ? cursor : cursor[..at], System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public override object? CursorJson(string? cursor) => cursor is null ? null : VersionOf(cursor);
+
+    public override string? Invalidated(string? cursor)
+    {
+        var at = cursor?.IndexOf('@', StringComparison.Ordinal) ?? -1;
+        if (at < 0)
+        {
+            return null;
+        }
+
+        var version = VersionOf(cursor!);
+        var committedAt = cursor![(at + 1)..];
+        var now = HostSql.FirstRowStrings(
+            $"SELECT CAST(timestamp AS VARCHAR) FROM {DeltaFunction("snapshots")}({DeltaArg}) WHERE version = {version}");
+        if (now is null)
+        {
+            return $"source '{Alias}' = '{Given}' has no version {version} any more (the table was created again, or "
+                   + "its log was cleaned up past it)";
+        }
+
+        return now[0] == committedAt
+            ? null
+            : $"source '{Alias}' = '{Given}' was created again (its version {version} was committed at {committedAt}, "
+              + $"the table's version {version} now at {now[0]})";
+    }
 
     public override SourceRead ReadAll(string? pinned)
     {
-        var version = long.Parse(pinned!, System.Globalization.CultureInfo.InvariantCulture);
+        var version = VersionOf(pinned!);
         var chunks = new List<SourceChunk>();
         foreach (var batch in HostSql.ReadAll($"SELECT {ColumnList} FROM {Qualified} AT (VERSION => {version})"))
         {
@@ -310,8 +356,8 @@ internal sealed class DeltaSource : IvmSource
     /// <summary>The changes of the versions after the committed one up to and including the pinned one.</summary>
     public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
     {
-        var fromVersion = long.Parse(from!, System.Globalization.CultureInfo.InvariantCulture);
-        var toVersion = long.Parse(pinned!, System.Globalization.CultureInfo.InvariantCulture);
+        var fromVersion = VersionOf(from!);
+        var toVersion = VersionOf(pinned!);
         if (toVersion < fromVersion)
         {
             throw new InvalidOperationException(
