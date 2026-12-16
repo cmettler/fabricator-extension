@@ -1,0 +1,451 @@
+# name: test/verify_delta_create_or_replace.test
+# description: CREATE OR REPLACE TABLE t (columns) on an existing Delta table is a new version in the SAME log,
+#              like the AS SELECT form: history, the declaration and the change data feed continue. Before ABI
+#              v104 the host dropped the table and created it again (a new log at v0), which made
+#              `BEGIN; CREATE OR REPLACE TABLE t (...); ROLLBACK;` leave NO table (the rollback dropped the new
+#              one as created in the transaction), and a read before the replace made the next DML fail with
+#              "Delta log is incomplete". Also: a transaction that replaced a table (either form) reads the
+#              replacement afterwards; before, a read taken earlier kept the old rows. Runs once per engine.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require json
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env DELTA_PROVIDER
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/cr' AS cr (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}', READ_ONLY false);
+
+# ============================================================================
+# 1. Autocommit, same columns: the log continues, the declaration carries forward (the replace's WITH does
+#    not change it, as for the AS SELECT form), the change data feed records the replaced rows as deletes.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t1 (id INTEGER, v VARCHAR) WITH (change_data_feed = true);
+
+statement ok
+INSERT INTO cr.main.t1 VALUES (1, 'a'), (2, 'b');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t1 (id INTEGER, v VARCHAR) WITH (change_data_feed = false);
+
+query I
+SELECT count(*) FROM cr.main.t1;
+----
+0
+
+statement ok
+INSERT INTO cr.main.t1 VALUES (3, 'c');
+
+query IT
+SELECT version, operation FROM cr.delta.snapshots('main.t1') ORDER BY version;
+----
+0	CREATE TABLE
+1	WRITE
+2	WRITE
+3	WRITE
+
+query IT
+SELECT * FROM cr.main.t1 AT (VERSION => 1) ORDER BY id;
+----
+1	a
+2	b
+
+query T
+SELECT value FROM cr.delta.tblproperties('main.t1') WHERE property = 'delta.enableChangeDataFeed';
+----
+true
+
+query ITTI
+SELECT id, v, _change_type, _commit_version FROM cr.delta.changes('main.t1', starting_version := 0)
+ORDER BY _commit_version, _change_type, id;
+----
+1	a	insert	1
+2	b	insert	1
+1	a	delete	2
+2	b	delete	2
+3	c	insert	3
+
+# ============================================================================
+# 2. Autocommit, new columns: the table adopts them (a CHANGE COLUMNS commit, then the overwrite), the old
+#    version keeps its own schema.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t2 (x INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO cr.main.t2 VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t2 (x BIGINT, y DOUBLE);
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE cr.main.t2);
+----
+x	BIGINT
+y	DOUBLE
+
+query IT
+SELECT version, operation FROM cr.delta.snapshots('main.t2') ORDER BY version;
+----
+0	CREATE TABLE
+1	WRITE
+2	CHANGE COLUMNS
+3	WRITE
+
+query IT
+SELECT * FROM cr.main.t2 AT (VERSION => 1);
+----
+1	a
+
+# ============================================================================
+# 3. THE DEFECT: inside a transaction the replace is immediate (never buffered), so ROLLBACK does not undo it
+#    — and leaves the REPLACED table, not none. Without and with a read of the table before the replace.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t3 (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t3 VALUES (1), (2);
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t3 (x INTEGER, y INTEGER);
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM cr.main.t3;
+----
+0
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE cr.main.t3);
+----
+x	INTEGER
+y	INTEGER
+
+query I
+SELECT x FROM cr.main.t3 AT (VERSION => 1) ORDER BY x;
+----
+1
+2
+
+statement ok
+INSERT INTO cr.main.t3 VALUES (5, 6);
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM cr.main.t3;
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t3 (x INTEGER);
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM cr.main.t3;
+----
+0
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE cr.main.t3);
+----
+x	INTEGER
+
+# ============================================================================
+# 4. A read, the replace, then DML and reads in the same transaction (was: "Delta log is incomplete").
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t4 (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t4 VALUES (1), (2);
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM cr.main.t4;
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t4 (x INTEGER);
+
+query I
+SELECT count(*) FROM cr.main.t4;
+----
+0
+
+statement ok
+INSERT INTO cr.main.t4 VALUES (5), (6);
+
+statement ok
+DELETE FROM cr.main.t4 WHERE x = 5;
+
+query I
+SELECT x FROM cr.main.t4;
+----
+6
+
+statement ok
+COMMIT;
+
+query I
+SELECT x FROM cr.main.t4;
+----
+6
+
+# ============================================================================
+# 5. The AS SELECT form after a read: the transaction reads the replacement (was: the OLD rows, so a DELETE
+#    of a new row deleted nothing, and one of an old row failed at COMMIT against the transaction's own
+#    replace).
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t5 (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t5 VALUES (1), (2);
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM cr.main.t5;
+----
+2
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t5 AS SELECT 9 AS x UNION ALL SELECT 10;
+
+query I
+SELECT x FROM cr.main.t5 ORDER BY x;
+----
+9
+10
+
+statement ok
+DELETE FROM cr.main.t5 WHERE x = 9;
+
+statement ok
+DELETE FROM cr.main.t5 WHERE x = 1;
+
+query I
+SELECT x FROM cr.main.t5;
+----
+10
+
+statement ok
+COMMIT;
+
+query I
+SELECT x FROM cr.main.t5;
+----
+10
+
+# ============================================================================
+# 6. ... also when the transaction's first read was of ANOTHER table: the pin would otherwise resolve at the
+#    transaction's first-read instant, which is before the replace.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t6a (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t6a VALUES (1);
+
+statement ok
+CREATE TABLE cr.main.t6 (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t6 VALUES (1), (2);
+
+statement ok
+CREATE TABLE cr.main.t6b (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t6b VALUES (1), (2);
+
+statement ok
+BEGIN;
+
+query I
+SELECT count(*) FROM cr.main.t6a;
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t6 AS SELECT 9 AS x;
+
+query I
+SELECT x FROM cr.main.t6;
+----
+9
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t6a (x INTEGER, y INTEGER);
+
+query I
+SELECT count(*) FROM cr.main.t6a;
+----
+0
+
+# t6b was not touched by this transaction before its replace (the column-list form binds nothing first)
+statement ok
+CREATE OR REPLACE TABLE cr.main.t6b (x INTEGER, y INTEGER);
+
+query I
+SELECT count(*) FROM cr.main.t6b;
+----
+0
+
+statement ok
+COMMIT;
+
+# ============================================================================
+# 7. A table this transaction created, or one that did not exist: still created, so ROLLBACK drops it.
+# ============================================================================
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE cr.main.t7 (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t7 VALUES (1);
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t7 (x INTEGER, y INTEGER);
+
+statement ok
+INSERT INTO cr.main.t7 VALUES (2, 3);
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT * FROM cr.main.t7;
+----
+does not exist
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t7b (x INTEGER);
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT * FROM cr.main.t7b;
+----
+does not exist
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE cr.main.t7c (x INTEGER);
+
+statement ok
+INSERT INTO cr.main.t7c VALUES (1);
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t7c (x INTEGER, y INTEGER);
+
+statement ok
+INSERT INTO cr.main.t7c VALUES (2, 3);
+
+statement ok
+COMMIT;
+
+query II
+SELECT * FROM cr.main.t7c;
+----
+2	3
+
+# ============================================================================
+# 8. Buffered changes on the table: refused, as for the AS SELECT form (the replace cannot be buffered).
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t8 (x INTEGER);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO cr.main.t8 VALUES (1);
+
+statement error
+CREATE OR REPLACE TABLE cr.main.t8 (x INTEGER, y INTEGER);
+----
+uncommitted buffered changes
+
+statement ok
+ROLLBACK;
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE cr.main.t8);
+----
+x	INTEGER
+
+# ============================================================================
+# 9. Partitioning carries forward like the rest of the declaration: PARTITIONED BY names a new one, leaving it
+#    out keeps it, and dropping the partition column is refused before anything is committed.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.t9 (x INTEGER, s VARCHAR) PARTITIONED BY (s);
+
+statement ok
+INSERT INTO cr.main.t9 VALUES (1, 'a'), (2, 'b');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t9 (x INTEGER, s VARCHAR, t VARCHAR) PARTITIONED BY (t);
+
+statement ok
+INSERT INTO cr.main.t9 VALUES (3, 'c', 'z');
+
+query ITT
+SELECT * FROM cr.main.t9;
+----
+3	c	z
+
+query T
+SELECT json_extract_string(json, '$.metaData.partitionColumns') FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/cr/t9/_delta_log/*.json', filename = true)
+WHERE json_extract(json, '$.metaData') IS NOT NULL ORDER BY filename DESC LIMIT 1;
+----
+["t"]
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.t9 (x INTEGER, t VARCHAR);
+
+query T
+SELECT json_extract_string(json, '$.metaData.partitionColumns') FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/cr/t9/_delta_log/*.json', filename = true)
+WHERE json_extract(json, '$.metaData') IS NOT NULL ORDER BY filename DESC LIMIT 1;
+----
+["t"]
+
+statement error
+CREATE OR REPLACE TABLE cr.main.t9 (x INTEGER);
+----
+DROP TABLE first removes it
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE cr.main.t9);
+----
+x	INTEGER
+t	VARCHAR

@@ -1701,7 +1701,7 @@ void AggFinalizeSpill(FabricatorHandle session, ArrowArray &states, ArrowArraySt
 
 void CreateTable(FabricatorHandle handle, const std::vector<std::string> &schema_path, const std::string &table,
                  ArrowArrayStream &columns,
-                 bool if_not_exists, const std::string &pk_columns, const std::string &unique_columns,
+                 int32_t on_conflict, const std::string &pk_columns, const std::string &unique_columns,
                  const std::string &defaults, const std::string &partition_columns, const std::string &sort_columns,
                  const std::string &identity_columns, const std::string &options_json) {
 	const FabricatorVTable &vt = GetBridge();
@@ -1710,7 +1710,7 @@ void CreateTable(FabricatorHandle handle, const std::vector<std::string> &schema
 	}
 	char *err = nullptr;
 	PathArgs path(schema_path);
-	int32_t rc = vt.create_table(handle, path.Data(), path.Len(), table.c_str(), &columns, if_not_exists ? 1 : 0,
+	int32_t rc = vt.create_table(handle, path.Data(), path.Len(), table.c_str(), &columns, on_conflict,
 	                             pk_columns.empty() ? nullptr : pk_columns.c_str(),
 	                             unique_columns.empty() ? nullptr : unique_columns.c_str(),
 	                             defaults.empty() ? nullptr : defaults.c_str(),

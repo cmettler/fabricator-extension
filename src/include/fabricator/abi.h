@@ -185,8 +185,11 @@ typedef struct FabricatorVTable {
 	//  later field, which the abi_version check makes loud — the v30/v31/v47 precedent.)
 
 	// DDL: create a table. `columns` is a zero-row Arrow stream whose schema
-	// describes the columns; a non-nullable field => NOT NULL. `if_not_exists`
-	// guards creation. `pk_columns` / `unique_columns` carry key constraints as
+	// describes the columns; a non-nullable field => NOT NULL. `on_conflict`
+	// (v104, was `if_not_exists`): 0 = an existing table of that name is an error, 1 = leave it alone
+	// (IF NOT EXISTS), 2 = REPLACE it (CREATE OR REPLACE). The host used to drop the table itself before a
+	// replace; since v104 the bridge decides, so a provider that can replace IN PLACE (Delta: a new version
+	// in the same log) does, and every other provider still gets drop + create. `pk_columns` / `unique_columns` carry key constraints as
 	// 0-based field indices into `columns`: `pk_columns` is one comma-separated
 	// group (e.g. "0,1", NULL/empty if none); `unique_columns` is one or more
 	// ';'-separated groups of comma-separated indices (e.g. "2;3,4"). `defaults`
@@ -213,7 +216,7 @@ typedef struct FabricatorVTable {
 	// REJECTS unknown keys — a WITH option is never silently ignored.
 	int32_t (*create_table)(FabricatorHandle handle, const char *const *schema_path, int32_t schema_path_len,
 	                        const char *table,
-	                        struct ArrowArrayStream *columns, int32_t if_not_exists, const char *pk_columns,
+	                        struct ArrowArrayStream *columns, int32_t on_conflict, const char *pk_columns,
 	                        const char *unique_columns, const char *defaults, const char *partition_columns,
 	                        const char *sort_columns, const char *identity_columns, const char *options_json,
 	                        char **err);
@@ -1542,7 +1545,7 @@ typedef struct FabricatorHostServices {
 // state blob is this many bytes + a 4-byte length prefix). Serialize() must fit within it.
 #define FABRICATOR_AGG_SPILL_CAP 1024
 
-#define FABRICATOR_ABI_VERSION 103
+#define FABRICATOR_ABI_VERSION 104
 
 // Signature of the managed bootstrap entry point loaded via hostfxr.
 // Returns 0 on success; fills *vtable. `size` is sizeof(FabricatorVTable) as seen

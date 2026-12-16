@@ -381,6 +381,29 @@ internal sealed class DeltaTableBinding : ITableBinding, IDeleteWhereShape
         }
     }
 
+    /// <summary>
+    /// The ONE exception to the first-wins pin: this transaction has just replaced the whole table itself
+    /// (CREATE OR REPLACE, either form, which is immediate and never buffered), so the version it committed is
+    /// what the transaction must read from now on. Without it a read taken BEFORE the replace kept the old
+    /// version: the transaction read the replaced rows back, a DELETE on the new rows deleted nothing, and one
+    /// on the old rows failed at COMMIT as a conflict with the transaction's own replace (MEASURED on 0.2.21).
+    /// </summary>
+    /// <remarks>The read set goes with the old pin: those reads were of a table this transaction then overwrote
+    /// blindly, so they can no longer conflict with anything, and keeping them would compare a later flush
+    /// against versions the transaction no longer reads. The caller guarantees nothing is buffered (a replace
+    /// is refused on a table with pending changes), and the cached open, delete shape and comment described the
+    /// replaced table.</remarks>
+    internal void RepinAfterOwnReplace(long version)
+    {
+        lock (_pinLock) { _pinned = version; }
+        ReadPredicates.Clear();
+        ReadWholeTable = false;
+        _deleteShape = null;
+        _tableCommentKnown = false;
+        _tableComment = null;
+        DropOpen();
+    }
+
     /// <summary>Drops the shared open table and KEEPS the pin — the mutating catalog entry points' release
     /// (see <see cref="DeltaTransaction.InvalidateOpens"/>; the asymmetry is load-bearing and gated).</summary>
     internal void DropOpen()

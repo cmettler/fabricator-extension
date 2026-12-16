@@ -4957,7 +4957,7 @@ optional_ptr<CatalogEntry> FabricatorSchemaEntry::CreateTable(CatalogTransaction
 	// (the SELECT). So "no rows written" was DuckDB's plan downgrade, not the provider swallowing a write —
 	// the write was never planned, and the begin_bulk path (where mode = Overwrite lives) is never entered
 	// in this shape. Only "no error" was ours. That same downgrade is why ONE check here covers both
-	// spellings. REPLACE (drops first) and IGNORE (forwarded to the provider) keep their own handling
+	// spellings. REPLACE and IGNORE (both forwarded to the provider, see on_conflict) keep their own handling
 	// below, so only ERROR_ON_CONFLICT is decided here.
 	//
 	// GetOrCreateEntry is the existence oracle rather than a bare table_types_ lookup, because a table can
@@ -4969,9 +4969,12 @@ optional_ptr<CatalogEntry> FabricatorSchemaEntry::CreateTable(CatalogTransaction
 		throw CatalogException::EntryAlreadyExists(CatalogType::TABLE_ENTRY, base.GetQualifiedName().Name());
 	}
 
-	if (replace) {
-		fabricator::DropTable(handle_, SchemaPathStrings(), base.GetQualifiedName().Name().GetIdentifierName(), /*if_exists=*/true);
-	}
+	// REPLACE is no longer a drop here (v104): the bridge decides. A provider that replaces IN PLACE (Delta) writes a
+	// new version in the same log, so history, the table's declaration and its change data feed continue, and a
+	// ROLLBACK leaves the replaced table rather than none; every other provider still gets drop + create, now from
+	// the bridge. Dropping here made a Delta table's CREATE OR REPLACE start a NEW log at v0, and inside a
+	// transaction the rollback then dropped that new table as one the transaction had created.
+	const int32_t on_conflict = replace ? 2 : (if_not_exists ? 1 : 0);
 
 	// Native CREATE TABLE ... PARTITIONED BY (cols): the column names (comma-separated) go to the provider
 	// (the Delta provider records them as partition columns; SQL Server / DAX ignore the arg).
@@ -4997,7 +5000,7 @@ optional_ptr<CatalogEntry> FabricatorSchemaEntry::CreateTable(CatalogTransaction
 	    fabricator::BoundaryClientProperties(context, ParentCatalog().Cast<FabricatorCatalog>().LosslessArrowBoundary()));
 	producer.SetNullability(nullable);
 	producer.Finish();
-	fabricator::CreateTable(handle_, SchemaPathStrings(), base.GetQualifiedName().Name().GetIdentifierName(), *producer.Stream(), if_not_exists, pk_arg, unique_arg,
+	fabricator::CreateTable(handle_, SchemaPathStrings(), base.GetQualifiedName().Name().GetIdentifierName(), *producer.Stream(), on_conflict, pk_arg, unique_arg,
 	                      defaults_arg, partition_arg, sort_arg, identity_arg, options_arg);
 
 	// Register the new table (also invalidates any cached entry) and return it.

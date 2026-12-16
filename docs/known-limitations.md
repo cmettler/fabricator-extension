@@ -451,6 +451,39 @@ engine) and the opt-in delta-rs provider; ewiceberg already read it as UTC. Gate
 a UTC+1 client at the first naive read. ⚠ A behaviour change for anyone on a non-UTC client who wrote LOCAL wall-clock
 times into a Delta AT clause: such a value is now read as UTC; write a TIMESTAMPTZ (or an offset) to mean local time.
 
+### ~~1.36~~ FIXED 2026-12-16 — `CREATE OR REPLACE TABLE t (columns)` on a Delta table started a new log; inside a transaction ROLLBACK left no table
+
+The host answered the column-list form with a drop followed by a create, for every provider. On Delta that started a
+NEW log at version 0 (history, time travel and the change data feed gone; the declaration replaced by the ATTACH
+defaults), while the AS SELECT form has always continued the log. Inside a transaction it was worse: the create counted
+as one the transaction had made, so `BEGIN; CREATE OR REPLACE TABLE t (…); ROLLBACK;` dropped it and left NO table
+(the old one was already gone), and a read of `t` before the replace pinned a version the new log did not have, so the
+next DML failed with *Delta log is incomplete*. Separately, for BOTH forms, a transaction that had read `t` before
+replacing it kept reading the replaced rows: a DELETE of a new row deleted nothing, one of an old row failed at COMMIT
+as a conflict with the transaction's own replace. All measured on 0.2.21; found by the IVM dbt materialization
+(fx-ivm docs/ivm/09 §11.3), where dbt's implicit transaction met it.
+
+Fix (ABI v104): the host passes `on_conflict = 2` and the bridge decides. The Delta provider replaces an existing table
+as the AS SELECT form does with no rows — a new version in the same log, the declaration and partitioning carried
+forward (PARTITIONED BY names a new one, dropping the partition column is refused with what to do), the change data
+feed recording the replaced rows as deletes — and a transaction that replaced a table reads the version it committed.
+A table the transaction itself created is still dropped by ROLLBACK. Every other provider (SQL Server, plugins) still
+gets drop + create, now from the bridge, on the same transaction connection (measured identical). Gate:
+`verify_delta_create_or_replace` (hermetic, both engines), fails on 0.2.21 at its first section.
+
+### 1.37 The change data feed reads older changes as NULL across a schema-changing replace of a column-mapped table
+
+A `CREATE OR REPLACE` (either form) that changes the schema of a table with column mapping `name` or `id` gives the new
+schema fresh field ids and physical names (engineered-wood's schema adoption; sound for the data, since the replace
+removes every old file). `delta.changes(...)` over a range that includes the replace then reads the change rows of
+EARLIER versions as NULL in every column (`_change_type` and `_commit_version` are right) — no error. Measured
+2026-12-16 on the AS SELECT form (every release since it continued the log) and, since 1.36, on the column-list form.
+Not affected: column mapping `none`, a replace that keeps the schema, `ALTER TABLE … ADD COLUMN` (which keeps the ids),
+and time travel (`AT (VERSION => n)` reads each version with its own schema). Not fixed: the change data reader would
+have to read each version's change files with the mapping in force at that version. Partial workaround, measured: a
+range that ends BEFORE the replace's `CHANGE COLUMNS` version reads right; the replace's own delete rows stay NULL in
+every range (their old values are what `AT (VERSION => <the version before the CHANGE COLUMNS commit>)` returns).
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

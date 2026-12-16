@@ -318,8 +318,9 @@ void ListSecretFields(ArrowArrayStream &out);
 // maps Arrow types to provider types and runs CREATE TABLE. `defaults` carries
 // literal column DEFAULTs as space-separated "<index> <payload>" pairs (payload
 // = base64(value-text) or "-" for DEFAULT NULL). Consumes `columns`.
+// `on_conflict`: 0 error, 1 IF NOT EXISTS, 2 REPLACE (the bridge decides how to replace; see abi.h).
 void CreateTable(FabricatorHandle handle, const std::vector<std::string> &schema_path, const std::string &table,
-                 ArrowArrayStream &columns, bool if_not_exists, const std::string &pk_columns, const std::string &unique_columns,
+                 ArrowArrayStream &columns, int32_t on_conflict, const std::string &pk_columns, const std::string &unique_columns,
                  const std::string &defaults, const std::string &partition_columns = "",
                  const std::string &sort_columns = "", const std::string &identity_columns = "",
                  const std::string &options_json = "");

@@ -5353,6 +5353,11 @@ Two more write options (also via `delta_write_options`):
   `merge` = append + **union** the new source columns (old rows read NULL); `overwrite` = replace data + **adopt**
   the incoming source schema (drop/add columns). And **`CREATE OR REPLACE` is a true replace** — the table adopts
   exactly the new SELECT's schema (a dropped column is gone, a new one appears), like DuckDB's drop+create.
+  Both forms, `… AS SELECT` and `CREATE OR REPLACE TABLE t (columns)`, **continue the table**: a new version in the
+  same log (older versions stay readable with `AT (VERSION => …)`, the change data feed records the replaced rows as
+  deletes), and the declaration — properties, partitioning — carries forward. Inside a transaction the replace is
+  immediate: the transaction reads the new table afterwards, and ROLLBACK does not undo it. (Until 0.2.21 the
+  column-list form dropped the table and started a new log, and a ROLLBACK left no table at all.)
   ```sql
   COPY (SELECT id, val, new_col FROM …) TO 'lake.main.t'
     (FORMAT mssql, CREATE_TABLE false, SCHEMA_MODE 'merge');       -- append + add new_col (old rows NULL)

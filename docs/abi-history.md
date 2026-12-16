@@ -1,4 +1,4 @@
-# ABI history — prior versions v16–v103
+# ABI history — prior versions v16–v104
 
 > Moved VERBATIM out of `CLAUDE.md` on 2026-07-29 (conservative split — see the commit message).
 > Append-only as-built history; the live summary + pointers stay in `CLAUDE.md`.
@@ -11,6 +11,21 @@
 > entries and the `table_*` session; v73: `table_info`/`table_stats` re-carried as ONE typed JSON doc each,
 > parsed with our own vcpkg yyjson, retiring the `ReadCapabilityFlag` string-find). v74 below is the
 > follow-on that finished the same job for ALTER.
+
+## v104 (2026-12-16) — `create_table`'s `if_not_exists` becomes `on_conflict`: the bridge decides a REPLACE
+
+Same slot and C type (`int32_t`); the values are now 0 = error, 1 = IF NOT EXISTS, 2 = REPLACE. The host used to
+answer `CREATE OR REPLACE TABLE t (columns)` itself, with `drop_table` followed by `create_table`; it now passes 2 and
+the bridge decides. A catalog implementing the internal `IReplaceTableInPlace` (Fabricator.Bridge) replaces the table
+itself; every other one gets `DropTable(ifExists: true)` + `CreateTable` from `Bootstrap.CreateTable`, on the same
+thread and so the same transaction connection, i.e. exactly what the host did (SQL Server: measured identical on the
+old and new build, a ROLLBACK still restores the old table). Only the Delta provider implements it: a replace of an
+existing table is the CTAS replace with no rows, a new version in the same log
+([delta-transactions.md](delta-transactions.md) §4, the CREATE OR REPLACE row). Why: on Delta the host's drop started a NEW
+log at v0, so `BEGIN; CREATE OR REPLACE TABLE t (…); ROLLBACK;` left NO table and a read before the replace made the
+next DML fail with "Delta log is incomplete" (both MEASURED on 0.2.21). The version moves because an old bridge would
+read 2 as IF NOT EXISTS (non-zero) while the new host no longer drops: CREATE OR REPLACE would silently keep the old
+table. Gate: `verify_delta_create_or_replace` (hermetic, both engines).
 
 ## v103 (2026-11-14) — `join_filter_lookup`: a hash join's runtime filter, asked by the provider
 

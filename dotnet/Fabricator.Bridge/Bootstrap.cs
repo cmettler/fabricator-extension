@@ -91,7 +91,7 @@ public static unsafe class Bootstrap
                             () => OneRowStream(probeSchema, Interlocked.Increment(ref _lazyOpens) - 1),
                             probeSchema);
 
-        vtable->AbiVersion = 103;
+        vtable->AbiVersion = 104;
         vtable->OpenCatalog = &OpenCatalog;
         vtable->CloseCatalog = &CloseCatalog;
         vtable->ExecuteQuery = &ExecuteQuery;
@@ -991,7 +991,7 @@ public static unsafe class Bootstrap
 
     [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
     private static int CreateTable(nint handle, byte** schemaPath, int schemaPathLen, byte* table,
-                                   CArrowArrayStream* columns, int ifNotExists,
+                                   CArrowArrayStream* columns, int onConflict,
                                    byte* pkColumns, byte* uniqueColumns, byte* defaults, byte* partitionColumns,
                                    byte* sortColumns, byte* identityColumns, byte* optionsJson, byte** err)
     {
@@ -1016,7 +1016,21 @@ public static unsafe class Bootstrap
             // We own the C stream; read its schema (the column layout) and release it. The text-column SQL
             // type (mssql_ctas_text_type / mssql_default_varchar_length) is read from the settings store in C#.
             using var stream = CArrowArrayStreamImporter.ImportArrayStream(columns);
-            catalog.CreateTable(path, tableName, stream.Schema, ifNotExists != 0, pk, uniques, defaultSpec,
+            // on_conflict (v104): 0 error, 1 IF NOT EXISTS, 2 REPLACE. A REPLACE used to be a drop issued by the
+            // host before this call; it is decided here now, so a provider that replaces IN PLACE (Delta: a new
+            // version in the same log, see IReplaceTableInPlace) can, and every other one gets the old drop +
+            // create, on the same thread and so on the same transaction connection.
+            if (onConflict == 2)
+            {
+                if (catalog is IReplaceTableInPlace inPlace)
+                {
+                    inPlace.ReplaceTable(path, tableName, stream.Schema, pk, uniques, defaultSpec, partition, sort,
+                                         identity, options);
+                    return FabricatorStatus.Ok;
+                }
+                catalog.DropTable(path, tableName, ifExists: true);
+            }
+            catalog.CreateTable(path, tableName, stream.Schema, onConflict == 1, pk, uniques, defaultSpec,
                                 partition, sort, identity, options);
             return FabricatorStatus.Ok;
         }
