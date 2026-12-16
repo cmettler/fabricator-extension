@@ -1,0 +1,589 @@
+# name: test/verify_ivm_sqlserver_sources.test
+# description: EXPERIMENT (docs/ivm/09-table-function.md §9, step 3): ivm_delta over SQL Server sources. A view over two
+#              system-versioned (temporal) tables, checked after every run against the view recomputed by fabricator
+#              AT (TIMESTAMP => the run's sealed cursor), including a transaction held open by another connection while
+#              a run passes; a view over a CDC-captured table (initial load refused while the capture job runs, exact
+#              once it is stopped; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
+#              table joined to a temporal SQL Server table; and the refusals (large-value columns under CDC, a table
+#              that delivers no changes, exactly_once without a snapshot).
+#              Needs the SQL Server rig with SQL Server Agent (MSSQL_TESTDB_DSN; the capture job must start), a payload
+#              published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1. It enables CDC on the test
+#              database and disables it again at the end (a captured table left behind keeps the capture job busy);
+#              a run that fails part-way leaves CDC on and its tables behind until the next run's setup removes them.
+# group: [fabricator]
+
+require fabricator
+
+require json
+
+require parquet
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env MSSQL_TESTDB_DSN
+
+# ---- 0. setup: no CDC left from an earlier run (retried: sp_cdc_disable_db contends with a running capture job for
+#      the log scan, see verify_mssql_cdc), then the tables. Raw connection string: nothing attached yet ----
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'DECLARE @t int = 0; WHILE @t < 10 BEGIN SET @t = @t + 1; BEGIN TRY IF EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID() AND is_cdc_enabled = 1) EXEC sys.sp_cdc_disable_db; BREAK; END TRY BEGIN CATCH IF @t >= 10 THROW; WAITFOR DELAY ''00:00:01''; END CATCH END');
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'IF OBJECT_ID(''dbo.ivs_orders'') IS NOT NULL BEGIN ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_orders; DROP TABLE dbo.ivs_orders_hist; END;
+  IF OBJECT_ID(''dbo.ivs_customers'') IS NOT NULL BEGIN ALTER TABLE dbo.ivs_customers SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_customers; DROP TABLE dbo.ivs_customers_hist; END;
+  DROP TABLE IF EXISTS dbo.ivc_pay; DROP TABLE IF EXISTS dbo.ivc_lob; DROP TABLE IF EXISTS dbo.ivc_plain;');
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'CREATE TABLE dbo.ivs_customers (cust INT NOT NULL PRIMARY KEY, segment NVARCHAR(20) NOT NULL,
+    vf DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, vt DATETIME2(7) GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
+    PERIOD FOR SYSTEM_TIME (vf, vt)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.ivs_customers_hist));
+  CREATE TABLE dbo.ivs_orders (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL, region NVARCHAR(20) NOT NULL, amount DECIMAL(18,2) NOT NULL,
+    vf DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, vt DATETIME2(7) GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
+    PERIOD FOR SYSTEM_TIME (vf, vt)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.ivs_orders_hist));
+  INSERT INTO dbo.ivs_customers (cust, segment) VALUES (1, ''retail''), (2, ''corp''), (3, ''retail'');
+  INSERT INTO dbo.ivs_orders (id, cust, region, amount) VALUES (10, 1, ''eu'', 5.50), (11, 2, ''us'', 7.25), (12, 3, ''eu'', 1.00);
+  CREATE TABLE dbo.ivc_pay (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL, amount DECIMAL(18,2) NOT NULL);
+  INSERT INTO dbo.ivc_pay VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5);
+  CREATE TABLE dbo.ivc_lob (id INT NOT NULL PRIMARY KEY, note NVARCHAR(MAX));
+  CREATE TABLE dbo.ivc_plain (id INT NOT NULL PRIMARY KEY);');
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/lake' AS lake (TYPE fabricator, PROVIDER 'delta', change_data_feed true);
+
+# ═══ 1. a view over two TEMPORAL tables ══════════════════════════════════════════════════════════════════════════
+
+statement ok
+CREATE TABLE mv_t (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+SET VARIABLE run_t = NULL::BIGINT;
+
+# the run's sealed cursor (UTC) and the view recomputed by fabricator at it (FOR SYSTEM_TIME AS OF on the server)
+statement ok
+SET VARIABLE tt = TIMESTAMP '2000-01-01';
+
+statement ok
+CREATE MACRO truth_t() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM db.dbo.ivs_orders AT (TIMESTAMP => getvariable('tt'))) o
+  JOIN (SELECT * FROM db.dbo.ivs_customers AT (TIMESTAMP => getvariable('tt'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+statement ok
+CREATE MACRO sales_t(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'db.dbo.ivs_orders', 'customers': 'db.dbo.ivs_customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_t', committed_run := committed);
+
+# the sealed cursor trails now by a second: wait past it, so the rows written above are inside it
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+# ---- 1.1 first run: 'R', the period columns are not view columns, the cursor is a sealed instant ----
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(NULL);
+
+query TTTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.sources.orders.kind'),
+       json_extract_string(_ivm_cursor, '$.sources.orders.time') = json_extract_string(_ivm_cursor, '$.sources.customers.time'),
+       json_extract_string(_ivm_cursor, '$.sources.orders.time') LIKE '____-__-__ __:__:__._______'
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	temporal	true	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+query I
+SELECT count(*) FROM mv_t;
+----
+2
+
+# ---- 1.2 an insert, an update, a delete, a customer moving segment: a delete is a -1 with no +1, read from the
+#      history table, no comparison with the base table ----
+
+statement ok
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivs_orders (id, cust, region, amount) VALUES (13, 1, ''us'', 2.00);
+  UPDATE dbo.ivs_orders SET amount = 6.00 WHERE id = 10; DELETE FROM dbo.ivs_orders WHERE id = 11;
+  UPDATE dbo.ivs_customers SET segment = ''corp'' WHERE cust = 3;');
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query T
+SELECT _ivm_op FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+# the us group of corp lost its only order (11), the eu group moved from retail to corp with customer 3
+query TTIT
+SELECT segment, region, n, total FROM mv_t ORDER BY ALL;
+----
+corp	eu	1	1.00
+retail	eu	1	6.00
+retail	us	1	2.00
+
+# ---- 1.3 a transaction held open by another connection holds the cursor back to its begin, so its row arrives
+#      in the run after its commit (it carries its BEGIN time, before any cursor taken while it was open) ----
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO db.dbo.ivs_orders (id, cust, region, amount) VALUES (14, 2, 'us', 3.00);
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query T
+SELECT json_extract_string(_ivm_cursor, '$.sources.orders.note') LIKE 'held back by a transaction open since %'
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+true
+
+query I
+SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D');
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok con2
+COMMIT;
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TTIT
+SELECT segment, region, n, total FROM d WHERE _ivm_op = 'U';
+----
+corp	us	1	3.00
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+# ---- 1.4 a run without change: no rows, the cursor moves on ----
+
+statement ok
+SET VARIABLE t_before = getvariable('tt');
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query IT
+SELECT (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D')),
+       (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP > getvariable('t_before') FROM d WHERE _ivm_op = 'C');
+----
+0	true
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# ═══ 2. a view over a CDC-captured table ═════════════════════════════════════════════════════════════════════════
+
+statement ok
+SELECT target, changed FROM db.cdc.enable_database();
+
+statement ok
+SELECT target, changed FROM db.cdc.enable('dbo.ivc_pay');
+
+statement ok
+SELECT target, changed FROM db.cdc.enable('dbo.ivc_lob');
+
+statement ok
+CREATE TABLE mv_c (cust INTEGER, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+SET VARIABLE run_c = NULL::BIGINT;
+
+statement ok
+CREATE MACRO pay_c(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cust, COUNT(*) AS n, SUM(amount) AS total FROM pay GROUP BY cust',
+  sources := {'pay': 'db.dbo.ivc_pay'}, key := 'cust', state := '${FABRICATOR_DELTA_WRITE_DIR}/state_c',
+  committed_run := committed);
+
+# the capture job starts on its own once a table is captured; wait until SQL Server Agent runs it (and a moment more,
+# for it to take the log scan)
+statement ok
+SELECT fabricator_exec('db', 'DECLARE @i int = 0; WHILE @i < 40 AND NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) BEGIN WAITFOR DELAY ''00:00:00.500''; SET @i += 1; END;
+  IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) THROW 50000, ''the capture job did not start: is SQL Server Agent running?'', 1;
+  WAITFOR DELAY ''00:00:02'';');
+
+# ---- 2.1 while the capture job runs, the initial load would be at-least-once: refused, nothing read ----
+
+statement error
+CREATE TEMP TABLE dc AS SELECT * FROM pay_c(NULL);
+----
+exactly_once := true, but the capture log scan cannot run
+
+statement ok
+SELECT fabricator_exec('db', 'EXEC sys.sp_cdc_stop_job @job_type = N''capture'';
+  DECLARE @i int = 0; WHILE @i < 40 AND EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) BEGIN WAITFOR DELAY ''00:00:00.500''; SET @i += 1; END;');
+
+# ---- 2.2 with the job stopped the handoff is exact: 'R' over the whole table, the cursor the handoff position ----
+
+statement ok
+CREATE TEMP TABLE dc AS SELECT * FROM pay_c(NULL);
+
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.sources.pay.kind'),
+       length(json_extract_string(_ivm_cursor, '$.sources.pay.position'))
+FROM dc WHERE _ivm_op IN ('C', 'R');
+----
+R	cdc	42
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_c WHERE EXISTS (SELECT 1 FROM dc WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_c t USING (SELECT * FROM dc WHERE _ivm_op IN ('U', 'D')) s ON t.cust = s.cust
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.cust, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_c = (SELECT _ivm_run FROM dc WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_c EXCEPT ALL SELECT cust, COUNT(*), SUM(amount) FROM db.dbo.ivc_pay GROUP BY cust)),
+       (SELECT count(*) FROM (SELECT cust, COUNT(*), SUM(amount) FROM db.dbo.ivc_pay GROUP BY cust EXCEPT ALL SELECT * FROM mv_c));
+----
+0	0
+
+# ---- 2.3 an insert, an update, a delete, and an update of the GROUP column (the before image retracts the old
+#      group: images 'both'); captured with capture_now() since the job is stopped ----
+
+statement ok
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivc_pay VALUES (4, 2, 1); UPDATE dbo.ivc_pay SET amount = 11 WHERE id = 1;
+  DELETE FROM dbo.ivc_pay WHERE id = 2; UPDATE dbo.ivc_pay SET cust = 3 WHERE id = 3;');
+
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE dc;
+
+statement ok
+CREATE TEMP TABLE dc AS SELECT * FROM pay_c(getvariable('run_c'));
+
+query TI
+SELECT _ivm_op, length(json_extract_string(_ivm_cursor, '$.sources.pay.position')) FROM dc WHERE _ivm_op IN ('C', 'R');
+----
+C	20
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_c t USING (SELECT * FROM dc WHERE _ivm_op IN ('U', 'D')) s ON t.cust = s.cust
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.cust, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_c = (SELECT _ivm_run FROM dc WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_c EXCEPT ALL SELECT cust, COUNT(*), SUM(amount) FROM db.dbo.ivc_pay GROUP BY cust)),
+       (SELECT count(*) FROM (SELECT cust, COUNT(*), SUM(amount) FROM db.dbo.ivc_pay GROUP BY cust EXCEPT ALL SELECT * FROM mv_c));
+----
+0	0
+
+query IIT
+SELECT * FROM mv_c ORDER BY cust;
+----
+1	1	11.00
+2	1	1.00
+3	1	5.00
+
+# ---- 2.4 a run without change: no rows ----
+
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE dc;
+
+statement ok
+CREATE TEMP TABLE dc AS SELECT * FROM pay_c(getvariable('run_c'));
+
+query I
+SELECT count(*) FROM dc WHERE _ivm_op IN ('U', 'D');
+----
+0
+
+# ---- 2.5 refusals ----
+
+# a large-value column has no before image unless the update touched it
+statement error
+SELECT * FROM ivm_delta('SELECT id FROM l', sources := {'l': 'db.dbo.ivc_lob'}, key := 'id',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', committed_run := NULL);
+----
+large-value columns (note)
+
+# neither temporal nor captured
+statement error
+SELECT * FROM ivm_delta('SELECT id FROM p', sources := {'p': 'db.dbo.ivc_plain'}, key := 'id',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/state_x', committed_run := NULL);
+----
+neither system-versioned nor captured by CDC
+
+# exactly_once belongs to a snapshot
+statement error
+SELECT * FROM db.cdc.changes('dbo.ivc_pay', exactly_once := true);
+----
+exactly_once := true applies to the snapshot handoff, and this read takes no snapshot
+
+# ═══ 3. a MIXED view: a Delta table joined to a temporal SQL Server table ═════════════════════════════════════════
+
+statement ok
+CREATE TABLE lake.main.cust AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'corp')) v(cust, segment);
+
+statement ok
+CREATE TABLE mv_m (segment VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+SET VARIABLE run_m = NULL::BIGINT;
+
+statement ok
+SET VARIABLE vm = 0;
+
+statement ok
+CREATE MACRO truth_m() AS TABLE
+  SELECT cu.segment, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM db.dbo.ivs_orders AT (TIMESTAMP => getvariable('tt'))) o
+  JOIN (SELECT * FROM lake.main.cust AT (VERSION => getvariable('vm'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+statement ok
+CREATE MACRO mixed(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, COUNT(*) AS n, SUM(o.amount) AS total FROM orders o JOIN cust cu ON o.cust = cu.cust GROUP BY cu.segment',
+  sources := {'orders': 'db.dbo.ivs_orders', 'cust': 'lake.main.cust'}, key := 'segment',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/state_m', committed_run := committed);
+
+statement ok
+CREATE TEMP TABLE dm AS SELECT * FROM mixed(NULL);
+
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.sources.orders.kind'), json_extract_string(_ivm_cursor, '$.sources.cust.kind')
+FROM dm WHERE _ivm_op IN ('C', 'R');
+----
+R	temporal	delta
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_m WHERE EXISTS (SELECT 1 FROM dm WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_m t USING (SELECT * FROM dm WHERE _ivm_op IN ('U', 'D')) s ON t.segment = s.segment
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_m = (SELECT _ivm_run FROM dm WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM dm WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vm = (SELECT json_extract(_ivm_cursor, '$.sources.cust.version')::BIGINT FROM dm WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_m EXCEPT ALL SELECT * FROM truth_m())),
+       (SELECT count(*) FROM (SELECT * FROM truth_m() EXCEPT ALL SELECT * FROM mv_m));
+----
+0	0
+
+# both sides change: an order on the server, a customer's segment in the lake
+statement ok
+SELECT fabricator_exec('db', 'UPDATE dbo.ivs_orders SET amount = 9.00 WHERE id = 13; DELETE FROM dbo.ivs_orders WHERE id = 12;');
+
+statement ok
+UPDATE lake.main.cust SET segment = 'gov' WHERE cust = 2;
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE dm;
+
+statement ok
+CREATE TEMP TABLE dm AS SELECT * FROM mixed(getvariable('run_m'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_m t USING (SELECT * FROM dm WHERE _ivm_op IN ('U', 'D')) s ON t.segment = s.segment
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM dm WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vm = (SELECT json_extract(_ivm_cursor, '$.sources.cust.version')::BIGINT FROM dm WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_m EXCEPT ALL SELECT * FROM truth_m())),
+       (SELECT count(*) FROM (SELECT * FROM truth_m() EXCEPT ALL SELECT * FROM mv_m));
+----
+0	0
+
+query TIT
+SELECT * FROM mv_m ORDER BY segment;
+----
+gov	1	3.00
+retail	2	15.00
+
+# ═══ 4. teardown: CDC off again (the capture job would keep scanning), the tables gone ═══════════════════════════
+
+statement ok
+DETACH db;
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'DECLARE @t int = 0; WHILE @t < 10 BEGIN SET @t = @t + 1; BEGIN TRY IF EXISTS (SELECT 1 FROM sys.databases WHERE database_id = DB_ID() AND is_cdc_enabled = 1) EXEC sys.sp_cdc_disable_db; BREAK; END TRY BEGIN CATCH IF @t >= 10 THROW; WAITFOR DELAY ''00:00:01''; END CATCH END');
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_orders; DROP TABLE dbo.ivs_orders_hist;
+  ALTER TABLE dbo.ivs_customers SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_customers; DROP TABLE dbo.ivs_customers_hist;
+  DROP TABLE dbo.ivc_pay; DROP TABLE dbo.ivc_lob; DROP TABLE dbo.ivc_plain;');

@@ -291,7 +291,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         var committedRun = _marker is null ? _committed : _marker.ReadCommitted();
 
         // Restore the committed run's state, or start from nothing (reset).
-        Dictionary<string, long>? restored = null;
+        Dictionary<string, string?>? restored = null;
         string? resetReason = null;
         if (committedRun is not long committed)
         {
@@ -314,26 +314,23 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                 else
                 {
                     await Snapshot.ReadAsync(program.Circuit, fs, ct).ConfigureAwait(false);
-                    restored = JsonSerializer.Deserialize<Dictionary<string, long>>(meta["cursors"])
+                    restored = ReadCursors(meta["cursors"])
                                ?? throw new InvalidDataException($"run {committed}: no cursors in the snapshot.");
                 }
             }
         }
 
-        // Pin every source now, then read up to the pinned versions only.
-        var cursors = new Dictionary<string, long>(StringComparer.Ordinal);
+        // Pin every source now (one cut per catalog), then read up to the pins only.
+        var pins = new IvmPins();
+        var pinned = _sources.ToDictionary(s => s.Alias, s => s.Pin(pins), StringComparer.Ordinal);
+        var cursors = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var notes = new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach (var source in _sources)
         {
-            cursors[source.Alias] = source.LatestVersion();
-        }
-
-        foreach (var source in _sources)
-        {
-            var to = cursors[source.Alias];
-            IEnumerable<SourceChunk> chunks;
+            SourceRead read;
             if (restored is null)
             {
-                chunks = source.ReadAt(to);
+                read = source.ReadAll(pinned[source.Alias]);
             }
             else
             {
@@ -343,23 +340,27 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                         $"run {committedRun}: no cursor for source '{source.Alias}' in the snapshot.");
                 }
 
-                if (to < from)
-                {
-                    throw new InvalidOperationException(
-                        $"{IvmDeltaFunction.FunctionName}: source '{source.Alias}' = '{source.Given}' is at version "
-                        + $"{to}, the state of run {committedRun} at {from}. Rebuild from nothing "
-                        + "(committed_run := NULL, or reset the target's marker).");
-                }
-
-                chunks = to == from ? System.Array.Empty<SourceChunk>() : source.ReadChanges(from, to);
+                read = source.ReadChanges(from, pinned[source.Alias], committedRun!.Value);
             }
 
+            cursors[source.Alias] = read.Cursor;
+            notes[source.Alias] = read.Note ?? pins.NoteFor(source);
             var input = program.Table(source.Alias);
-            foreach (var chunk in chunks)
+            for (var i = 0; i < read.Chunks.Count; i++)
             {
+                var chunk = read.Chunks[i];
                 try
                 {
                     input.PushArrow(chunk.Data, chunk.Weights);
+                }
+                catch
+                {
+                    foreach (var rest in read.Chunks.Skip(i + 1))
+                    {
+                        rest.Owner.Dispose();
+                    }
+
+                    throw;
                 }
                 finally
                 {
@@ -393,7 +394,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
             @base = committedRun,
             reset = resetReason,
             marker = _marker?.Describe(),
-            sources = _sources.ToDictionary(s => s.Alias, s => new { table = s.Given, version = cursors[s.Alias] }),
+            sources = _sources.ToDictionary(s => s.Alias, s => SourceJson(s, cursors[s.Alias], notes[s.Alias])),
         });
         var marker = restored is null ? "R" : "C";
         var result = new List<RecordBatch>();
@@ -409,6 +410,38 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
         result.Add(WithRunColumns(output.Marker, marker, run, committedRun, cursorJson));
         return result;
+    }
+
+    /// <summary>The cursors of a snapshot: strings, or the numbers a run before the other source kinds wrote.</summary>
+    private static Dictionary<string, string?>? ReadCursors(string json)
+    {
+        var raw = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(json);
+        return raw?.ToDictionary(
+            p => p.Key,
+            p => p.Value.ValueKind switch
+            {
+                JsonValueKind.Number => p.Value.GetRawText(),
+                JsonValueKind.String => p.Value.GetString(),
+                JsonValueKind.Null => null,
+                _ => throw new InvalidDataException($"a cursor of an unexpected kind: {p.Value.GetRawText()}"),
+            },
+            StringComparer.Ordinal);
+    }
+
+    private static Dictionary<string, object?> SourceJson(IvmSource s, string? cursor, string? note)
+    {
+        var d = new Dictionary<string, object?>
+        {
+            ["table"] = s.Given,
+            ["kind"] = s.Kind,
+            [s.CursorName] = s.CursorJson(cursor),
+        };
+        if (note is not null)
+        {
+            d["note"] = note;
+        }
+
+        return d;
     }
 
     private (RecordBatch Upserts, RecordBatch Deletes, RecordBatch Marker) Consolidate(CompiledProgram program)

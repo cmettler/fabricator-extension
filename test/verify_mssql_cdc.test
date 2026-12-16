@@ -510,6 +510,14 @@ SELECT * FROM c0_nocdc.cdc.capture_now();
 ----
 change data capture is not enabled on this database
 
+# exactly_once := true (refuse an at-least-once snapshot handoff instead of logging it, docs/ivm/09 §9) belongs to a
+# snapshot read, and is refused at BIND without one. Its execute-time refusal needs a RUNNING capture job, which this
+# suite deliberately does not depend on (§14 above); test/verify_ivm_sqlserver_sources.test gates it.
+statement error
+SELECT * FROM c1.cdc.changes('dbo.cdc_snap', exactly_once := true);
+----
+exactly_once := true applies to the snapshot handoff, and this read takes no snapshot
+
 # And that all four setup functions exist as TABLE functions. ⚠ Not `has_side_effects` — that column is NULL
 # for a table function (it is a scalar-volatility concept), so asserting it would assert nothing. The reason
 # these are table functions rather than scalars is that they REPORT: a scalar would have to be VOLATILE to

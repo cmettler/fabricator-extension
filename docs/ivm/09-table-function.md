@@ -141,8 +141,8 @@ target's row ids inside the view's state, i.e. the circular mapping dbsp-net's s
 | source | cursor | changes | initial load / verification | status |
 |---|---|---|---|---|
 | Delta, our provider | version | `<cat>.delta.changes(..., starting_version, ending_version)`; insert / postimage +1, delete / preimage −1 | `AT (VERSION => v)` | **built (step 1)**, needs change data feed |
-| SQL Server temporal | sealed time | the three-branch query of [08](08-dbspnet-spike.md) | `AT (TIMESTAMP => t)` | step 3 |
-| SQL Server CDC | LSN (10 bytes) | **`db.cdc.changes(...)`** (our reader), `images := 'both'`, `ending_position` pinned to `db.cdc.max_position()` first | `include := 'snapshot'` + its handoff position | step 3 |
+| SQL Server temporal | sealed time | the three-branch query of [08](08-dbspnet-spike.md) | `AT (TIMESTAMP => t)` | **built (step 3, §9)** |
+| SQL Server CDC | LSN (10 bytes) | **`db.cdc.changes(...)`** (our reader), `images := 'both'`, `ending_position` pinned to `db.cdc.max_position()` first | `include := 'snapshot+changes'`, `exactly_once := true` | **built (step 3, §9)** |
 | DuckLake | snapshot id | `ducklake_table_changes` | `AT (VERSION => s)` | later |
 | native DuckDB table | — | none | — | refused |
 
@@ -156,6 +156,14 @@ capture instances read as one stream and the schema-change check. Two things to 
   idempotent sink, **wrong for a Z-set**: a row delivered twice counts twice in the view. The adapter must refuse a
   handoff that was not exactly-once (or fall back to a temporal source); a Z-set mode of `cdc.changes` with an
   exact handoff is step 5 of [00-overview.md](00-overview.md) §7.
+
+**One base table in several views** (the user's question, 2026-12-16): no conflict. A CDC snapshot is not consumed
+(nothing on the server records that one was taken, README `cdc.changes`), and neither is the change table: SQL Server
+CDC has no reader registration (no replication slot, no consumer group); only the cleanup job removes changes, by age.
+Every `ivm_delta` takes its own snapshot with its own handoff and keeps its own cursor in its own state. The costs: one
+read of the change table per view and run, and the slowest view must refresh within the retention (3 days by
+default), or its cursor falls below the floor and the run is refused (a reset then re-snapshots). A temporal source is
+read the same way: every view keeps its own sealed instant.
 
 There is no instant common to SQL Server and OneLake. The view's state is "the view over A at version 12 and B at
 time t", which is the cursor vector in `_ivm_cursor`; time travel to that vector recomputes the view for a check
@@ -225,7 +233,7 @@ PolyBase Delta suites would be the ones to run before shipping). The default pay
 |---|---|---|
 | 1 | in-process run: `Fabricator.Ivm` loads dbsp-net in the bridge (DatabaseDecimal check), `ivm_delta` over Delta with change data feed into a native DuckDB target, checked against time travel | **built** (§6) |
 | 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **built** (§8): Delta, DuckDB and SQL Server targets; the SQL Server one needed a fabricator fix first (§8.2, §8.3) |
-| 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | |
+| 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | **built** (§9) |
 | 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | |
 | 5 | dbt materialization with a chain of two models | |
 
@@ -308,3 +316,81 @@ MEASURED on the fix, with the committed `Fabricator.Ivm` freshly built; on the 0
 fails at line 189 (the first incremental merge changed nothing). Not measured: two such transactions OPEN at once on
 SQL Server (the second's marker UPDATE should wait for the first's row lock and then find no row; the suite runs them
 one after the other).
+
+## 9. Step 3 as built (2026-12-16): SQL Server sources, temporal and CDC
+
+A `sources` entry on a SQL Server catalog resolves to a **temporal** source when the table is system-versioned and to
+a **CDC** source when it is captured (temporal wins when both: its initial load is exact without stopping anything).
+A table that is neither is refused with both ways to make it a source. Code: `IvmSqlServerSources.cs`
+(`TemporalSource`, `CdcSource`, `IvmPins`), `IvmSource.cs` (now the base class, `DeltaSource`). Cursors are strings in
+the snapshot (a Delta version, a sealed instant, a CDC position; a snapshot written by step 1/2 with numbers still
+restores). `_ivm_cursor.sources.<alias>` gains `kind` and the cursor under `version` / `time` / `position`, plus
+`note` when a temporal cursor was held back.
+
+**Temporal.** Cursor = a sealed UTC instant, `min(now, begin of the oldest open user transaction) − 1 s`, one per
+catalog and run (`IvmPins`), from `sys.dm_tran_active_transactions` (needs `VIEW SERVER PERFORMANCE STATE`; the begin
+time is server-local and shifted by the server's offset). Reset: `FOR SYSTEM_TIME AS OF` the bound; change: the
+three-branch query of [08](08-dbspnet-spike.md) §2.2 over the table and its history, one statement. The period columns
+are left out of the view's columns (the end column of a version reads differently before and after it ends, so a
+row pushed +1 and later −1 would not cancel). Every read goes through `fabricator_query` with the T-SQL inside
+`EXEC sp_executesql N'SET TRANSACTION ISOLATION LEVEL SNAPSHOT; ...'`, and the rows are cast to the types the catalog
+reports (the circuit's tables are declared from those). Needs `ALLOW_SNAPSHOT_ISOLATION` (refused with the
+`ALTER DATABASE` otherwise).
+
+**CDC.** Reset: `cdc.changes(include := 'snapshot+changes', images := 'both', exactly_once := true)`; the cursor is
+the largest `_position` read (the handoff, or the last change after it); no row at all leaves the cursor NULL and the
+table is snapshotted again next run (exact: it contributed nothing). Change: from the cursor (exclusive) to the
+catalog's pinned `max_position()`, `images := 'both'`. Tables with `varchar(max)` / `nvarchar(max)` /
+`varbinary(max)` / xml / text columns are refused (the before image omits such a column when the update did not touch
+it, so the −1 would not cancel). **New in fabricator:** `cdc.changes(..., exactly_once := true)` refuses the
+snapshot when the capture log scan cannot run under the lock (the at-least-once case, until now only a WARNING in the
+log), before any row is read; refused at bind without a snapshot. README §`cdc.changes`.
+
+### 9.1 MEASURED
+
+- **The isolation level leaks into the connection pool** (docker SQL Server 2025, `sys.dm_exec_requests` of the
+  running request): `fabricator_query(db, 'SET TRANSACTION ISOLATION LEVEL SNAPSHOT; SELECT ...')` ran at level 5,
+  and the NEXT, unrelated `fabricator_query` on the pooled connection also at 5, and the one after. Inside
+  `sp_executesql` the level was 5 during the call and 2 again afterwards; a trailing `SET ... READ COMMITTED` also
+  restores it, but not when the read stops part-way. ⚠ `sys.dm_exec_sessions` showed 2 inside both: it reports the
+  level at the start of the batch, so it cannot measure this. Side finding for fabricator, not fixed: a user's own
+  `SET TRANSACTION ISOLATION LEVEL` in `fabricator_query` / `fabricator_exec` changes later statements of others.
+- **A temporal row carries its transaction's BEGIN time, and the DMV lists the transaction before its first write:**
+  a session ran `BEGIN TRAN`, waited 4 s, inserted, committed; the row's `vf` was the BEGIN instant (11:30:13.010),
+  not the insert (11:30:17.013), and a second session saw the transaction in `sys.dm_tran_active_transactions` at
+  +2 s with that begin time. So the bound holds such a transaction back. (The rig runs in UTC: the offset shift is not
+  exercised.)
+- **While the capture job runs, the exact initial load is refused** (22903, the job holds `sp_replcmds`), nothing read;
+  with the job stopped, the same call is exact.
+- Gate `test/verify_ivm_sqlserver_sources.test` (gated FABRICATOR_IVM + MSSQL_TESTDB_DSN, **171 assertions**, ~37 s):
+  a view over two temporal tables (reset; insert / update / delete / a customer moving segment; a transaction held open
+  by a second connection: the run reports `held back by a transaction open since ...`, the row arrives in the run
+  after the commit; a run without change), each applied run compared with the view recomputed by fabricator
+  `AT (TIMESTAMP => cursor)`, both ways; a view over a CDC table (refused while the capture job runs, exact after
+  stopping it, then an insert / update / delete / an update of the group column, captured with `capture_now()`,
+  compared with the live table); a mixed view, a Delta table joined to a temporal SQL Server table, compared with
+  `AT (VERSION)` + `AT (TIMESTAMP)`; refusals (large-value column under CDC, a table that delivers no changes,
+  `exactly_once` without a snapshot). It enables CDC on the test database and disables it at the end.
+  **Mutants caught:** the bound ignoring open transactions (the held row never arrives: 0 rows instead of 1), CDC with
+  `images := 'after'` (the old group is not retracted), the temporal retraction weighing +1, the exactly-once refusal
+  switched off.
+- `verify_mssql_cdc` 735 → **736** (the bind refusal). Unchanged on the new payload: `verify_ivm_delta` 130 (one
+  expected message updated: a native table now "delivers no changes"), `verify_ivm_delta_commit` 173,
+  `verify_ivm_delta_mssql` 101. C++: the shared 0.2.21 build; payload `build/scratch/ivm` (`-IncludeIvm`).
+
+### 9.2 Not built / not measured
+
+- **The initial load of a CDC source needs the capture job stopped** (or a database whose job is not continuous, e.g.
+  Azure SQL Database). The fix that works with the job running: under the lock, read the log end and wait (after
+  releasing the lock) until the capture watermark passes it, instead of scanning (doc [08](08-dbspnet-spike.md) §6
+  open 1; step 5 of [00-overview.md](00-overview.md) §7). Not built.
+- A large-value column under CDC could take its unrecorded before-image value from the paired after image (an
+  untouched column did not change). Not built: refused.
+- The temporal bound on a server that does not run in UTC; a CDC table empty at its reset (the NULL cursor path);
+  concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
+  `verify_mssql_cdc`, not on a test here).
+- A temporal source and the truth check share fabricator's `AT (TIMESTAMP)`, which reads at READ COMMITTED: with
+  concurrent writers that read can see a version in both the table and its history (INFERRED from the same race
+  `TemporalSource` avoids with snapshot isolation; not measured for `AT`).
+- After a reset, the sources of one view can sit at different positions (each CDC table has its own handoff); from the
+  next run on, all tables of a database are read to one pinned watermark / bound.

@@ -85,6 +85,31 @@ internal static class HostSql
         }
     }
 
+    /// <summary>Row 0 with every column as text (the query casts them), or null when there is no row.</summary>
+    public static string?[]? FirstRowStrings(string sql)
+    {
+        var batches = ReadAll(sql);
+        try
+        {
+            if (batches.Count == 0)
+            {
+                return null;
+            }
+
+            var b = batches[0];
+            return Enumerable.Range(0, b.ColumnCount)
+                .Select(i => b.Column(i) is StringArray s && !s.IsNull(0) ? s.GetString(0) : null)
+                .ToArray();
+        }
+        finally
+        {
+            foreach (var b in batches)
+            {
+                b.Dispose();
+            }
+        }
+    }
+
     public static long ScalarLong(string sql) =>
         Scalar(sql) is long v ? v : throw new InvalidOperationException($"ivm_delta: no value from: {sql}");
 }

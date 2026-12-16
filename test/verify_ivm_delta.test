@@ -409,7 +409,7 @@ SELECT * FROM ivm_delta('SELECT a FROM t', sources := {'t': 'nocdf.main.t'}, key
 ----
 has no change data feed
 
-# a table that is not a Delta table
+# a table that delivers no changes (a native DuckDB table)
 statement ok
 CREATE TABLE plain AS SELECT 1 AS a;
 
@@ -417,7 +417,7 @@ statement error
 SELECT * FROM ivm_delta('SELECT a FROM t', sources := {'t': 'memory.main.plain'}, key := 'a',
   state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2');
 ----
-is not a Delta catalog
+catalog 'memory' delivers no changes
 
 # state on an object store is not supported yet
 statement error

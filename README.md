@@ -1405,7 +1405,7 @@ with no message queue anywhere in it. They live in the catalog's `cdc` schema, s
 | `db.cdc.disable('<schema>.<table>' [, capture_instance :=])` | `sys.sp_cdc_disable_table`; with no instance named, all of that table's |
 | `db.cdc.retire_previous_instance('<schema>.<table>')` | disables the **older** of a table's two capture instances, making room for the next `on_schema_change := 'resync'`. ⚠ **Destructive** — the retired instance's change history is gone. A table with fewer than two instances is a reported no-op, not an error; an instance this extension did not create is refused |
 | `db.cdc.capture_now()` | `sys.sp_cdc_scan` — force the capture log scan now (see the ⚠ below) |
-| `db.cdc.changes('<schema>.<table>' \| '<capture instance>' [, starting_position :=] [, ending_position :=] [, starting_timestamp :=] [, ending_timestamp :=] [, capture_instance :=] [, images :=] [, commit_timestamp :=] [, enable :=] [, on_schema_change :=] [, include :=] [, wait_seconds :=])` | the change stream, and optionally an initial snapshot before it — see below |
+| `db.cdc.changes('<schema>.<table>' \| '<capture instance>' [, starting_position :=] [, ending_position :=] [, starting_timestamp :=] [, ending_timestamp :=] [, capture_instance :=] [, images :=] [, commit_timestamp :=] [, enable :=] [, on_schema_change :=] [, include :=] [, exactly_once :=] [, wait_seconds :=])` | the change stream, and optionally an initial snapshot before it — see below |
 | `db.cdc.health()` | 12 `(property, value)` rows, in this order: `supports_cdc`, `database`, `cdc_enabled`, `captured_instances`, `capture_job`, `capture_polling_interval_seconds`, `cleanup_job`, `cleanup_retention_minutes`, `max_lsn`, `max_lsn_time`, `max_lsn_age_seconds`, `agent_status` |
 
 The four setup functions each return one report row — `target`, `changed`, `detail`. **`changed` is separate
@@ -1491,6 +1491,7 @@ FROM db.cdc.changes('dbo.orders'                    -- a <schema>.<table> or a c
       [, enable            := false]                -- capture the table on first read
       [, on_schema_change  := 'error']              -- 'error' (default) | 'ignore' | 'resync' | 'null' | 'fill'
       [, include           := 'changes']            -- 'changes' (default) | 'snapshot' | 'snapshot+changes'
+      [, exactly_once      := false]                -- refuse an at-least-once snapshot handoff, see below
       [, wait_seconds      := <DOUBLE>])            -- with ending_position: wait until the capture has passed it
 ```
 
@@ -1739,6 +1740,13 @@ capture job has passed that position a read from it is simply empty. Reading the
 `VIEW DATABASE STATE` (`sys.dm_db_log_stats`, SQL Server 2016 SP2 or later); without it the handoff stays at the
 lagging capture watermark and the read is at-least-once, which it says at `WARNING` level (visible in
 `duckdb_logs`). (Until 0.2.21 a running capture job always meant at-least-once.)
+
+**`exactly_once := true` makes the at-least-once case an error instead of a warning**, raised before any row is
+read (the lock is released at once). For a consumer that COUNTS rows rather than upserting them — an incremental
+view, where a row delivered twice counts twice — a warning in a log reaches no code, so the read must fail. It
+needs a snapshot (`include := 'snapshot'` or `'snapshot+changes'`) and is refused at bind without one. While the
+capture job runs in its default continuous mode it always refuses; stop the job for the snapshot
+(`EXEC sys.sp_cdc_stop_job @job_type = N'capture'`, later `sys.sp_cdc_start_job`) or use a temporal table.
 
 **What it refuses, and why:**
 

@@ -74,7 +74,10 @@ public sealed partial class SqlServerCatalog
     /// (§17.2 measured a DIFFERENT statement failure killing an ambient transaction outright, which is why
     /// this was worth establishing rather than assuming.)</para>
     /// </remarks>
-    internal (byte[] Handoff, IArrowArrayStream Stream) CdcOpenSnapshot(CdcChangesPlan plan)
+    /// <param name="exactlyOnce"><c>exactly_once := true</c>: refuse the read when the scan cannot run, instead of
+    /// degrading to at-least-once. A consumer that COUNTS rows (an incremental view: a row delivered twice is
+    /// counted twice) cannot use an at-least-once handoff at all, and a warning in the log reaches no code.</param>
+    internal (byte[] Handoff, IArrowArrayStream Stream) CdcOpenSnapshot(CdcChangesPlan plan, bool exactlyOnce = false)
     {
         string schema = plan.SourceSchema ?? "dbo";
         string table = plan.SourceTable ?? plan.Source;
@@ -122,6 +125,18 @@ public sealed partial class SqlServerCatalog
             {
                 CdcExecuteOn(a, txA, "EXEC sys.sp_cdc_scan");
                 scanned = true;
+            }
+            catch (SqlException ex) when (exactlyOnce)
+            {
+                // Thrown with the lock still held; the finally below rolls A back, which releases it. Nothing
+                // has been read and no row has been handed over, so the refusal costs one lock round trip.
+                throw new InvalidOperationException(
+                    $"cdc.changes: exactly_once := true, but the capture log scan cannot run before the snapshot of "
+                    + $"'{plan.SourceName}' ({ex.Number}: {ex.Message.Split('\n')[0]}). While the capture job runs "
+                    + "continuously it holds the log scan, so the handoff would be AT-LEAST-ONCE: a transaction "
+                    + "inside the capture lag would arrive in the snapshot and again in the changes. Stop the "
+                    + "capture job for the snapshot (EXEC sys.sp_cdc_stop_job @job_type = N'capture', then "
+                    + "sys.sp_cdc_start_job), or drop exactly_once if duplicates are harmless to you.", ex);
             }
             catch (SqlException ex)
             {

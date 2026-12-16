@@ -1,0 +1,416 @@
+// Copyright (c) Christoph Mettler and contributors.
+// SPDX-License-Identifier: Apache-2.0
+// See LICENSE in the project root for license information.
+
+using System.Globalization;
+using Apache.Arrow;
+using Fabricator.Bridge;
+
+namespace Fabricator.Ivm;
+
+/// <summary>
+/// A SQL Server table as a source: system-versioned (temporal) or captured by CDC. Temporal wins when a table is
+/// both, because its initial load is exact without stopping anything (see <see cref="CdcSource"/>).
+/// </summary>
+internal static class SqlServerSource
+{
+    internal static IvmSource Resolve(string alias, string given, string catalog, string schemaName, string table)
+    {
+        var columns = IvmSource.CatalogColumns(catalog, schemaName, table);
+        if (columns.Count == 0)
+        {
+            throw new ArgumentException($"ivm_delta: source '{alias}' = '{given}': no such table.");
+        }
+
+        var objectName = Tsql.NString(Tsql.Ident(schemaName) + "." + Tsql.Ident(table));
+        var temporal = HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+            "SELECT SCHEMA_NAME(h.schema_id) AS hist_schema, h.name AS hist, cs.name AS start_col, ce.name AS end_col, "
+            + "CAST((SELECT snapshot_isolation_state FROM sys.databases WHERE database_id = DB_ID()) AS int) AS snap "
+            + "FROM sys.tables t JOIN sys.periods p ON p.object_id = t.object_id AND p.period_type = 1 "
+            + "JOIN sys.columns cs ON cs.object_id = t.object_id AND cs.column_id = p.start_column_id "
+            + "JOIN sys.columns ce ON ce.object_id = t.object_id AND ce.column_id = p.end_column_id "
+            + "JOIN sys.tables h ON h.object_id = t.history_table_id "
+            + $"WHERE t.object_id = OBJECT_ID({objectName}) AND t.temporal_type = 2"));
+        if (temporal is not null)
+        {
+            if (temporal[4] != "1")
+            {
+                throw new NotSupportedException(
+                    $"ivm_delta: source '{alias}' = '{given}' is a temporal table, and reading it consistently needs "
+                    + "snapshot isolation (a concurrent UPDATE moves a row version from the table to its history "
+                    + "while a read passes): ALTER DATABASE <db> SET ALLOW_SNAPSHOT_ISOLATION ON.");
+            }
+
+            return TemporalSource.Create(alias, given, catalog, schemaName, table, columns,
+                                         temporal[0]!, temporal[1]!, temporal[2]!, temporal[3]!);
+        }
+
+        var captured = HostSql.ScalarLong(
+            $"SELECT count(*) FROM {DuckSql.QuoteIdent(catalog)}.cdc.tables() "
+            + $"WHERE lower(source_schema) = lower({DuckSql.QuoteString(schemaName)}) "
+            + $"AND lower(source_table) = lower({DuckSql.QuoteString(table)})");
+        if (captured > 0)
+        {
+            return CdcSource.Create(alias, given, catalog, schemaName, table, columns, objectName);
+        }
+
+        throw new NotSupportedException(
+            $"ivm_delta: source '{alias}' = '{given}' delivers no changes: it is neither system-versioned nor "
+            + "captured by CDC. Make it a temporal table (ALTER TABLE ... ADD PERIOD FOR SYSTEM_TIME ..., "
+            + "SET (SYSTEM_VERSIONING = ON)), or capture it: "
+            + $"SELECT * FROM {DuckSql.QuoteIdent(catalog)}.cdc.enable({DuckSql.QuoteString(schemaName + "." + table)}).");
+    }
+}
+
+/// <summary>
+/// A system-versioned temporal table. Its cursor is a SEALED UTC instant (<c>datetime2(7)</c>, style 121):
+/// <c>min(now, begin of the oldest open user transaction) - 1 s</c>, see <see cref="IvmPins.TemporalBound"/>.
+/// </summary>
+/// <remarks>
+/// <para><b>The change of a window (t1, t2]</b> needs no comparison with the base table (docs/ivm/08 §2.2): a version
+/// alive at t2 and not at t1 is +1, one alive at t1 and not at t2 is -1, whatever ended it. Three branches over the
+/// table and its history, one statement.</para>
+/// <para><b>⚠ Read in SNAPSHOT isolation, inside <c>sp_executesql</c>.</b> Under locking READ COMMITTED a concurrent
+/// UPDATE can move a version from the table to its history while the statement passes, so it is read twice or not at
+/// all. And the isolation level must not outlive the read: MEASURED, a plain <c>SET TRANSACTION ISOLATION LEVEL</c>
+/// in front of the SELECT stayed on the pooled connection for later, unrelated statements; inside
+/// <c>sp_executesql</c> it ends with the call.</para>
+/// <para>The period columns are not view columns: the end column of a version reads differently before and after
+/// the version ends, so a row pushed +1 and later -1 would not cancel.</para>
+/// </remarks>
+internal sealed class TemporalSource : IvmSource
+{
+    private readonly IReadOnlyList<(string Name, string Type)> _columns;
+    private readonly string _history;
+    private readonly string _start;
+    private readonly string _end;
+
+    private TemporalSource(string alias, string given, string catalog, string schemaName, string table, Schema columns,
+                           IReadOnlyList<(string Name, string Type)> typed, string history, string start, string end)
+        : base(alias, given, catalog, schemaName, table, columns)
+    {
+        _columns = typed;
+        _history = history;
+        _start = start;
+        _end = end;
+    }
+
+    public override string Kind => "temporal";
+
+    public override string CursorName => "time";
+
+    internal static TemporalSource Create(string alias, string given, string catalog, string schemaName, string table,
+                                          List<(string Name, string Type)> catalogColumns, string historySchema,
+                                          string history, string start, string end)
+    {
+        var typed = catalogColumns
+            .Where(c => !string.Equals(c.Name, start, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(c.Name, end, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var list = string.Join(", ", typed.Select(c => DuckSql.QuoteIdent(c.Name)));
+        var columns = HostSql.SchemaOf($"SELECT {list} FROM {DuckSql.QuoteName(catalog, schemaName, table)} LIMIT 0");
+        return new TemporalSource(alias, given, catalog, schemaName, table, columns, typed,
+                                  Tsql.Ident(historySchema) + "." + Tsql.Ident(history), Tsql.Ident(start), Tsql.Ident(end));
+    }
+
+    private string TsqlColumns => string.Join(", ", _columns.Select(c => Tsql.Ident(c.Name)));
+
+    private string TsqlTable => Tsql.Ident(SchemaName) + "." + Tsql.Ident(Table);
+
+    public override string? Pin(IvmPins pins) => pins.TemporalBound(Catalog).Bound;
+
+    public override SourceRead ReadAll(string? pinned)
+    {
+        var select = $"SELECT {TsqlColumns} FROM {TsqlTable} FOR SYSTEM_TIME AS OF {Tsql.Lit(pinned!)}";
+        var chunks = new List<SourceChunk>();
+        foreach (var batch in HostSql.ReadAll(Typed(select, weight: false)))
+        {
+            var weights = new long[batch.Length];
+            System.Array.Fill(weights, 1L);
+            chunks.Add(new SourceChunk(batch, weights, batch));
+        }
+
+        return new SourceRead(chunks, pinned);
+    }
+
+    public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
+    {
+        // A fixed-width style-121 instant: the strings order as the instants do.
+        if (string.CompareOrdinal(pinned, from) <= 0)
+        {
+            return new SourceRead(new List<SourceChunk>(), from);
+        }
+
+        var t1 = $"CAST({Tsql.Lit(from!)} AS datetime2(7))";
+        var t2 = $"CAST({Tsql.Lit(pinned!)} AS datetime2(7))";
+        var select =
+            $"SELECT {TsqlColumns}, CAST(1 AS bigint) AS _ivm_w FROM {TsqlTable} WHERE {_start} > {t1} AND {_start} <= {t2} "
+            + $"UNION ALL SELECT {TsqlColumns}, CAST(1 AS bigint) FROM {_history} "
+            + $"WHERE {_end} > {t2} AND {_start} > {t1} AND {_start} <= {t2} "
+            + $"UNION ALL SELECT {TsqlColumns}, CAST(-1 AS bigint) FROM {_history} "
+            + $"WHERE {_end} > {t1} AND {_end} <= {t2} AND {_start} <= {t1}";
+        var n = Columns.FieldsList.Count;
+        var chunks = new List<SourceChunk>();
+        foreach (var batch in HostSql.ReadAll(Typed(select, weight: true)))
+        {
+            var w = (Int64Array)batch.Column(n);
+            var weights = new long[batch.Length];
+            for (var i = 0; i < weights.Length; i++)
+            {
+                weights[i] = w.GetValue(i)!.Value;
+            }
+
+            chunks.Add(new SourceChunk(DataColumns(batch, n), weights, batch));
+        }
+
+        return new SourceRead(chunks, pinned);
+    }
+
+    /// <summary>The DuckDB query that runs <paramref name="select"/> on the server in a snapshot and casts every
+    /// column to the type the catalog reports, which is what the circuit's table was declared with.</summary>
+    private string Typed(string select, bool weight)
+    {
+        var casts = string.Join(", ", _columns.Select(c =>
+            $"CAST({DuckSql.QuoteIdent(c.Name)} AS {c.Type}) AS {DuckSql.QuoteIdent(c.Name)}"));
+        return $"SELECT {casts}{(weight ? ", _ivm_w" : "")} FROM {Tsql.Query(Catalog, Tsql.InSnapshot(select))}";
+    }
+}
+
+/// <summary>
+/// A table captured by SQL Server CDC, read through <c>&lt;catalog&gt;.cdc.changes</c>. Its cursor is a CDC
+/// position (hex): a 10-byte LSN or a 21-byte <c>_position</c>; NULL while the table has contributed nothing.
+/// </summary>
+/// <remarks>
+/// <para><b>Initial load:</b> <c>include := 'snapshot+changes'</c> with <c>exactly_once := true</c>. A row delivered
+/// twice counts twice in a Z-set, so the at-least-once handoff (the capture job running, docs/mssql-cdc.md slice 8) is
+/// refused rather than taken. The cursor is the largest position read: the handoff, or the last change after it. A
+/// read with no row at all leaves the cursor NULL and the table is snapshotted again next time, which is exact because
+/// it contributed nothing so far.</para>
+/// <para><b>Changes:</b> <c>images := 'both'</c>, so an UPDATE retracts its old row; from the cursor (exclusive) to
+/// the catalog's pinned <c>max_position()</c> (inclusive). A <c>varchar(max)</c> / <c>nvarchar(max)</c> /
+/// <c>varbinary(max)</c> column is not recorded in a before image when the update did not touch it, so its -1 would
+/// not cancel the +1: such tables are refused (use a temporal table, or leave the column out of the capture).</para>
+/// </remarks>
+internal sealed class CdcSource : IvmSource
+{
+    private readonly IReadOnlyList<(string Name, string Type)> _columns;
+
+    private CdcSource(string alias, string given, string catalog, string schemaName, string table, Schema columns,
+                      IReadOnlyList<(string Name, string Type)> typed)
+        : base(alias, given, catalog, schemaName, table, columns)
+    {
+        _columns = typed;
+    }
+
+    public override string Kind => "cdc";
+
+    public override string CursorName => "position";
+
+    internal static CdcSource Create(string alias, string given, string catalog, string schemaName, string table,
+                                     List<(string Name, string Type)> catalogColumns, string objectName)
+    {
+        var lob = HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+            "SELECT STRING_AGG(c.name, ', ') FROM sys.columns c "
+            + $"WHERE c.object_id = OBJECT_ID({objectName}) AND (c.max_length = -1 "
+            + "OR TYPE_NAME(c.system_type_id) IN ('text', 'ntext', 'image', 'xml'))"));
+        if (lob is { } l && l[0] is { Length: > 0 } names)
+        {
+            throw new NotSupportedException(
+                $"ivm_delta: source '{alias}' = '{given}' is read through CDC and has large-value columns ({names}). "
+                + "CDC does not record such a column in an update's before image unless the update changed it, so the "
+                + "old row could not be retracted. Use a temporal table for this source, or capture the table "
+                + "without those columns (cdc.enable(..., columns := ...)) and leave them out of the view.");
+        }
+
+        var source = new CdcSource(alias, given, catalog, schemaName, table,
+                                   new Schema(new List<Field>(), metadata: null), catalogColumns);
+        Schema columns;
+        try
+        {
+            columns = HostSql.SchemaOf($"SELECT {source.Casts} FROM {source.Changes("images := 'both'")} LIMIT 0");
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            throw new NotSupportedException(
+                $"ivm_delta: source '{alias}' = '{given}': its CDC change stream cannot deliver the table's columns "
+                + $"({e.Message.Split('\n')[0]}). Every column of the table must be captured.", e);
+        }
+
+        return new CdcSource(alias, given, catalog, schemaName, table, columns, catalogColumns);
+    }
+
+    private string Casts => string.Join(", ", _columns.Select(c =>
+        $"CAST({DuckSql.QuoteIdent(c.Name)} AS {c.Type}) AS {DuckSql.QuoteIdent(c.Name)}"));
+
+    private string Changes(string options) =>
+        $"{DuckSql.QuoteIdent(Catalog)}.cdc.changes({DuckSql.QuoteString(SchemaName + "." + Table)}, {options})";
+
+    private const string ChangeTypes = "_change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')";
+
+    public override string? Pin(IvmPins pins) => pins.CdcMax(Catalog);
+
+    public override SourceRead ReadAll(string? pinned)
+    {
+        var sql = $"SELECT {Casts}, _change_type, hex(_position) FROM "
+                  + Changes("include := 'snapshot+changes', images := 'both', exactly_once := true")
+                  + $" WHERE {ChangeTypes}";
+        var n = Columns.FieldsList.Count;
+        var chunks = new List<SourceChunk>();
+        string? cursor = null;
+        foreach (var batch in HostSql.ReadAll(sql))
+        {
+            var positions = (StringArray)batch.Column(n + 1);
+            for (var i = 0; i < batch.Length; i++)
+            {
+                var p = positions.GetString(i);
+                if (cursor is null || ComparePositions(p, cursor) > 0)
+                {
+                    cursor = p;
+                }
+            }
+
+            chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
+        }
+
+        return new SourceRead(chunks, cursor, cursor is null ? "empty: snapshot again next run" : null);
+    }
+
+    public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
+    {
+        if (from is null)
+        {
+            // It contributed nothing so far: taking its whole table now is exact.
+            return ReadAll(pinned);
+        }
+
+        // The pin is a 10-byte LSN; a cursor from a snapshot read may be a 21-byte position. Nothing at or below the
+        // cursor's LSN is left to read: the read that produced it took every row up to its own watermark.
+        if (pinned is null || ComparePositions(pinned, from[..Math.Min(from.Length, 20)]) <= 0)
+        {
+            return new SourceRead(new List<SourceChunk>(), from);
+        }
+
+        var sql = $"SELECT {Casts}, _change_type FROM "
+                  + Changes($"starting_position := unhex({DuckSql.QuoteString(from)}), "
+                            + $"ending_position := unhex({DuckSql.QuoteString(pinned)}), images := 'both'")
+                  + $" WHERE {ChangeTypes}";
+        var n = Columns.FieldsList.Count;
+        var chunks = new List<SourceChunk>();
+        foreach (var batch in HostSql.ReadAll(sql))
+        {
+            chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
+        }
+
+        return new SourceRead(chunks, pinned);
+    }
+
+    /// <summary>Compares two positions given in hex as unsigned bytes (their byte order is the change order); a
+    /// prefix orders before a longer value.</summary>
+    internal static int ComparePositions(string a, string b)
+    {
+        var x = Convert.FromHexString(a);
+        var y = Convert.FromHexString(b);
+        for (var i = 0; i < Math.Min(x.Length, y.Length); i++)
+        {
+            if (x[i] != y[i])
+            {
+                return x[i].CompareTo(y[i]);
+            }
+        }
+
+        return x.Length.CompareTo(y.Length);
+    }
+}
+
+/// <summary>
+/// What one run pins per catalog, taken once so every source of a catalog is read up to the same cut: the sealed
+/// bound of a SQL Server database's temporal tables, the CDC watermark of a database.
+/// </summary>
+internal sealed class IvmPins
+{
+    private readonly Dictionary<string, (string Bound, string? Note)> _temporal = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string?> _cdc = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The sealed bound: <c>min(now, begin of the oldest open user transaction) - 1 s</c>, in UTC (docs/ivm/08 §2.2).
+    /// </summary>
+    /// <remarks>
+    /// A temporal table stamps a row with its transaction's BEGIN time, so a transaction that began before an instant
+    /// and commits after it adds versions behind any cursor past that instant. MEASURED 2026-12-16: a transaction that
+    /// waited 4 s after <c>BEGIN TRAN</c> before writing stamped its row with the BEGIN time, and
+    /// <c>sys.dm_tran_active_transactions</c> listed it with that begin time before its first write, so the bound
+    /// holds it back. <c>transaction_begin_time</c> is server-local; it is shifted to UTC by the server's offset.
+    /// Needs <c>VIEW SERVER PERFORMANCE STATE</c>.
+    /// </remarks>
+    public (string Bound, string? Note) TemporalBound(string catalog)
+    {
+        if (_temporal.TryGetValue(catalog, out var known))
+        {
+            return known;
+        }
+
+        string?[]? row;
+        try
+        {
+            row = HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+                "SELECT CONVERT(varchar(27), DATEADD(second, -1, CASE WHEN o.oldest < n.now THEN o.oldest ELSE n.now END), 121) AS bound, "
+                + "CONVERT(varchar(27), o.oldest, 121) AS oldest, CASE WHEN o.oldest < n.now THEN 1 ELSE 0 END AS held "
+                + "FROM (SELECT SYSUTCDATETIME() AS now) n CROSS JOIN ("
+                + "SELECT DATEADD(minute, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), CAST(MIN(at.transaction_begin_time) AS datetime2(7))) AS oldest "
+                + "FROM sys.dm_tran_active_transactions at "
+                + "JOIN sys.dm_tran_session_transactions st ON st.transaction_id = at.transaction_id "
+                + "WHERE st.is_user_transaction = 1 AND st.session_id <> @@SPID) o"));
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            throw new InvalidOperationException(
+                $"ivm_delta: the open transactions of '{catalog}' cannot be read ({e.Message.Split('\n')[0]}). A temporal "
+                + "source needs them to seal its cursor: GRANT VIEW SERVER PERFORMANCE STATE to the login.", e);
+        }
+
+        var bound = row?[0] ?? throw new InvalidOperationException($"ivm_delta: no time from '{catalog}'.");
+        var result = (bound, row[2] == "1" ? $"held back by a transaction open since {row[1]}" : (string?)null);
+        _temporal[catalog] = result;
+        return result;
+    }
+
+    /// <summary>The CDC watermark of the catalog's database (<c>cdc.max_position()</c>), hex; NULL when nothing has
+    /// been captured yet.</summary>
+    public string? CdcMax(string catalog)
+    {
+        if (_cdc.TryGetValue(catalog, out var known))
+        {
+            return known;
+        }
+
+        var max = HostSql.Scalar($"SELECT hex({DuckSql.QuoteIdent(catalog)}.cdc.max_position())") as string;
+        _cdc[catalog] = max;
+        return max;
+    }
+
+    /// <summary>Why a catalog's cursor stayed where it is, for <c>_ivm_cursor</c>.</summary>
+    public string? NoteFor(IvmSource source) =>
+        source is TemporalSource && _temporal.TryGetValue(source.Catalog, out var t) ? t.Note : null;
+}
+
+/// <summary>T-SQL text, and how it reaches the server: <c>fabricator_query</c> on the attached catalog.</summary>
+internal static class Tsql
+{
+    public static string Ident(string name) => "[" + name.Replace("]", "]]") + "]";
+
+    public static string Lit(string value) => "'" + value.Replace("'", "''") + "'";
+
+    public static string NString(string value) => "N'" + value.Replace("'", "''") + "'";
+
+    /// <summary><paramref name="select"/> in a snapshot that ends with the call (see <see cref="TemporalSource"/>).</summary>
+    public static string InSnapshot(string select) =>
+        "EXEC sp_executesql " + NString("SET TRANSACTION ISOLATION LEVEL SNAPSHOT; " + select);
+
+    /// <summary>The DuckDB table expression that runs <paramref name="tsql"/> on <paramref name="catalog"/>.</summary>
+    public static string Query(string catalog, string tsql) =>
+        $"fabricator_query({DuckSql.QuoteString(catalog)}, {DuckSql.QuoteString(tsql)})";
+
+    /// <summary>A DuckDB query over <see cref="Query"/> with every column as text.</summary>
+    public static string QueryText(string catalog, string tsql) =>
+        "SELECT CAST(COLUMNS(*) AS VARCHAR) FROM " + Query(catalog, tsql);
+}

@@ -10,12 +10,20 @@ using Fabricator.Bridge;
 namespace Fabricator.Ivm;
 
 /// <summary>
-/// One source table of a view, resolved against the hosting DuckDB's catalogs. Step 1 reads one kind: a Delta table
-/// of the fabricator provider with change data feed. Its cursor is the table version.
+/// One source table of a view, resolved against the hosting DuckDB's catalogs. Three kinds: a Delta table of the
+/// fabricator provider with change data feed (<see cref="DeltaSource"/>), a SQL Server system-versioned temporal
+/// table (<see cref="TemporalSource"/>) and a SQL Server table captured by CDC (<see cref="CdcSource"/>). Each has
+/// its own cursor, kept as a string in the run's snapshot: a Delta version, a sealed UTC instant, a CDC position.
 /// </summary>
-internal sealed class IvmSource
+/// <remarks>
+/// A run pins every source first (<see cref="Pin"/>), then reads each one up to its pin: the whole source on a
+/// reset (<see cref="ReadAll"/>), the change since the committed cursor otherwise (<see cref="ReadChanges"/>).
+/// Both return the cursor the source is at afterwards, which is what the next run starts from. Reads are eager:
+/// the caller pushes the chunks into the circuit and disposes them.
+/// </remarks>
+internal abstract class IvmSource
 {
-    private IvmSource(string alias, string given, string catalog, string schemaName, string table, Schema columns)
+    protected IvmSource(string alias, string given, string catalog, string schemaName, string table, Schema columns)
     {
         Alias = alias;
         Given = given;
@@ -37,18 +45,21 @@ internal sealed class IvmSource
 
     public string Table { get; }
 
-    /// <summary>The table's columns as DuckDB hands them over Arrow, in table order.</summary>
+    /// <summary>The columns the view sees, as DuckDB hands them over Arrow, in table order.</summary>
     public Schema Columns { get; }
 
-    private string Qualified => DuckSql.QuoteName(Catalog, SchemaName, Table);
+    /// <summary><c>delta</c>, <c>temporal</c> or <c>cdc</c>: how the source delivers its changes.</summary>
+    public abstract string Kind { get; }
 
-    private string DeltaArg => DuckSql.QuoteString(SchemaName + "." + Table);
+    /// <summary>The name of the cursor in <c>_ivm_cursor.sources.&lt;alias&gt;</c>.</summary>
+    public abstract string CursorName { get; }
 
-    private string DeltaFunction(string name) => DuckSql.QuoteIdent(Catalog) + ".delta." + name;
+    protected string Qualified => DuckSql.QuoteName(Catalog, SchemaName, Table);
 
-    private string ColumnList =>
+    protected string ColumnList =>
         string.Join(", ", Columns.FieldsList.Select(f => DuckSql.QuoteIdent(f.Name)));
 
+    /// <summary>Resolves a <c>sources</c> entry to the kind of source it is, or refuses it with the reason.</summary>
     public static IvmSource Resolve(string alias, string given)
     {
         var parts = SplitName(given);
@@ -60,32 +71,59 @@ internal sealed class IvmSource
 
         var (catalog, schemaName, table) = (parts[0], parts[1], parts[2]);
 
-        // A Delta catalog of the fabricator provider advertises delta.changes in its synthetic delta schema.
-        var isDelta = HostSql.ScalarLong(
+        // A Delta catalog of the fabricator provider advertises delta.changes in its synthetic delta schema; a SQL
+        // Server catalog has the cdc schema's reader (on SQL Server proper, not on a warehouse).
+        if (HasFunction(catalog, "delta", "changes"))
+        {
+            return DeltaSource.Resolve(alias, given, catalog, schemaName, table);
+        }
+
+        if (HasFunction(catalog, "cdc", "changes"))
+        {
+            return SqlServerSource.Resolve(alias, given, catalog, schemaName, table);
+        }
+
+        throw new NotSupportedException(
+            $"ivm_delta: source '{alias}' = '{given}': catalog '{catalog}' delivers no changes. A source must be a "
+            + "Delta table of the fabricator provider with change data feed, or a SQL Server table that is "
+            + "system-versioned (temporal) or captured by CDC.");
+    }
+
+    private static bool HasFunction(string catalog, string schema, string name) =>
+        HostSql.ScalarLong(
             "SELECT count(*) FROM duckdb_functions() WHERE database_name = " + DuckSql.QuoteString(catalog)
-            + " AND schema_name = 'delta' AND function_name = 'changes'") > 0;
-        if (!isDelta)
+            + " AND schema_name = " + DuckSql.QuoteString(schema)
+            + " AND function_name = " + DuckSql.QuoteString(name)) > 0;
+
+    /// <summary>The table's columns and their DuckDB type names, in table order.</summary>
+    internal static List<(string Name, string Type)> CatalogColumns(string catalog, string schemaName, string table)
+    {
+        var batches = HostSql.ReadAll(
+            "SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = " + DuckSql.QuoteString(catalog)
+            + " AND schema_name = " + DuckSql.QuoteString(schemaName) + " AND table_name = " + DuckSql.QuoteString(table)
+            + " ORDER BY column_index");
+        var result = new List<(string, string)>();
+        try
         {
-            throw new NotSupportedException(
-                $"ivm_delta: source '{alias}' = '{given}': catalog '{catalog}' is not a Delta catalog of the "
-                + "fabricator provider. Only Delta tables with change data feed can be sources so far.");
+            foreach (var b in batches)
+            {
+                var names = (StringArray)b.Column(0);
+                var types = (StringArray)b.Column(1);
+                for (var i = 0; i < b.Length; i++)
+                {
+                    result.Add((names.GetString(i), types.GetString(i)));
+                }
+            }
+        }
+        finally
+        {
+            foreach (var b in batches)
+            {
+                b.Dispose();
+            }
         }
 
-        var source = new IvmSource(alias, given, catalog, schemaName, table, new Schema(new List<Field>(), metadata: null));
-        var cdf = HostSql.Scalar(
-            $"SELECT value FROM {source.DeltaFunction("tblproperties")}({source.DeltaArg}) "
-            + "WHERE property = 'delta.enableChangeDataFeed'") as string;
-        if (!string.Equals(cdf, "true", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new NotSupportedException(
-                $"ivm_delta: source '{alias}' = '{given}' has no change data feed "
-                + "(delta.enableChangeDataFeed is not true). Create it with change_data_feed, or set the property: "
-                + $"SELECT * FROM {source.DeltaFunction("set_tblproperties")}({source.DeltaArg}, "
-                + "'{\"delta.enableChangeDataFeed\":\"true\"}').");
-        }
-
-        var columns = HostSql.SchemaOf($"SELECT * FROM {source.Qualified} LIMIT 0");
-        return new IvmSource(alias, given, catalog, schemaName, table, columns);
+        return result;
     }
 
     /// <summary>The CREATE TABLE for dbsp-net. Names are always quoted, so a column keeps DuckDB's spelling; a view
@@ -119,54 +157,49 @@ internal sealed class IvmSource
         return sb.Append(')').ToString();
     }
 
-    /// <summary>The columns and their types, for the definition fingerprint.</summary>
+    /// <summary>The kind, the columns and their types, for the definition fingerprint. A Delta source keeps the form
+    /// step 1 wrote, so the snapshots of runs made before the other kinds existed still restore.</summary>
     public string Signature() =>
-        Alias + "=" + Given + "(" + string.Join(",", Columns.FieldsList.Select(f => f.Name + ":" + f.DataType)) + ")";
+        (Kind == "delta" ? "" : Kind + ":")
+        + Alias + "=" + Given + "(" + string.Join(",", Columns.FieldsList.Select(f => f.Name + ":" + f.DataType)) + ")";
 
-    public long LatestVersion() =>
-        HostSql.ScalarLong($"SELECT max(version) FROM {DeltaFunction("snapshots")}({DeltaArg})");
+    /// <summary>The cursor this run reads up to, taken now. Sources of one catalog share what the catalog pins
+    /// (<paramref name="pins"/>), so a run is one cut across them.</summary>
+    public abstract string? Pin(IvmPins pins);
 
-    /// <summary>The whole table at <paramref name="version"/>, each row with weight +1.</summary>
-    public IEnumerable<SourceChunk> ReadAt(long version)
+    /// <summary>The whole source as of <paramref name="pinned"/>, every row +1, and the cursor it is at.</summary>
+    public abstract SourceRead ReadAll(string? pinned);
+
+    /// <summary>The change after <paramref name="from"/> up to <paramref name="pinned"/>, and the cursor reached.
+    /// <paramref name="from"/> is null when the source contributed nothing so far and has no cursor yet.</summary>
+    public abstract SourceRead ReadChanges(string? from, string? pinned, long committedRun);
+
+    /// <summary>The cursor as it appears in <c>_ivm_cursor</c>.</summary>
+    public virtual object? CursorJson(string? cursor) => cursor;
+
+    /// <summary>Weights by Delta change type, which <c>cdc.changes</c> spells the same way: an insert or a
+    /// postimage +1, a delete or a preimage -1.</summary>
+    protected static long[] WeightsByChangeType(StringArray types)
     {
-        foreach (var batch in HostSql.ReadAll($"SELECT {ColumnList} FROM {Qualified} AT (VERSION => {version})"))
+        var weights = new long[types.Length];
+        for (var i = 0; i < types.Length; i++)
         {
-            var weights = new long[batch.Length];
-            System.Array.Fill(weights, 1L);
-            yield return new SourceChunk(batch, weights, batch);
-        }
-    }
-
-    /// <summary>The changes of the versions after <paramref name="fromVersion"/> up to and including
-    /// <paramref name="toVersion"/>: an insert or a postimage weighs +1, a delete or a preimage -1.</summary>
-    public IEnumerable<SourceChunk> ReadChanges(long fromVersion, long toVersion)
-    {
-        var sql = $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
-                  + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
-                  + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')";
-        var n = Columns.FieldsList.Count;
-        foreach (var batch in HostSql.ReadAll(sql))
-        {
-            var types = (StringArray)batch.Column(n);
-            var weights = new long[batch.Length];
-            for (var i = 0; i < batch.Length; i++)
+            weights[i] = types.GetString(i) switch
             {
-                weights[i] = types.GetString(i) switch
-                {
-                    "insert" or "update_postimage" => 1,
-                    _ => -1,
-                };
-            }
-
-            // The data columns, without _change_type. The arrays stay owned by the batch, which is what the
-            // caller disposes after the push.
-            var data = new RecordBatch(
-                new Schema(batch.Schema.FieldsList.Take(n), metadata: null),
-                Enumerable.Range(0, n).Select(batch.Column),
-                batch.Length);
-            yield return new SourceChunk(data, weights, batch);
+                "insert" or "update_postimage" => 1,
+                "delete" or "update_preimage" => -1,
+                var other => throw new InvalidDataException($"ivm_delta: unexpected change type '{other}'."),
+            };
         }
+
+        return weights;
     }
+
+    /// <summary>The first <paramref name="n"/> columns of a batch (the data, without trailing metadata). The arrays
+    /// stay owned by the batch, which is what the caller disposes after the push.</summary>
+    protected static RecordBatch DataColumns(RecordBatch batch, int n) =>
+        new(new Schema(batch.Schema.FieldsList.Take(n), metadata: null), Enumerable.Range(0, n).Select(batch.Column),
+            batch.Length);
 
     /// <summary>Splits catalog.schema.table, honouring double-quoted parts (as dbt's ref() renders them).</summary>
     internal static List<string> SplitName(string name)
@@ -218,6 +251,98 @@ internal sealed class IvmSource
     internal static string DbspIdent(string name) => "\"" + name.Replace("\"", "\"\"") + "\"";
 }
 
+/// <summary>A Delta table of the fabricator provider with change data feed. Its cursor is the table version.</summary>
+internal sealed class DeltaSource : IvmSource
+{
+    private DeltaSource(string alias, string given, string catalog, string schemaName, string table, Schema columns)
+        : base(alias, given, catalog, schemaName, table, columns)
+    {
+    }
+
+    public override string Kind => "delta";
+
+    public override string CursorName => "version";
+
+    private string DeltaArg => DuckSql.QuoteString(SchemaName + "." + Table);
+
+    private string DeltaFunction(string name) => DuckSql.QuoteIdent(Catalog) + ".delta." + name;
+
+    internal static DeltaSource Resolve(string alias, string given, string catalog, string schemaName, string table)
+    {
+        var probe = new DeltaSource(alias, given, catalog, schemaName, table, new Schema(new List<Field>(), metadata: null));
+        var cdf = HostSql.Scalar(
+            $"SELECT value FROM {probe.DeltaFunction("tblproperties")}({probe.DeltaArg}) "
+            + "WHERE property = 'delta.enableChangeDataFeed'") as string;
+        if (!string.Equals(cdf, "true", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException(
+                $"ivm_delta: source '{alias}' = '{given}' has no change data feed "
+                + "(delta.enableChangeDataFeed is not true). Create it with change_data_feed, or set the property: "
+                + $"SELECT * FROM {probe.DeltaFunction("set_tblproperties")}({probe.DeltaArg}, "
+                + "'{\"delta.enableChangeDataFeed\":\"true\"}').");
+        }
+
+        var columns = HostSql.SchemaOf($"SELECT * FROM {probe.Qualified} LIMIT 0");
+        return new DeltaSource(alias, given, catalog, schemaName, table, columns);
+    }
+
+    public override string? Pin(IvmPins pins) =>
+        HostSql.ScalarLong($"SELECT max(version) FROM {DeltaFunction("snapshots")}({DeltaArg})")
+            .ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    public override object? CursorJson(string? cursor) =>
+        cursor is null ? null : long.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture);
+
+    public override SourceRead ReadAll(string? pinned)
+    {
+        var version = long.Parse(pinned!, System.Globalization.CultureInfo.InvariantCulture);
+        var chunks = new List<SourceChunk>();
+        foreach (var batch in HostSql.ReadAll($"SELECT {ColumnList} FROM {Qualified} AT (VERSION => {version})"))
+        {
+            var weights = new long[batch.Length];
+            System.Array.Fill(weights, 1L);
+            chunks.Add(new SourceChunk(batch, weights, batch));
+        }
+
+        return new SourceRead(chunks, pinned);
+    }
+
+    /// <summary>The changes of the versions after the committed one up to and including the pinned one.</summary>
+    public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
+    {
+        var fromVersion = long.Parse(from!, System.Globalization.CultureInfo.InvariantCulture);
+        var toVersion = long.Parse(pinned!, System.Globalization.CultureInfo.InvariantCulture);
+        if (toVersion < fromVersion)
+        {
+            throw new InvalidOperationException(
+                $"{IvmDeltaFunction.FunctionName}: source '{Alias}' = '{Given}' is at version {toVersion}, the state "
+                + $"of run {committedRun} at {fromVersion}. Rebuild from nothing (committed_run := NULL, or reset "
+                + "the target's marker).");
+        }
+
+        if (toVersion == fromVersion)
+        {
+            return new SourceRead(new List<SourceChunk>(), from);
+        }
+
+        var sql = $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
+                  + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
+                  + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')";
+        var n = Columns.FieldsList.Count;
+        var chunks = new List<SourceChunk>();
+        foreach (var batch in HostSql.ReadAll(sql))
+        {
+            chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
+        }
+
+        return new SourceRead(chunks, pinned);
+    }
+}
+
 /// <summary>Rows to push with their weights. <see cref="Data"/> may be a projection of <see cref="Owner"/>; dispose
 /// the owner (only) once the rows are pushed.</summary>
 internal sealed record SourceChunk(RecordBatch Data, long[] Weights, RecordBatch Owner);
+
+/// <summary>What one read of a source returns: its rows and the cursor the source is at afterwards (null: the
+/// source has contributed nothing and has no cursor yet).</summary>
+internal sealed record SourceRead(List<SourceChunk> Chunks, string? Cursor, string? Note = null);

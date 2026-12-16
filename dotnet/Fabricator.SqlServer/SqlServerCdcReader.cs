@@ -99,6 +99,7 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         Params.Named("include", StringType.Default),
         Params.Named("starting_timestamp", new TimestampType(TimeUnit.Microsecond, (string?)null)),
         Params.Named("ending_timestamp", new TimestampType(TimeUnit.Microsecond, (string?)null)),
+        Params.Named("exactly_once", BooleanType.Default),
         Params.Named("wait_seconds", DoubleType.Default),
     }, metadata: null);
 
@@ -116,7 +117,8 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         string include = CdcEnableFunction.Str(args, 8) ?? CdcChangesPlan.IncludeChanges;
         DateTime? startingTimestamp = Ts(args, 9);
         DateTime? endingTimestamp = Ts(args, 10);
-        double? waitSeconds = SqlServerCdcFunctions.Seconds(args, 11, "cdc.changes", "wait_seconds");
+        bool exactlyOnce = CdcEnableFunction.Bool(args, 11) ?? false;
+        double? waitSeconds = SqlServerCdcFunctions.Seconds(args, 12, "cdc.changes", "wait_seconds");
 
         if (string.IsNullOrWhiteSpace(source))
         {
@@ -131,6 +133,13 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         ValidateOneBoundPerSide(startingPosition, endingPosition, startingTimestamp, endingTimestamp);
         ValidateBoundsAgainstInclude(include, startingPosition, endingPosition, startingTimestamp,
                                      endingTimestamp);
+        if (exactlyOnce && string.Equals(include, CdcChangesPlan.IncludeChanges, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "cdc.changes: exactly_once := true applies to the snapshot handoff, and this read takes no "
+                + "snapshot. Pass include := 'snapshot' or 'snapshot+changes', or drop exactly_once: a change "
+                + "window read from a cursor is exactly-once already.");
+        }
         if (waitSeconds is not null && endingPosition is null)
         {
             // ⚠ It waits for the capture to pass a POSITION, so it needs one. Without ending_position the read ends
@@ -143,6 +152,7 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         }
         return new CdcChangesBinding(
             _catalog,
+            exactlyOnce,
             _catalog.CdcBindChanges(source!, instance, commitTimestamp, enable, onSchemaChange, include,
                                     images,
                                     CdcChangesPlan.ValidatePosition(startingPosition, "starting_position"),
@@ -873,9 +883,12 @@ internal sealed class CdcChangesBinding : ITableFunctionBinding
     private bool _enabled;
     private readonly TimeSpan? _wait;
 
-    internal CdcChangesBinding(SqlServerCatalog catalog, CdcChangesPlan plan, TimeSpan? wait = null)
+    private readonly bool _exactlyOnce;
+
+    internal CdcChangesBinding(SqlServerCatalog catalog, bool exactlyOnce, CdcChangesPlan plan, TimeSpan? wait = null)
     {
         _catalog = catalog;
+        _exactlyOnce = exactlyOnce;
         _plan = plan;
         _wait = wait;
         // ⚠ The DECLARED schema is fixed at BIND and never re-derived, even when the capture instance is
@@ -938,7 +951,7 @@ internal sealed class CdcChangesBinding : ITableFunctionBinding
         byte[]? handoff = null;
         if (_plan.HasSnapshot)
         {
-            (handoff, var rawSnapshot) = _catalog.CdcOpenSnapshot(_plan);
+            (handoff, var rawSnapshot) = _catalog.CdcOpenSnapshot(_plan, _exactlyOnce);
             _snapshot = Decorate(rawSnapshot);
             try
             {
