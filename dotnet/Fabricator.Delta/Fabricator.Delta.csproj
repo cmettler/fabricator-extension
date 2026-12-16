@@ -33,6 +33,8 @@
     <!-- The ewiceberg experiment (docs/iceberg-provider.md §0) reuses the host file system and the filter
          translation instead of copying them. -->
     <InternalsVisibleTo Include="Fabricator.Iceberg" />
+    <!-- The ivm experiment keeps a view's state on remote storage through DuckDbTableFileSystem. -->
+    <InternalsVisibleTo Include="Fabricator.Ivm" />
   </ItemGroup>
 
   <ItemGroup>

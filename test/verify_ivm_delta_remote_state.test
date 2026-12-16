@@ -1,0 +1,436 @@
+# name: test/verify_ivm_delta_remote_state.test
+# description: EXPERIMENT (docs/ivm/09-table-function.md §10): ivm_delta with its state on S3 (the docker rig).
+#              dbsp-net works in a local cache; every run is published to the remote root before its rows are
+#              returned, and a run whose snapshot is not in the cache is fetched from the remote root. After each
+#              applied run the target must equal the view recomputed by DuckDB at the source versions the run
+#              reports. Also: a run fetched into an empty cache, a run served from the cache, an uncommitted run,
+#              old runs deleted on the remote root, a remote run without its pointer (reset) or with a damaged one
+#              (refused), and state_cache refused beside a local state.
+#              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
+# group: [fabricator]
+
+require fabricator
+
+require httpfs
+
+require json
+
+require parquet
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+require-env FABRICATOR_S3_ENDPOINT
+
+statement ok
+SET GLOBAL enable_curl_server_cert_verification = false;
+
+statement ok
+CREATE SECRET minio_s3 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123',
+                        ENDPOINT '${FABRICATOR_S3_ENDPOINT}', URL_STYLE 'path', REGION 'us-east-1',
+                        USE_SSL true);
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/lake' AS lake (TYPE fabricator, PROVIDER 'delta', change_data_feed true);
+
+statement ok
+CREATE TABLE lake.main.customers AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'retail')) v(cust, segment);
+
+statement ok
+CREATE TABLE lake.main.orders AS SELECT * FROM (VALUES
+  (10, 1, 'eu', 5.50::DECIMAL(18,2)), (11, 2, 'us', 7.25::DECIMAL(18,2)), (12, 3, 'eu', 1.00::DECIMAL(18,2)))
+  v(id, cust, region, amount);
+
+statement ok
+CREATE TABLE mv (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+CREATE TABLE mv_state (run BIGINT);
+
+statement ok
+INSERT INTO mv_state VALUES (NULL);
+
+# one fixed remote root: what an earlier execution of this file left there is older than the runs of this one,
+# so this execution deletes it once its second run is committed (checked in section 3)
+statement ok
+SET VARIABLE st = 's3://fabricator/ivmstate_fixed/remote_state';
+
+statement ok
+SET VARIABLE run1 = 0;
+
+statement ok
+CREATE MACRO sales(st, cache, committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'lake.main.orders', 'customers': 'lake.main.customers'},
+  key := 'segment,region', state := st, state_cache := cache, committed_run := committed);
+
+statement ok
+SET VARIABLE vo = 0;
+
+statement ok
+SET VARIABLE vc = 0;
+
+statement ok
+CREATE MACRO truth() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM lake.main.orders AT (VERSION => getvariable('vo'))) o
+  JOIN (SELECT * FROM lake.main.customers AT (VERSION => getvariable('vc'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+# how many runs of this execution the remote root holds completely (a run is complete once its pointer is there)
+statement ok
+CREATE MACRO remote_runs() AS TABLE SELECT count(*) AS n FROM glob(getvariable('st') || '/run-*/current.txt')
+  WHERE regexp_extract(file, 'run-([0-9]{19})', 1)::BIGINT >= getvariable('run1');
+
+statement ok
+CREATE MACRO remote_runs_all() AS TABLE SELECT count(*) AS n FROM glob(getvariable('st') || '/run-*/current.txt');
+
+# ---- 1. first run: published to the remote root before its rows come back ----
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c1', NULL);
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	no committed run
+
+# nothing was fetched; the run's files were published
+query TT
+SELECT json_extract_string(_ivm_cursor, '$.state.fetched'),
+       json_extract(_ivm_cursor, '$.state.published_files')::BIGINT > 0
+FROM d WHERE _ivm_op = 'R';
+----
+NULL	true
+
+statement ok
+SET VARIABLE run1 = (SELECT _ivm_run FROM d WHERE _ivm_op = 'R');
+
+query I
+SELECT n FROM remote_runs();
+----
+1
+
+statement ok
+SET VARIABLE files1 = (SELECT json_extract(_ivm_cursor, '$.state.published_files')::BIGINT FROM d WHERE _ivm_op = 'R');
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 2. changes, and an EMPTY cache: the committed run is fetched from the remote root ----
+
+statement ok
+INSERT INTO lake.main.orders VALUES (13, 1, 'us', 2.00);
+
+statement ok
+UPDATE lake.main.orders SET amount = 6.00 WHERE id = 10;
+
+statement ok
+DELETE FROM lake.main.orders WHERE id = 11;
+
+statement ok
+UPDATE lake.main.customers SET segment = 'corp' WHERE cust = 3;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c2', getvariable('run'));
+
+# restored (not reset), from the remote root, every file run 1 published
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched'),
+       json_extract(_ivm_cursor, '$.state.fetched_files')::BIGINT = getvariable('files1')
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	remote	true
+
+query T
+SELECT json_extract(_ivm_cursor, '$.base')::BIGINT = getvariable('run1') FROM d WHERE _ivm_op = 'C';
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# run 1 (the base) is kept: run 2 is not committed when it is written
+query I
+SELECT n FROM remote_runs();
+----
+2
+
+# ---- 3. the same cache again: served from it, nothing fetched; run 1 is gone on the remote root ----
+
+statement ok
+INSERT INTO lake.main.orders VALUES (14, 2, 'eu', 3.00);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c2', getvariable('run'));
+
+query TTI
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched'),
+       json_extract(_ivm_cursor, '$.state.fetched_files')::BIGINT
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	cache	0
+
+statement ok
+SET VARIABLE run3 = (SELECT _ivm_run FROM d WHERE _ivm_op = 'C');
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# run 1 is older than the committed run 2, so all its files are deleted; runs 2 and 3 remain, and nothing an
+# earlier execution of this file left
+query I
+SELECT n FROM remote_runs_all();
+----
+2
+
+query I
+SELECT count(*) FROM glob(getvariable('st') || '/run-' || lpad(getvariable('run1')::VARCHAR, 19, '0') || '/**');
+----
+0
+
+# ---- 4. a run that is never committed, then the next run from the committed one, in a fresh cache ----
+
+statement ok
+UPDATE lake.main.orders SET amount = 9.00 WHERE id = 12;
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c2', getvariable('run'));
+
+# (not applied: its caller rolled back)
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c3', getvariable('run'));
+
+query TTT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched'),
+       json_extract(_ivm_cursor, '$.base')::BIGINT = getvariable('run3')
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	remote	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+SET VARIABLE vo = (SELECT json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# run 2 is gone; run 3 (the base), the uncommitted run (newer than run 3) and this run remain
+query I
+SELECT n FROM remote_runs();
+----
+3
+
+# ---- 5. the next run deletes both older runs, the uncommitted one too ----
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c3', getvariable('run'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	cache
+
+query I
+SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D');
+----
+0
+
+query I
+SELECT n FROM remote_runs();
+----
+2
+
+# ---- 6. a remote run without its pointer (reset), and one with a damaged pointer (refused) ----
+# (a fixed root, since COPY takes a constant path; the last run of this section deletes what it wrote)
+
+statement ok
+COPY (SELECT 1 AS x) TO 's3://fabricator/ivmstate_fixed/partial/run-0000000000000000043/junk.csv';
+
+statement ok
+COPY (SELECT 'snap-1' AS p) TO 's3://fabricator/ivmstate_fixed/partial/run-0000000000000000044/current.txt'
+  (FORMAT csv, HEADER false);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales('s3://fabricator/ivmstate_fixed/partial', '__TEST_DIR__/c4', 43);
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	no snapshot for run 43
+
+statement ok
+SET VARIABLE partial = (SELECT _ivm_run FROM d WHERE _ivm_op = 'R');
+
+# a pointer is sealed with checksums; a damaged one is an error, not a reset (as for a local state)
+statement error
+SELECT * FROM sales('s3://fabricator/ivmstate_fixed/partial', '__TEST_DIR__/c4', 44);
+----
+without a checksum
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales('s3://fabricator/ivmstate_fixed/partial', '__TEST_DIR__/c4', getvariable('partial'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched') FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	cache
+
+# everything older than that run is gone: the two broken runs and the runs earlier executions of this file left
+query I
+SELECT count(*) FROM glob('s3://fabricator/ivmstate_fixed/partial/**')
+WHERE regexp_extract(file, 'run-([0-9]{19})', 1)::BIGINT < getvariable('partial');
+----
+0
+
+# ---- 7. state_cache applies to a remote state only ----
+
+statement error
+SELECT * FROM ivm_delta('SELECT cust FROM customers', sources := {'customers': 'lake.main.customers'},
+  key := 'cust', state := '__TEST_DIR__/local', state_cache := '__TEST_DIR__/c5');
+----
+state_cache := applies to a remote state

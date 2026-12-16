@@ -419,12 +419,12 @@ SELECT * FROM ivm_delta('SELECT a FROM t', sources := {'t': 'memory.main.plain'}
 ----
 catalog 'memory' delivers no changes
 
-# state on an object store is not supported yet
+# state_cache applies to a remote state only (a remote state: test/verify_ivm_delta_remote_state.test)
 statement error
 SELECT * FROM ivm_delta('SELECT segment FROM customers', sources := {'customers': 'lake.main.customers'},
-  key := 'segment', state := 's3://bucket/state');
+  key := 'segment', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate2', state_cache := '${FABRICATOR_DELTA_WRITE_DIR}/c');
 ----
-only a local directory is supported
+state_cache := applies to a remote state
 
 # no key
 statement error

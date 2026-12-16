@@ -813,6 +813,30 @@ internal sealed unsafe class DuckDbTableFileSystem : ITableFileSystem, IReadConc
         return null;
     }
 
+    /// <summary>
+    /// Best-effort recursive removal of a directory below the root (the host's <c>fs_remove_dir</c>); false when the
+    /// host cannot. For a caller that has already deleted the directory's files: on an object store the directory
+    /// was only a key prefix and is gone with them, while a file system with real directories (ADLS Gen2, OneLake,
+    /// a local disk) keeps the empty one until this removes it.
+    /// </summary>
+    internal bool TryRemoveDirectory(string path)
+    {
+        if (!HostFs.CanRemoveDir)
+        {
+            return false;
+        }
+
+        try
+        {
+            HostFs.RemoveDir(Opener, Resolve(path));
+            return true;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
     public ValueTask DeleteAsync(string path, CancellationToken cancellationToken = default)
     {
         if (IoLog.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Debug))

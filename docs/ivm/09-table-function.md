@@ -234,7 +234,7 @@ PolyBase Delta suites would be the ones to run before shipping). The default pay
 | 1 | in-process run: `Fabricator.Ivm` loads dbsp-net in the bridge (DatabaseDecimal check), `ivm_delta` over Delta with change data feed into a native DuckDB target, checked against time travel | **built** (§6) |
 | 2 | commit protocol: `target :=` overload reading and writing the marker (DuckDB state row; Delta `set_transaction_version`; SQL Server state row or extended property), compare-and-set; tests with rollback, crash and two concurrent runs | **built** (§8): Delta, DuckDB and SQL Server targets; the SQL Server one needed a fabricator fix first (§8.2, §8.3) |
 | 3 | more sources: SQL Server temporal and CDC (`db.cdc.changes`), then a mixed view (Delta ⋈ SQL Server) | **built** (§9) |
-| 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | |
+| 4 | state on S3 / OneLake through an adapter from dbsp-net's `ITableFileSystem` to the host file system | **built** (§10), as a local cache that is fetched from and published to the remote root, not as an adapter dbsp-net reads through (§10.1 says why) |
 | 5 | dbt materialization with a chain of two models | |
 
 ## 8. Step 2 as built (2026-12-15): the marker read by the function
@@ -394,3 +394,120 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   `TemporalSource` avoids with snapshot isolation; not measured for `AT`).
 - After a reset, the sources of one view can sit at different positions (each CDC table has its own handoff); from the
   next run on, all tables of a database are read to one pinned watermark / bound.
+
+## 10. Step 4 as built (2026-12-16): state on S3 / OneLake
+
+```sql
+SELECT * FROM ivm_delta('<sql>', sources := {...}, key := '...',
+  state := 's3://bucket/ivm/sales',          -- or abfss://..., onelake://..., any path DuckDB's file system serves
+  state_cache := 'D:/ivm-cache/sales',       -- optional; default <temp>/fabricator-ivm/<16 hex of the state URL>
+  committed_run := getvariable('run'));
+```
+
+`state` may now be a URL. dbsp-net still reads and writes a **local** directory, the cache; the remote root holds a
+copy of every run directory (`run-<id>/`, the same layout as a local state):
+
+- **restore**: the committed run's directory is used from the cache when it holds a complete snapshot there
+  (dbsp-net's own `Snapshot.ExistsAsync`: pointer + manifest); otherwise every file under `run-<id>/` on the remote
+  root is downloaded (8 at a time, ranged reads of 8 MB) into `run-<id>.fetch-<guid>` and moved into place. A run
+  without its pointer (`current.txt`) on the remote root is not fetched: no snapshot, so the run resets, as for a
+  local state.
+- **write**: dbsp-net writes the new run into the cache, then every file is uploaded (8 at a time), the pointer
+  **last**, all before any row is returned. So a run id the caller can store always names a complete remote run.
+- **cleanup**: runs older than the committed one are deleted in the cache and on the remote root (each file, then
+  the directory where the store has real directories: ADLS Gen2 / OneLake; `DuckDbTableFileSystem.TryRemoveDirectory`,
+  new, internal). A cache directory of an abandoned state is never cleaned up (not built).
+- **reach**: the remote root goes through the Delta provider's host file system (`DuckDbTableFileSystem`: DuckDB's
+  secrets, httpfs, the azure extension, our `onelake://` forwarder). `Fabricator.Ivm` now references
+  `Fabricator.Bridge` + `Fabricator.Delta`, which grants it `InternalsVisibleTo` (as it does `Fabricator.Iceberg`).
+  No named-secret option: whatever secret DuckDB resolves for the URL is used.
+- **consistency**: run ids are unique (time plus random bits), so no two runs write one key and no put-if-absent is
+  needed; the store only has to make a written object visible whole. A local copy of run N is the same bytes as the
+  remote one (written here then uploaded, or downloaded whole then moved).
+- the result's `_ivm_cursor` gains `state`: `{root, cache, fetched: null|"cache"|"remote", fetched_files,
+  fetched_bytes, published_files, published_bytes, fetch_ms, publish_ms, delete_ms}` (absent for a local state).
+
+### 10.1 Why a cache and not an `ITableFileSystem` adapter
+
+Planned (§7) was an adapter dbsp-net reads through. Two things argue against it, both **READ**:
+
+- dbsp-net restores a snapshot **lazily**: a block's body is read when the circuit first touches it, and on any store
+  that is not its own `LocalTableFileSystem` it **opens the file again for every such fault** and reads one range
+  (`BlockedTraceCheckpoint`, the non-local branch). Remote, that is an open plus a ranged GET per block, during
+  `Step`, which is exactly where the first step after a restore spends its time (doc [08](08-dbspnet-spike.md): it
+  grows with the data).
+- those faults run on whatever thread dbsp-net runs the operator on, while the host file system needs the calling
+  query's client context, valid only during `Bind`/`Execute` (`AmbientOpener`: "it must not capture the opener for a
+  later, lazy read").
+
+Fetching whole files once in `Execute` keeps every remote call on the calling flow and leaves the lazy reads local.
+The interfaces would also not have matched: dbsp-net's `ITableFileSystem` is an older copy of engineered-wood's
+(`RenameAsync`; engineered-wood has `TryWriteAllBytesAsync` and `PathConstraints` instead).
+
+### 10.2 MEASURED
+
+- **The calling query's context is gone by the time a run publishes, and using it crashed the process.** The run's
+  host queries (source reads, the marker) run nested queries on the same thread; their fabricator scans set
+  `AmbientOpener` to THEIR client context and leave it there, and it is freed with the nested query's connection.
+  The first build used the ambient and failed in `fs_create_dir` ("Attempted to dereference unique_ptr that is
+  NULL!"), then ended the process (0xC0000005); a counter showed the ambient differing from the context captured at
+  the start of `Execute` at 1-2 of a run's remote calls. Fix: `Execute` captures the opener first and the store sets
+  it again before every remote call. (The first crash looked like a concurrency problem; it was not: sequential
+  transfers failed the same way, and 8 parallel ones work since the fix.)
+- Gate `verify_ivm_delta_remote_state` (113, gated `FABRICATOR_IVM` + `FABRICATOR_S3_ENDPOINT`, ~12 s, the docker
+  rig's RustFS): the step-1 view with its state on `s3://fabricator/ivmstate_fixed/remote_state`; after each applied
+  run the target equals the view recomputed `AT (VERSION)`, both ways; a run fetched into an empty cache (all the
+  files the previous run published), a run served from the cache, an uncommitted run, the next run from the committed
+  one in a fresh cache, remote cleanup (old runs, the uncommitted one, and what earlier executions of the file left:
+  a fixed root stays bounded, 2 runs after two executions), a remote run without its pointer (reset), one with a
+  damaged pointer (refused, as for a local state: dbsp-net seals the pointer with checksums), `state_cache` beside a
+  local state refused. **Mutants caught:** uploading only the top-level files (the fetched run is incomplete),
+  ignoring the cache (`fetched` = remote instead of cache), no remote cleanup (run counts), the opener not set again
+  (the process ends, 0xC0000005).
+- Unchanged on the new payload: `verify_ivm_delta` 130 (the "only a local directory" refusal replaced by the
+  `state_cache` one), `verify_ivm_delta_commit` 173, `verify_ivm_delta_mssql` 101, `verify_ivm_sqlserver_sources` 171.
+- **Cost**, the step-1 view (join + GROUP BY) over Delta with change data feed, one Windows box, 8 parallel
+  transfers, results identical to the local state (EXCEPT ALL, 0 rows):
+
+  | two runs of the probe | 200k orders | 2M orders |
+  |---|---|---|
+  | state (one run) | 640 KB, 7 files | 5.4 MB, 7 files |
+  | reset, local state | 1.5-1.6 s | 4.9-6.9 s |
+  | reset, OneLake | 2.9-3.5 s (publish 2.8 s) | 6.2-9.1 s (publish 2.2 s) |
+  | change, local state | 0.5-1.0 s | 0.6-1.0 s |
+  | change, OneLake, from the cache | 1.5-2.5 s (publish 1.1 s) | 1.4-1.9 s (publish 0.9 s) |
+  | change, OneLake, empty cache | 2.0-2.5 s (fetch 0.9 s, publish 0.8 s) | 2.2-2.3 s (fetch 0.8 s, publish 0.85 s) |
+
+  (fetch/publish times from the second of the two runs; the first had no timings yet.)
+
+  OneLake through `onelake://` with the service principal, in `Test/LH.Lakehouse/Files/ivm_probe` (deleted after the
+  measurement). On the rig's S3 (localhost) the remote state costs nothing measurable (a fetch run 0.49 s against
+  0.50 s local). The OneLake cost is per request, not per byte: 8x the bytes in the same time. The first publish to a
+  new root took 2.2-2.8 s (directories created), later ones 0.8-1.1 s.
+
+### 10.3 Side finding in fabricator: nested host queries leave their context behind
+
+Not fixed, recorded for a decision. A host query (`Host.Query`, the plugin service `IHostQuery`) runs its SQL on a new
+connection on the calling thread; when that SQL reads a fabricator catalog or table function, the scan sets
+`AmbientOpener` (and the settings session and transaction ambients) to the nested query's context via
+`set_active_opener`, which never restores them, and the nested connection is closed afterwards. So in one call:
+
+- `IHostFileSystem` / `IHostHttp` after an `IHostQuery` read through a freed client context (**MEASURED** in
+  `Fabricator.Ivm` with `DuckDbTableFileSystem`, which reads the same ambient: §10.2);
+- an `IHostQuery` with `inheritSession: true` (the contract's default) after one that ran a fabricator scan passes
+  the freed context as `client_context`, and the host copies the time zone and search path from it (**READ**:
+  `Host.SessionHandle` → `CaptureSession`; not measured).
+
+`CallScope` already solves the same problem for scalar crossings (save, set, restore). A fix: `Host.Query` /
+`HostConnection.Query` restore the three ambients after the native call and after every batch read of the returned
+stream (the nested query runs as the stream is read). `Fabricator.Ivm` does not depend on it (it captures the opener
+and passes `inheritSession: false`).
+
+### 10.4 Not built / not measured
+
+- `abfss://` through DuckDB's azure extension (only `onelake://` and `s3://` measured), and a named-secret option
+  (the SDK file systems of the Delta provider with their atomic commits are not needed here).
+- Two runs of one view writing to one remote root at the same time (distinct run ids, so distinct keys: INFERRED
+  safe; the caller's compare-and-set decides which commits).
+- Pruning cache directories of abandoned states; a size cap on the cache.
+- A state too large for the local disk (the cache holds the base run and the new one).

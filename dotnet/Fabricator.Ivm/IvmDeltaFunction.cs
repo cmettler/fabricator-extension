@@ -18,8 +18,9 @@ using Fabricator.Bridge;
 namespace Fabricator.Ivm;
 
 /// <summary>
-/// <c>ivm_delta(sql, sources := {alias: 'cat.schema.table', ...}, key := 'a,b', state := 'dir',
-/// committed_run := n | target := 'cat.schema.table' [, marker := 'cat.schema.table'])</c>: keeps a dbsp-net
+/// <c>ivm_delta(sql, sources := {alias: 'cat.schema.table', ...}, key := 'a,b', state := 'dir' | 'scheme://...'
+/// [, state_cache := 'dir'], committed_run := n | target := 'cat.schema.table' [, marker := 'cat.schema.table'])</c>:
+/// keeps a dbsp-net
 /// materialized view of <c>sql</c> (dbsp-net's SQL dialect) over the given DuckDB tables and returns its change
 /// since the committed run, one row per changed key. The committed run is given (<c>committed_run</c>) or read
 /// from the target's marker (<c>target</c>, see <see cref="IvmMarker"/>).
@@ -53,6 +54,7 @@ internal sealed class IvmDeltaFunction : ITableFunction
         Params.Named("committed_run", Int64Type.Default),
         Params.Named("target", StringType.Default),
         Params.Named("marker", StringType.Default),
+        Params.Named("state_cache", StringType.Default),
     }, metadata: null);
 
     public ITableFunctionBinding Bind(RecordBatch args)
@@ -66,12 +68,9 @@ internal sealed class IvmDeltaFunction : ITableFunction
         var key = keyText.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var state = ReadString(args, 3, "state")
                     ?? throw new ArgumentException(
-                        $"{FunctionName}: state := '<directory>' is required: where the view's state is kept.");
-        if (state.Contains("://", StringComparison.Ordinal))
-        {
-            throw new NotSupportedException(
-                $"{FunctionName}: state '{state}': only a local directory is supported so far.");
-        }
+                        $"{FunctionName}: state := '<directory or URL>' is required: where the view's state is kept.");
+        var stateCache = ReadString(args, 7, "state_cache");
+        _ = IvmStateStore.For(state, stateCache); // refuses a state_cache beside a local state, at bind
 
         var committedArray = (Int64Array)args.Column(4);
         long? committed = committedArray.IsNull(0) ? null : committedArray.GetValue(0);
@@ -120,7 +119,8 @@ internal sealed class IvmDeltaFunction : ITableFunction
         var outputSchema = new Schema(fields, metadata: null);
 
         var definition = Fingerprint(sql, key, sources);
-        return new IvmDeltaBinding(statements, sources, keyIndexes, state, committed, marker, definition, outputSchema);
+        return new IvmDeltaBinding(statements, sources, keyIndexes, state, stateCache, committed, marker, definition,
+                                   outputSchema);
     }
 
     internal static CompiledProgram Compile(IReadOnlyList<string> statements)
@@ -235,17 +235,20 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
     private readonly IReadOnlyList<IvmSource> _sources;
     private readonly int[] _keyIndexes;
     private readonly string _state;
+    private readonly string? _stateCache;
     private readonly long? _committed;
     private readonly IvmMarker? _marker;
     private readonly string _definition;
 
     internal IvmDeltaBinding(IReadOnlyList<string> statements, IReadOnlyList<IvmSource> sources, int[] keyIndexes,
-                             string state, long? committed, IvmMarker? marker, string definition, Schema outputSchema)
+                             string state, string? stateCache, long? committed, IvmMarker? marker, string definition,
+                             Schema outputSchema)
     {
         _statements = statements;
         _sources = sources;
         _keyIndexes = keyIndexes;
         _state = state;
+        _stateCache = stateCache;
         _committed = committed;
         _marker = marker;
         _definition = definition;
@@ -269,7 +272,9 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
     /// </summary>
     public IAsyncEnumerable<RecordBatch> Execute(TableFunctionScan scan, CancellationToken ct = default)
     {
-        var batches = RunAsync(ct).AsTask().GetAwaiter().GetResult();
+        // The calling query's client context, taken now: the host queries a run makes (source reads, the marker) run
+        // nested queries on this thread, and those leave THEIR context in the ambient.
+        var batches = RunAsync(AmbientOpener.Current, ct).AsTask().GetAwaiter().GetResult();
         return Yield(batches);
     }
 
@@ -283,9 +288,10 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         }
     }
 
-    private async ValueTask<List<RecordBatch>> RunAsync(CancellationToken ct)
+    private async ValueTask<List<RecordBatch>> RunAsync(nint opener, CancellationToken ct)
     {
         var program = IvmDeltaFunction.Compile(_statements);
+        var store = IvmStateStore.For(_state, _stateCache, opener);
 
         // The committed run: given, or read from the target's marker NOW (committed state), never at bind.
         var committedRun = _marker is null ? _committed : _marker.ReadCommitted();
@@ -299,13 +305,14 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         }
         else
         {
-            var fs = new LocalTableFileSystem(RunDirectory(committed));
-            if (!Directory.Exists(RunDirectory(committed)) || !await Snapshot.ExistsAsync(fs, ct).ConfigureAwait(false))
+            var dir = await store.FetchAsync(committed, ct).ConfigureAwait(false);
+            if (dir is null)
             {
                 resetReason = $"no snapshot for run {committed}";
             }
             else
             {
+                var fs = new LocalTableFileSystem(dir);
                 var meta = await Snapshot.ReadMetadataAsync(fs, ct).ConfigureAwait(false);
                 if (meta is null || !meta.TryGetValue("definition", out var def) || def != _definition)
                 {
@@ -375,7 +382,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         // The new run's snapshot is written before any row is handed over: by the time a caller can store the new
         // run id with its target, the state it names exists.
         var run = NewRunId(committedRun);
-        var runDir = RunDirectory(run);
+        var runDir = store.LocalRunDirectory(run);
         Directory.CreateDirectory(runDir);
         await Snapshot.WriteAsync(
             program.Circuit, new LocalTableFileSystem(runDir),
@@ -386,7 +393,8 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                 ["base"] = committedRun?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
             },
             retainCount: 1, ct).ConfigureAwait(false);
-        DeleteOlderThan(committedRun);
+        await store.PublishAsync(run, ct).ConfigureAwait(false);
+        store.DeleteOlderThan(committedRun);
 
         var cursorJson = JsonSerializer.Serialize(new
         {
@@ -395,6 +403,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
             reset = resetReason,
             marker = _marker?.Describe(),
             sources = _sources.ToDictionary(s => s.Alias, s => SourceJson(s, cursors[s.Alias], notes[s.Alias])),
+            state = store.Traffic,
         });
         var marker = restored is null ? "R" : "C";
         var result = new List<RecordBatch>();
@@ -527,62 +536,12 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         _ => a.TypeId == b.TypeId,
     };
 
-    private string RunDirectory(long run) =>
-        Path.Combine(_state, "run-" + run.ToString("D19", System.Globalization.CultureInfo.InvariantCulture));
-
     /// <summary>A run id: milliseconds since the epoch above 20 random bits, so ids order by start time and two
     /// concurrent runs do not collide; always above the committed one.</summary>
     private static long NewRunId(long? committed)
     {
         var id = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() << 20) + Random.Shared.Next(1 << 20);
         return committed is long c && id <= c ? c + 1 : id;
-    }
-
-    /// <summary>Deletes the snapshots of runs older than the committed one. Such a run can never commit any more: its
-    /// caller's compare-and-set expects a run older than the committed one. Runs newer than it may still commit
-    /// and are kept.</summary>
-    /// <remarks>⚠ A restored circuit reads its snapshot LAZILY (dbsp-net faults cold blocks in from the files), so the
-    /// circuit of the previous run, dead but not yet finalized, can still hold the base snapshot's files open; on
-    /// Windows the delete then fails part-way. One collection with finalizers releases them; whatever still cannot be
-    /// deleted is left for a later run. Nothing reads a snapshot older than the committed one, so a half-deleted
-    /// directory is harmless.</remarks>
-    private void DeleteOlderThan(long? committed)
-    {
-        if (committed is not long c || !Directory.Exists(_state))
-        {
-            return;
-        }
-
-        var stale = Directory.EnumerateDirectories(_state, "run-*")
-            .Where(d => long.TryParse(Path.GetFileName(d)["run-".Length..], out var id) && id < c)
-            .ToList();
-        if (stale.Count == 0)
-        {
-            return;
-        }
-
-        if (stale.Where(d => !TryDelete(d)).ToList() is { Count: > 0 } left)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            foreach (var d in left)
-            {
-                TryDelete(d);
-            }
-        }
-    }
-
-    private static bool TryDelete(string dir)
-    {
-        try
-        {
-            Directory.Delete(dir, recursive: true);
-            return true;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
     }
 
     /// <summary>A view key: the key columns' values, compared one by one.</summary>

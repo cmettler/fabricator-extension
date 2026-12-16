@@ -19,6 +19,11 @@
          and engineered-wood runs on it (docs/ivm/09-table-function.md, "Clast.DatabaseDecimal"). -->
     <PackageReference Include="Clast.DatabaseDecimal" Version="0.4.0" />
     <ProjectReference Include="..\Fabricator.Abstractions\Fabricator.Abstractions.csproj" />
+    <!-- A remote state (s3://, abfss://, onelake://) is reached through the Delta provider's host file system
+         (DuckDbTableFileSystem: DuckDB's secrets and file systems). Fabricator.Delta grants this assembly
+         InternalsVisibleTo, as it does Fabricator.Iceberg. -->
+    <ProjectReference Include="..\Fabricator.Bridge\Fabricator.Bridge.csproj" />
+    <ProjectReference Include="..\Fabricator.Delta\Fabricator.Delta.csproj" />
     <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Sql\DbspNet.Sql.csproj" />
     <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Arrow\DbspNet.Arrow.csproj" />
     <ProjectReference Include="..\..\dbsp-net\src\DbspNet.Persistence\DbspNet.Persistence.csproj" />
