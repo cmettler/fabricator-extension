@@ -449,3 +449,133 @@ SELECT column_name, column_type FROM (DESCRIBE cr.main.t9);
 ----
 x	INTEGER
 t	VARCHAR
+
+# ============================================================================
+# 10. The change data feed across a replace that CHANGES the columns of a column-mapped table: the replace gives
+#     every column a new physical name (engineered-wood's schema adoption), and the feed reads every row with the
+#     end version's schema, so the earlier rows came back as NULL in every column, with no error
+#     (known-limitations 1.37). Now refused, naming the range that reads right. Renames, added columns, column
+#     mapping 'none' and a replace that keeps the columns read as before.
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.c10 (id INTEGER, v VARCHAR) WITH (change_data_feed = true, column_mapping = 'name');
+
+statement ok
+INSERT INTO cr.main.c10 VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.c10 AS SELECT 4 AS id, 'd' AS v, 1.5::DOUBLE AS w;
+
+statement ok
+INSERT INTO cr.main.c10 VALUES (5, 'e', 2.5);
+
+query IT
+SELECT version, operation FROM cr.delta.snapshots('main.c10') ORDER BY version;
+----
+0	CREATE TABLE
+1	WRITE
+2	CHANGE COLUMNS
+3	WRITE
+4	WRITE
+
+statement error
+SELECT * FROM cr.delta.changes('main.c10', starting_version := 0);
+----
+column 'id' is stored under another physical name up to version 1 than at version 4
+
+# a range starting at the replace's own commits still meets the files it removed
+statement error
+SELECT * FROM cr.delta.changes('main.c10', starting_version := 3);
+----
+another physical name
+
+statement error
+SELECT * FROM cr.delta.changes('main.c10', starting_version := 0, ending_version := 2);
+----
+another physical name
+
+query ITT
+SELECT id, v, _change_type FROM cr.delta.changes('main.c10', starting_version := 0, ending_version := 1);
+----
+1	a	insert
+
+query ITRT
+SELECT id, v, w, _change_type FROM cr.delta.changes('main.c10', starting_version := 4);
+----
+5	e	2.5	insert
+
+query IT
+SELECT * FROM cr.main.c10 AT (VERSION => 1);
+----
+1	a
+
+# the column-list form, column mapping 'id'
+statement ok
+CREATE TABLE cr.main.c10b (id INTEGER, v VARCHAR) WITH (change_data_feed = true, column_mapping = 'id');
+
+statement ok
+INSERT INTO cr.main.c10b VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.c10b (id INTEGER, v VARCHAR, w DOUBLE);
+
+statement error
+SELECT * FROM cr.delta.changes('main.c10b', starting_version := 0);
+----
+another physical name
+
+# not refused: a rename keeps the physical name, an added column is new
+statement ok
+CREATE TABLE cr.main.c10c (id INTEGER, v VARCHAR) WITH (change_data_feed = true, column_mapping = 'name');
+
+statement ok
+INSERT INTO cr.main.c10c VALUES (1, 'a');
+
+statement ok
+ALTER TABLE cr.main.c10c RENAME COLUMN v TO v2;
+
+statement ok
+ALTER TABLE cr.main.c10c ADD COLUMN w DOUBLE;
+
+statement ok
+INSERT INTO cr.main.c10c VALUES (2, 'b', 2.5);
+
+query ITRT
+SELECT id, v2, w, _change_type FROM cr.delta.changes('main.c10c', starting_version := 0) ORDER BY _commit_version;
+----
+1	a	NULL	insert
+2	b	2.5	insert
+
+# not refused: column mapping 'none' (the logical name is the physical name)
+statement ok
+CREATE TABLE cr.main.c10d (id INTEGER, v VARCHAR) WITH (change_data_feed = true, column_mapping = 'none');
+
+statement ok
+INSERT INTO cr.main.c10d VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.c10d AS SELECT 4 AS id, 'd' AS v, 1.5::DOUBLE AS w;
+
+query ITT
+SELECT id, v, _change_type FROM cr.delta.changes('main.c10d', starting_version := 0) ORDER BY _commit_version, _change_type;
+----
+1	a	insert
+1	a	delete
+4	d	insert
+
+# not refused: a replace that keeps the columns (no schema change, no new physical names)
+statement ok
+CREATE TABLE cr.main.c10e (id INTEGER, v VARCHAR) WITH (change_data_feed = true, column_mapping = 'name');
+
+statement ok
+INSERT INTO cr.main.c10e VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.c10e AS SELECT 7 AS id, 'q' AS v;
+
+query ITT
+SELECT id, v, _change_type FROM cr.delta.changes('main.c10e', starting_version := 0) ORDER BY _commit_version, _change_type;
+----
+1	a	insert
+1	a	delete
+7	q	insert

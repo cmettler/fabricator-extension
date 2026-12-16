@@ -471,7 +471,7 @@ A table the transaction itself created is still dropped by ROLLBACK. Every other
 gets drop + create, now from the bridge, on the same transaction connection (measured identical). Gate:
 `verify_delta_create_or_replace` (hermetic, both engines), fails on 0.2.21 at its first section.
 
-### 1.37 The change data feed reads older changes as NULL across a schema-changing replace of a column-mapped table
+### 1.37 The change data feed across a schema-changing replace of a column-mapped table — REFUSED since 2026-12-16 (was: older changes read as NULL)
 
 A `CREATE OR REPLACE` (either form) that changes the schema of a table with column mapping `name` or `id` gives the new
 schema fresh field ids and physical names (engineered-wood's schema adoption; sound for the data, since the replace
@@ -479,10 +479,20 @@ removes every old file). `delta.changes(...)` over a range that includes the rep
 EARLIER versions as NULL in every column (`_change_type` and `_commit_version` are right) — no error. Measured
 2026-12-16 on the AS SELECT form (every release since it continued the log) and, since 1.36, on the column-list form.
 Not affected: column mapping `none`, a replace that keeps the schema, `ALTER TABLE … ADD COLUMN` (which keeps the ids),
-and time travel (`AT (VERSION => n)` reads each version with its own schema). Not fixed: the change data reader would
-have to read each version's change files with the mapping in force at that version. Partial workaround, measured: a
-range that ends BEFORE the replace's `CHANGE COLUMNS` version reads right; the replace's own delete rows stay NULL in
-every range (their old values are what `AT (VERSION => <the version before the CHANGE COLUMNS commit>)` returns).
+and time travel (`AT (VERSION => n)` reads each version with its own schema). Measured: a range that ends BEFORE the
+replace's `CHANGE COLUMNS` version reads right; the replace's own delete rows stay NULL in every range (their old values
+are what `AT (VERSION => <the version before the CHANGE COLUMNS commit>)` returns).
+
+**2026-12-16: refused instead of read as NULL** (`DeltaReader.RefuseRemappedChangeRangeAsync`): on a column-mapped
+table `delta.changes` refuses a range in which a column was stored under another physical name than at the range's end,
+and names the range that reads right; a column dropped and added again under the same name is refused too. This is
+what delta-spark does for a batch read across an incompatible schema change. It costs one extra read of each commit in
+the range (in parallel) and, only when the range holds a schema change, up to two snapshot builds. Gate:
+`verify_delta_create_or_replace` §10. **Still open, and the real fix:** delta-spark keeps the field id and physical
+name of a same-name column of a compatible type when a schema is overwritten
+(`spark.databricks.delta.columnMapping.reuseColumnMetadataDuringReplace` and `…DuringOverwrite`, both default true;
+same name ignoring case, same type ignoring compatible nullability), so a replace there keeps the
+feed readable; engineered-wood's `SetSchemaAsync` assigns every column a new one. That is an engineered-wood change.
 
 ### ~~1.38~~ FIXED 2026-12-16 — a host query that read a fabricator source left the NESTED connection's context behind
 

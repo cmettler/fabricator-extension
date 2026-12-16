@@ -2012,6 +2012,7 @@ internal static class DeltaReader
                     "ATTACH with 'change_data_feed true' and create the table so future commits capture changes.");
 
             long end = toVersion < 0 ? table.CurrentSnapshot.Version : toVersion;
+            await RefuseRemappedChangeRangeAsync(table, fs, fromVersion, end, ct).ConfigureAwait(false);
             // Nested mapped fields: change rows inferred from data files carry PHYSICAL struct-child names
             // (CdfReader's rename is top-level) — apply the recursive rename; the CDF metadata columns
             // (_change_type/...) are not table columns and pass through untouched.
@@ -2029,6 +2030,158 @@ internal static class DeltaReader
         {
             await table.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Refuses a change feed range in which a column of the column-mapped table was stored under ANOTHER physical name
+    /// than in the schema the feed reads every row with (the END version's, as delta-spark and engineered-wood choose
+    /// it under column mapping).
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why: those rows read as NULL in every column, with no error</b> (MEASURED 2026-12-16,
+    /// known-limitations 1.37). engineered-wood's schema adoption for a <c>CREATE OR REPLACE</c> that changes the
+    /// columns gives EVERY column a fresh field id and physical name (delta-spark keeps them for a same-name column of a
+    /// compatible type, <c>columnMapping.reuseColumnMetadataDuringReplace</c> / <c>…DuringOverwrite</c>, both on by
+    /// default), and a column dropped and added again gets a
+    /// new one too. Rows written before that are looked up under the new name and are not found. delta-spark refuses
+    /// such a batch read as well (<c>CDCReaderBase.checkBatchCdfReadSchemaIncompatibility</c>), and is stricter: it also
+    /// refuses a range holding a RENAME or DROP COLUMN, which this reader resolves by physical name and reads right.</para>
+    /// <para>The states the range's rows can have been written under: the schema before the range, each schema a
+    /// <c>metaData</c> in the range installs, and — when the version right before the range installed one — the schema
+    /// before that, because a replace commits its schema at v and removes the old files at v + 1. A rename keeps the
+    /// physical name and passes; an added column is not in the older schemas and passes; a dropped one is not in the end
+    /// schema and passes. Without column mapping the logical name is the physical name, nothing can differ, and nothing
+    /// is read.</para>
+    /// </remarks>
+    private static async Task RefuseRemappedChangeRangeAsync(
+        DeltaTable table, EngineeredWood.IO.ITableFileSystem fs, long from, long end, CancellationToken ct)
+    {
+        var mode = EngineeredWood.DeltaLake.Schema.ColumnMapping.GetMode(table.CurrentSnapshot.Metadata.Configuration);
+        // An ending version past the latest reads to the latest (engineered-wood clamps it the same way; measured, the
+        // suites ask for ending_version := 99 on a five-version table).
+        end = Math.Min(end, table.CurrentSnapshot.Version);
+        if (mode == EngineeredWood.DeltaLake.Schema.ColumnMappingMode.None || from > end)
+        {
+            return;
+        }
+        // The schemas the range's metaData actions install, plus the commit right before the range: read in parallel
+        // (the feed reads the same commits again, and a remote store pays a round trip per file). Without a metaData
+        // action anywhere in [from - 1, end] every row of the range was written under the end schema (a replace
+        // removes the old files in the commit after its schema), and nothing else is read.
+        long first = Math.Max(0, from - 1);
+        var metadata = new System.Collections.Concurrent.ConcurrentDictionary<long, string>();
+        var log = new EngineeredWood.DeltaLake.Log.TransactionLog(fs);
+        await Parallel.ForEachAsync(
+            LongRange(first, end),
+            new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct },
+            async (v, token) =>
+            {
+                foreach (var m in (await log.ReadCommitAsync(v, token).ConfigureAwait(false)).OfType<MetadataAction>())
+                {
+                    metadata[v] = m.SchemaString; // one metaData per commit (protocol)
+                }
+            }).ConfigureAwait(false);
+        if (metadata.IsEmpty)
+        {
+            return;
+        }
+
+        // (version the schema took effect, top-level name -> physical name), in version order
+        var states = new List<(long Version, Dictionary<string, string> Physical)>();
+        if (from > 0)
+        {
+            if (metadata.TryGetValue(from - 1, out var atBefore))
+            {
+                // A schema committed right before the range: the files the range's first commit removes can be older
+                // than it (a replace removes them at v + 1), so the schema before it counts too.
+                if (from > 1)
+                {
+                    var older = await table.GetSnapshotAtVersionAsync(from - 2, ct).ConfigureAwait(false);
+                    states.Add((from - 2, PhysicalNames(older.Schema, mode)));
+                }
+                states.Add((from - 1, PhysicalNames(atBefore)));
+            }
+            else
+            {
+                var before = await table.GetSnapshotAtVersionAsync(from - 1, ct).ConfigureAwait(false);
+                states.Add((from - 1, PhysicalNames(before.Schema, mode)));
+            }
+        }
+        foreach (var kv in metadata.Where(kv => kv.Key >= from).OrderBy(kv => kv.Key))
+        {
+            states.Add((kv.Key, PhysicalNames(kv.Value)));
+        }
+        // The schema at the end of the range is the last one installed at or before it.
+        var endPhysical = states[^1].Physical;
+        for (int i = 0; i < states.Count - 1; i++)
+        {
+            foreach (var (name, physical) in states[i].Physical)
+            {
+                if (!endPhysical.TryGetValue(name, out var endName)
+                    || string.Equals(physical, endName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                // The last version this schema was in force: the version before the next schema took effect.
+                long lastOld = states[i + 1].Version - 1;
+                throw new InvalidOperationException(
+                    $"delta.changes: column '{name}' is stored under another physical name up to version {lastOld} "
+                    + $"than at version {end}: a CREATE OR REPLACE that changed the table's columns, or the column "
+                    + "dropped and added again, gives a column of a column-mapped table a new one. The feed reads every "
+                    + $"row with the schema at version {end}, so the earlier rows would come back as NULL; refused "
+                    + $"instead. Read the changes up to version {lastOld} separately (ending_version := {lastOld}), and "
+                    + "those after the replace from a starting version past its commits; the rows the replace removed "
+                    + $"are the table AT (VERSION => {lastOld}).");
+            }
+        }
+    }
+
+    private static IEnumerable<long> LongRange(long first, long last)
+    {
+        for (long v = first; v <= last; v++)
+        {
+            yield return v;
+        }
+    }
+
+    private static Dictionary<string, string> PhysicalNames(
+        EngineeredWood.DeltaLake.Schema.StructType schema, EngineeredWood.DeltaLake.Schema.ColumnMappingMode mode)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var f in schema.Fields)
+        {
+            map[f.Name] = EngineeredWood.DeltaLake.Schema.ColumnMapping.GetPhysicalName(f, mode);
+        }
+        return map;
+    }
+
+    /// <summary>The top-level name -> physical name of a <c>metaData.schemaString</c> (engineered-wood's parser is
+    /// internal): a field's <c>delta.columnMapping.physicalName</c>, else its name, as
+    /// <see cref="EngineeredWood.DeltaLake.Schema.ColumnMapping.GetPhysicalName"/> answers under column mapping.</summary>
+    private static Dictionary<string, string> PhysicalNames(string schemaString)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var doc = System.Text.Json.JsonDocument.Parse(schemaString);
+        if (doc.RootElement.TryGetProperty("fields", out var fields)
+            && fields.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            foreach (var f in fields.EnumerateArray())
+            {
+                if (!f.TryGetProperty("name", out var n) || n.GetString() is not { } name)
+                {
+                    continue;
+                }
+                string physical = name;
+                if (f.TryGetProperty("metadata", out var md) && md.ValueKind == System.Text.Json.JsonValueKind.Object
+                    && md.TryGetProperty(EngineeredWood.DeltaLake.Schema.ColumnMapping.PhysicalNameKey, out var p)
+                    && p.GetString() is { } pn)
+                {
+                    physical = pn;
+                }
+                map[name] = physical;
+            }
+        }
+        return map;
     }
 
     /// <summary>
