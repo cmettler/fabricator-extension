@@ -3219,6 +3219,50 @@ blind claims where one is true.
 Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransaction.IsBlindAppend` and #125's
 interop measurement.
 
+## THE 2026-12-17 BUMP — `5921d7f9 → 90b849fc`, 176 commits (34 merges), zero patches (a fast-forward)
+
+User: "bevor wir iceberg ivm starten, sollten wir ew upstream neu ziehen". Most of it is Iceberg table maintenance:
+- rewrite data files (also sorted and z-order), rewrite and merge manifests;
+- expire snapshots with orphan files and reference assertions, partition statistics, removing dangling deletes;
+- `write.metadata.path`, a typed and cached equality-delete path;
+- cleanup of failed writes and of lost commit replies.
+
+What reaches the Delta provider:
+- **#1178:** a lost Delta commit reply is settled by reading the version back. `TransactionLog` decides whether its
+  own commit landed instead of reporting a conflict or retrying into a duplicate. It concerns our commit file systems
+  (`S3CommitFileSystem`, the host file system's exclusive create) only when a write's outcome is ambiguous.
+- **#1149:** known table configs are stored in Spark's spelling at creation.
+- **#1147:** `AlterTablePropertiesAsync` (set / unset properties in one commit). Not used by us yet.
+- **#1131:** UniForm expiry. After a Delta OPTIMIZE the conversion expires Iceberg snapshots older than the shorter of
+  `delta.logRetentionDuration` and `delta.deletedFileRetentionDuration` (new `IcebergConversionResult
+  .SnapshotsExpired`). The delta-spark lane and a user guide (`doc/delta-uniform-iceberg.md`) came with it.
+- **#1110:** `BufferedParquetWriter.DeclareSchema` for zero-row files.
+- K4os LZ4 1.3.10 on every target.
+
+The sweep:
+- Option records we construct (`DeltaTableOptions`, `DeltaReadOptions`, `ParquetReadOptions`,
+  `ParquetWriteOptions`): unchanged. `IcebergConversionOptions` unchanged; only its result record gained
+  `SnapshotsExpired`.
+- `known-issues.md` (+472 lines): Delta property changes (#1147: a concurrent append always loses to a property
+  change with `DELTA_METADATA_CHANGED`; unknown `delta.` keys are kept; `delta.columnMapping.mode` stored lower-case),
+  UniForm expiry and property removal, and Iceberg maintenance entries. No new Delta or Parquet correctness entry.
+
+The default payload compiled unchanged. The opt-in `Fabricator.Iceberg` needed one member: `ICatalog` gained
+`CommitTableAsync(Table, TableMetadata, IReadOnlyList<TableRequirement>, CancellationToken)`, which the read-only
+`CorpusCatalog` refuses like every write.
+
+Measured on the bump (fx-v2-pick branch `ew-bump-90b849fc`, payloads `build/scratch/ewbump` and `ewbump-ice`):
+- Bridge.Tests 526;
+- hermetic 109/109 - 14444 and service 97/97 - 138525, both at the floors;
+- ewiceberg 231 / 777 / 377 / 452 / 638 and `verify_delta_uniform` 802 on both engines, all unchanged;
+- the UniForm S3 race (`test/repro/delta_uniform_s3_race.py`, 6 writers x 8 commits) V3 insert and V3 mixed both
+  OK: 48 Iceberg snapshots for 48 commits, row ids equal.
+
+⚠ The first ewiceberg run failed (and two suites SKIPPED, because their errors carried "HTTP"). The cause was the rig,
+not the bump: iceberg-rest's SQLite catalog answered `SQLITE_BUSY` after the container's unclean stop 6 days earlier,
+the same as on 2026-12-09. Recreated with `docker compose -f docker/docker-compose.yml --profile iceberg up -d
+--force-recreate --no-deps iceberg-rest`.
+
 ## THE 2026-12-09 BUMP — `3549b3bc → 5921d7f9`, 26 commits, zero patches (a fast-forward)
 
 (The steps `63a3ea26 → 294110d4 → 37e05187 → 3549b3bc` were taken on the ewiceberg experiment and are recorded in

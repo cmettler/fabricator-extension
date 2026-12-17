@@ -150,4 +150,8 @@ internal sealed class CorpusCatalog : ICatalog
 
     public Task<Table> CommitTableAsync(Table baseTable, TableMetadata newMetadata, CancellationToken ct = default) =>
         throw ReadOnly();
+
+    public Task<Table> CommitTableAsync(Table baseTable, TableMetadata newMetadata,
+                                        IReadOnlyList<TableRequirement> requirements, CancellationToken ct = default) =>
+        throw ReadOnly();
 }
