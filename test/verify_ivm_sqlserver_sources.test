@@ -2,7 +2,7 @@
 # description: EXPERIMENT (docs/ivm/09-table-function.md §9, step 3): ivm_delta over SQL Server sources. A view over two
 #              system-versioned (temporal) tables, checked after every run against the view recomputed by fabricator
 #              AT (TIMESTAMP => the run's sealed cursor), including a transaction held open by another connection while
-#              a run passes; a view over a CDC-captured table (initial load exact while the capture job runs, with a
+#              a run passes, and one source dropped and created again (the run resets); a view over a CDC-captured table (initial load exact while the capture job runs, with a
 #              row inserted inside the capture lag; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
 #              table joined to a temporal SQL Server table; and the refusals (large-value columns under CDC, a table
 #              that delivers no changes, exactly_once without a snapshot).
@@ -295,6 +295,87 @@ SELECT (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D')),
        (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP > getvariable('t_before') FROM d WHERE _ivm_op = 'C');
 ----
 0	true
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# ---- 1.5 a source dropped and created again under the same name (2026-12-17): its identity (object_id@create_date
+#      of the table and of its history table) changed, so the run starts from the table. Reading on would have kept
+#      the old table's rows: their retractions went with the old history ----
+
+statement ok
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'ALTER TABLE dbo.ivs_customers SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_customers; DROP TABLE dbo.ivs_customers_hist;
+  CREATE TABLE dbo.ivs_customers (cust INT NOT NULL PRIMARY KEY, segment NVARCHAR(20) NOT NULL,
+    vf DATETIME2(7) GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, vt DATETIME2(7) GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
+    PERIOD FOR SYSTEM_TIME (vf, vt)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.ivs_customers_hist));
+  INSERT INTO dbo.ivs_customers (cust, segment) VALUES (1, ''gov''), (2, ''gov''), (3, ''gov'');');
+
+statement ok
+SELECT fabricator_refresh_cache('db');
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%''customers'' = ''db.dbo.ivs_customers'' was created again (its table was %'
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+# only the new customers' segment is left
+query T
+SELECT DISTINCT segment FROM mv_t;
+----
+gov
+
+# the next run reads on from here (the identity is the new table's now)
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TI
+SELECT _ivm_op, (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D')) FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	0
 
 statement ok
 SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));

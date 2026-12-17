@@ -632,9 +632,15 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
 ### 11.4 Not built / not measured
 
 - A SQL Server target through dbt (the marker-table path is the one measured in step 2 with SQL; not run through the
-  materialization), a temporal or CDC source in a dbt model, and the identity of a SQL Server source dropped and
-  created again (a temporal cursor is an instant, so a recreated table would read only its rows after that instant;
-  not checked).
+  materialization), and a temporal or CDC source in a dbt model.
+- ~~The identity of a SQL Server source dropped and created again~~ **BUILT 2026-12-17:** every run records each SQL
+  Server source's `object_id@create_date` (a temporal source also its history table's) in the snapshot metadata
+  (`identities`), and the next run resets when it changed (`IvmSource.Identity`; a run made before has none and is not
+  checked). MEASURED without the check: a temporal source dropped and created again left 4 rows of the old table's
+  segments in the view, no error (their retractions went with the old history); a CDC source fails at the new capture
+  instance's retention floor instead. Gate: `verify_ivm_sqlserver_sources` §1.5 (174 -> 196; the reset, the view equal to
+  the truth, and the next run incremental again), mutant (identities not compared) caught. Not seen: SYSTEM_VERSIONING
+  switched off and on over the same history table.
 - Two dbt runs of one model at the same time (the marker's compare-and-set decides; not run through dbt).
 - Column names are compared and keyed case-insensitively, but quoted mixed-case names are not tested; types of an
   existing target are not compared (a type change without a name change keeps the table).

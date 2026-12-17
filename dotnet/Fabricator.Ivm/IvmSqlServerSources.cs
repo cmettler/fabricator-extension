@@ -14,6 +14,20 @@ namespace Fabricator.Ivm;
 /// </summary>
 internal static class SqlServerSource
 {
+    /// <summary><c>object_id@create_date</c> of the table (with <paramref name="temporal"/> also of its history table,
+    /// after a slash), or null when there is no such table.</summary>
+    internal static string? ObjectIdentity(string catalog, string schemaName, string table, bool temporal)
+    {
+        var objectName = Tsql.NString(Tsql.Ident(schemaName) + "." + Tsql.Ident(table));
+        var sql = temporal
+            ? "SELECT CONCAT(t.object_id, '@', CONVERT(varchar(27), t.create_date, 121), '/', h.object_id, '@', "
+              + "CONVERT(varchar(27), h.create_date, 121)) FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id "
+              + $"WHERE t.object_id = OBJECT_ID({objectName})"
+            : "SELECT CONCAT(o.object_id, '@', CONVERT(varchar(27), o.create_date, 121)) FROM sys.objects o "
+              + $"WHERE o.object_id = OBJECT_ID({objectName})";
+        return HostSql.FirstRowStrings(Tsql.QueryText(catalog, sql))?[0];
+    }
+
     internal static IvmSource Resolve(string alias, string given, string catalog, string schemaName, string table)
     {
         var columns = IvmSource.CatalogColumns(catalog, schemaName, table);
@@ -96,6 +110,12 @@ internal sealed class TemporalSource : IvmSource
     }
 
     public override string Kind => "temporal";
+
+    /// <summary>The table's and its history table's <c>object_id@create_date</c>: dropped and created again, or given a
+    /// new history table, the run starts from the table (the old history, and with it the old rows' retractions, is
+    /// gone). Not seen: SYSTEM_VERSIONING switched off and on again over the SAME history table, whose changes in
+    /// between were never versioned.</summary>
+    public override string? Identity() => SqlServerSource.ObjectIdentity(Catalog, SchemaName, Table, temporal: true);
 
     public override string CursorName => "time";
 
@@ -205,6 +225,10 @@ internal sealed class CdcSource : IvmSource
     }
 
     public override string Kind => "cdc";
+
+    /// <summary>The table's <c>object_id@create_date</c>: a table dropped and created again (and captured again) starts
+    /// the view from the table instead of failing at the new capture instance's retention floor.</summary>
+    public override string? Identity() => SqlServerSource.ObjectIdentity(Catalog, SchemaName, Table, temporal: false);
 
     public override string CursorName => "position";
 

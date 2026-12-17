@@ -299,6 +299,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
         // Restore the committed run's state, or start from nothing (reset).
         Dictionary<string, string?>? restored = null;
         string? resetReason = null;
+        var identities = _sources.ToDictionary(s => s.Alias, s => s.Identity(), StringComparer.Ordinal);
         if (committedRun is not long committed)
         {
             resetReason = "no committed run";
@@ -322,8 +323,14 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                 {
                     var cursorsOfRun = ReadCursors(meta["cursors"])
                                        ?? throw new InvalidDataException($"run {committed}: no cursors in the snapshot.");
+                    // A run made before identities were recorded has none, and is not checked.
+                    var identitiesOfRun = meta.TryGetValue("identities", out var ids) ? ReadCursors(ids) : null;
                     var invalidated = _sources
-                        .Select(s => s.Invalidated(cursorsOfRun.TryGetValue(s.Alias, out var c) ? c : null))
+                        .Select(s => identitiesOfRun is not null && identitiesOfRun.TryGetValue(s.Alias, out var was)
+                                     && was is not null && was != identities[s.Alias]
+                            ? $"source '{s.Alias}' = '{s.Given}' was created again (its table was {was}, now "
+                              + $"{identities[s.Alias] ?? "none"})"
+                            : s.Invalidated(cursorsOfRun.TryGetValue(s.Alias, out var c) ? c : null))
                         .FirstOrDefault(r => r is not null);
                     if (invalidated is not null)
                     {
@@ -401,6 +408,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
             {
                 ["definition"] = _definition,
                 ["cursors"] = JsonSerializer.Serialize(cursors),
+                ["identities"] = JsonSerializer.Serialize(identities),
                 ["base"] = committedRun?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "",
             },
             retainCount: 1, ct).ConfigureAwait(false);

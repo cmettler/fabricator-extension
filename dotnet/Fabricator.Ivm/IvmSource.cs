@@ -183,6 +183,12 @@ internal abstract class IvmSource
     /// nothing instead.</summary>
     public virtual string? Invalidated(string? cursor) => null;
 
+    /// <summary>What identifies this instance of the source table, recorded with every run and compared before the next
+    /// one restores its state: a table dropped and created again under the same name gets another identity, and a
+    /// state built from the old one would keep its rows (a temporal source) or fail to read (CDC). Null when the cursor
+    /// itself identifies the instance (Delta, see <see cref="Invalidated"/>) or there is nothing to record.</summary>
+    public virtual string? Identity() => null;
+
     /// <summary>Weights by Delta change type, which <c>cdc.changes</c> spells the same way: an insert or a
     /// postimage +1, a delete or a preimage -1.</summary>
     protected static long[] WeightsByChangeType(StringArray types)
