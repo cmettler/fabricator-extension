@@ -182,8 +182,10 @@ internal sealed class TemporalSource : IvmSource
 /// </summary>
 /// <remarks>
 /// <para><b>Initial load:</b> <c>include := 'snapshot+changes'</c> with <c>exactly_once := true</c>. A row delivered
-/// twice counts twice in a Z-set, so the at-least-once handoff (the capture job running, docs/mssql-cdc.md slice 8) is
-/// refused rather than taken. The cursor is the largest position read: the handoff, or the last change after it. A
+/// twice counts twice in a Z-set, so an at-least-once handoff is refused rather than taken. Since the handoff moved to
+/// the log end (docs/mssql-cdc.md §30) it is exact while the capture job runs; it is refused only where the log end
+/// cannot be read (no VIEW DATABASE STATE). Until the capture job passes the handoff, a run reads nothing and keeps the
+/// cursor (<see cref="ReadChanges"/>). The cursor is the largest position read: the handoff, or the last change after it. A
 /// read with no row at all leaves the cursor NULL and the table is snapshotted again next time, which is exact because
 /// it contributed nothing so far.</para>
 /// <para><b>Changes:</b> <c>images := 'both'</c>, so an UPDATE retracts its old row; from the cursor (exclusive) to

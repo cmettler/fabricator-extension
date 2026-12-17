@@ -1744,8 +1744,9 @@ lagging capture watermark and the read is at-least-once, which it says at `WARNI
 **`exactly_once := true` makes the at-least-once case an error instead of a warning**, raised before any row is
 read (the lock is released at once). For a consumer that COUNTS rows rather than upserting them — an incremental
 view, where a row delivered twice counts twice — a warning in a log reaches no code, so the read must fail. It
-needs a snapshot (`include := 'snapshot'` or `'snapshot+changes'`) and is refused at bind without one. While the
-capture job runs in its default continuous mode it always refuses; stop the job for the snapshot
+needs a snapshot (`include := 'snapshot'` or `'snapshot+changes'`) and is refused at bind without one. Since the
+handoff moved to the log end it refuses only where that cannot be read (no `VIEW DATABASE STATE`, or a server before
+SQL Server 2016 SP2) while the capture job runs; grant the permission, stop the job for the snapshot
 (`EXEC sys.sp_cdc_stop_job @job_type = N'capture'`, later `sys.sp_cdc_start_job`) or use a temporal table.
 
 **What it refuses, and why:**

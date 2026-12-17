@@ -2,8 +2,8 @@
 # description: EXPERIMENT (docs/ivm/09-table-function.md §9, step 3): ivm_delta over SQL Server sources. A view over two
 #              system-versioned (temporal) tables, checked after every run against the view recomputed by fabricator
 #              AT (TIMESTAMP => the run's sealed cursor), including a transaction held open by another connection while
-#              a run passes; a view over a CDC-captured table (initial load refused while the capture job runs, exact
-#              once it is stopped; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
+#              a run passes; a view over a CDC-captured table (initial load exact while the capture job runs, with a
+#              row inserted inside the capture lag; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
 #              table joined to a temporal SQL Server table; and the refusals (large-value columns under CDC, a table
 #              that delivers no changes, exactly_once without a snapshot).
 #              Needs the SQL Server rig with SQL Server Agent (MSSQL_TESTDB_DSN; the capture job must start), a payload
@@ -329,18 +329,14 @@ SELECT fabricator_exec('db', 'DECLARE @i int = 0; WHILE @i < 40 AND NOT EXISTS (
   IF NOT EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) THROW 50000, ''the capture job did not start: is SQL Server Agent running?'', 1;
   WAITFOR DELAY ''00:00:02'';');
 
-# ---- 2.1 while the capture job runs, the initial load would be at-least-once: refused, nothing read ----
-
-statement error
-CREATE TEMP TABLE dc AS SELECT * FROM pay_c(NULL);
-----
-exactly_once := true, but the capture log scan cannot run
+# ---- 2.1 while the capture job runs, the initial load is exact (since 2026-12-17 the snapshot is handed over at the
+#      LOG END read under the lock, not at the lagging watermark): a row inserted right before it, inside the capture
+#      lag, is in the snapshot and is not counted again later (with the watermark handoff it came again in the
+#      changes and the view counted it twice; before that, exactly_once refused this run). 'R' over the whole table,
+#      the cursor the handoff position ----
 
 statement ok
-SELECT fabricator_exec('db', 'EXEC sys.sp_cdc_stop_job @job_type = N''capture'';
-  DECLARE @i int = 0; WHILE @i < 40 AND EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) BEGIN WAITFOR DELAY ''00:00:00.500''; SET @i += 1; END;');
-
-# ---- 2.2 with the job stopped the handoff is exact: 'R' over the whole table, the cursor the handoff position ----
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivc_pay VALUES (9, 9, 9);');
 
 statement ok
 CREATE TEMP TABLE dc AS SELECT * FROM pay_c(NULL);
@@ -375,6 +371,11 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv_c EXCEPT ALL SELECT cust, COUNT(*
        (SELECT count(*) FROM (SELECT cust, COUNT(*), SUM(amount) FROM db.dbo.ivc_pay GROUP BY cust EXCEPT ALL SELECT * FROM mv_c));
 ----
 0	0
+
+# the job stopped for the rest, so capture_now() makes the next changes visible at a known point
+statement ok
+SELECT fabricator_exec('db', 'EXEC sys.sp_cdc_stop_job @job_type = N''capture'';
+  DECLARE @i int = 0; WHILE @i < 40 AND EXISTS (SELECT 1 FROM msdb.dbo.sysjobactivity a JOIN msdb.dbo.sysjobs j ON j.job_id = a.job_id WHERE j.name = N''cdc.'' + DB_NAME() + N''_capture'' AND a.session_id = (SELECT MAX(session_id) FROM msdb.dbo.syssessions) AND a.start_execution_date IS NOT NULL AND a.stop_execution_date IS NULL) BEGIN WAITFOR DELAY ''00:00:00.500''; SET @i += 1; END;');
 
 # ---- 2.3 an insert, an update, a delete, and an update of the GROUP column (the before image retracts the old
 #      group: images 'both'); captured with capture_now() since the job is stopped ----
@@ -424,6 +425,7 @@ SELECT * FROM mv_c ORDER BY cust;
 1	1	11.00
 2	1	1.00
 3	1	5.00
+9	1	9.00
 
 # ---- 2.4 a run without change: no rows ----
 

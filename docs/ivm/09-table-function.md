@@ -362,7 +362,7 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   not the insert (11:30:17.013), and a second session saw the transaction in `sys.dm_tran_active_transactions` at
   +2 s with that begin time. So the bound holds such a transaction back. (The rig runs in UTC: the offset shift is not
   exercised.)
-- **While the capture job runs, the exact initial load is refused** (22903, the job holds `sp_replcmds`), nothing read;
+- (Until 2026-12-17, superseded by the log-end handoff:) **While the capture job runs, the exact initial load is refused** (22903, the job holds `sp_replcmds`), nothing read;
   with the job stopped, the same call is exact.
 - Gate `test/verify_ivm_sqlserver_sources.test` (gated FABRICATOR_IVM + MSSQL_TESTDB_DSN, **171 assertions**, ~37 s):
   a view over two temporal tables (reset; insert / update / delete / a customer moving segment; a transaction held open
@@ -382,10 +382,13 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
 
 ### 9.2 Not built / not measured
 
-- **The initial load of a CDC source needs the capture job stopped** (or a database whose job is not continuous, e.g.
-  Azure SQL Database). The fix that works with the job running: under the lock, read the log end and wait (after
-  releasing the lock) until the capture watermark passes it, instead of scanning (doc [08](08-dbspnet-spike.md) §6
-  open 1; step 5 of [00-overview.md](00-overview.md) §7). Not built.
+- ~~The initial load of a CDC source needs the capture job stopped~~ **BUILT 2026-12-17** in fabricator's `cdc.changes`
+  (`9c60e38` on `v2.0-cyanoptera`, docs/mssql-cdc.md §30): the snapshot is handed over at the LOG END read under the
+  lock. The planned wait for the watermark is not needed and would not end: MEASURED, the watermark never reaches the
+  log end (it is the last captured commit) and does not move when idle; a read from the handoff is empty until the
+  capture passes it, and the CDC source keeps its cursor meanwhile. `exactly_once` now refuses only where the log end
+  is unreadable. Gate: `verify_ivm_sqlserver_sources` §2.1 (the initial load with the job running and a row inserted
+  inside the capture lag, counted once).
 - A large-value column under CDC could take its unrecorded before-image value from the paired after image (an
   untouched column did not change). Not built: refused.
 - The temporal bound on a server that does not run in UTC; a CDC table empty at its reset (the NULL cursor path);
