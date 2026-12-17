@@ -393,7 +393,9 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   untouched column did not change). Not built: refused.
 - ~~A CDC table empty at its reset (the NULL cursor path)~~ **MEASURED + FIXED 2026-12-17**, §11.7 (the log end read
   before the snapshot is its cursor now).
-- The temporal bound on a server that does not run in UTC; concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
+- ~~The temporal bound on a server that does not run in UTC~~ **MEASURED + FIXED 2026-12-17**, §11.8 (each
+  transaction's begin is converted with the server's time zone at that time).
+- Concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
   `verify_mssql_cdc`, not on a test here).
 - A temporal source and the truth check share fabricator's `AT (TIMESTAMP)`, which reads at READ COMMITTED: with
   concurrent writers that read can see a version in both the table and its history (INFERRED from the same race
@@ -773,3 +775,35 @@ Mutants:
 
 Not changed: a NON-empty snapshot still hands over at its own position, so after a reset the tables of one view can
 still sit at different positions for that one run (§9.2).
+
+### 11.8 The temporal bound on a server that does not run in UTC (2026-12-17)
+
+A temporal source's cursor is sealed at min(now, begin of the oldest open user transaction) - 1 s in UTC (the period
+columns are UTC). `sys.dm_tran_active_transactions.transaction_begin_time` is SERVER-LOCAL. It was shifted to UTC by
+the server's CURRENT offset, which is exact only while the offset has not changed since the transaction began.
+
+Analysis for a transaction open across the autumn daylight-saving change (CEST +02:00 -> CET +01:00): it began at
+02:59 local = 00:59 UTC, and the current-offset shift put it at 01:59 UTC, an hour late. The bound passes its begin, so
+its rows, stamped with that begin, land behind the cursor and are never read: a silent loss. The spring change errs
+the other way (an hour early): it only holds the cursor back further.
+
+Fixed: each begin time is converted with the zone as it was at that local time,
+`CAST(transaction_begin_time AS datetime2) AT TIME ZONE CURRENT_TIMEZONE_ID() AT TIME ZONE 'UTC'`. This applies to
+SQL Server 2022+, Azure SQL Database (always UTC) and Managed Instance; older servers have no zone name to ask for and
+keep the current-offset shift.
+
+MEASURED on a throwaway SQL Server 2025 container with `TZ=Europe/Zurich`:
+- `SYSDATETIMEOFFSET()` = +01:00, `transaction_begin_time` local, `CURRENT_TIMEZONE_ID()` = `W. Europe Standard Time`.
+- `AT TIME ZONE` gives 01:30 -> +02:00 and 03:30 -> +01:00 on 2026-10-25. The repeated hour, 02:30, gets +02:00:
+  the earlier of its two instants, which can only hold the cursor back further.
+
+Gate: `verify_ivm_sqlserver_sources` §1.3 now also checks that the instant the cursor was held back to (from the
+note) equals the open transaction's row stamp (`vf`, UTC) to within 50 ms. On a non-UTC server a conversion error
+shows there as whole hours; on the UTC rig the conversion is invisible.
+
+The whole suite (301) passes on both the UTC rig and the Zurich container. The Zurich run uses that container's own
+TestDB, with snapshot isolation, CDC and SQL Server Agent. Mutants on the Zurich container: no conversion (local time read as UTC) and the conversion reversed both put the open transaction an hour late. The cursor is then not held back (the note check fails), and its row would be lost. An hour too early holds the cursor back too far, and only the new 50 ms check sees it. Control: the old current-offset shift passes there (the offset did not change).
+
+Not gated: the daylight-saving change itself (the clock of a container cannot be moved). The new form rests on the
+measured `AT TIME ZONE` values above. Before SQL Server 2022, a transaction open across the autumn change is still
+read an hour late.

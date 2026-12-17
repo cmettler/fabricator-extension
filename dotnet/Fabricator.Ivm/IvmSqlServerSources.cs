@@ -426,8 +426,14 @@ internal sealed class IvmPins
     /// and commits after it adds versions behind any cursor past that instant. MEASURED 2026-12-16: a transaction that
     /// waited 4 s after <c>BEGIN TRAN</c> before writing stamped its row with the BEGIN time, and
     /// <c>sys.dm_tran_active_transactions</c> listed it with that begin time before its first write, so the bound
-    /// holds it back. <c>transaction_begin_time</c> is server-local; it is shifted to UTC by the server's offset.
-    /// Needs <c>VIEW SERVER PERFORMANCE STATE</c>.
+    /// holds it back. <c>transaction_begin_time</c> is server-local. Each one is converted to UTC with the server's
+    /// time zone as it was at that local time (<c>AT TIME ZONE CURRENT_TIMEZONE_ID()</c>, SQL Server 2022+, Azure SQL):
+    /// shifting by the CURRENT offset, as before 2026-12-17, puts a transaction open across the autumn daylight-saving
+    /// change an hour later than it began, past the cursor it should hold back, and its rows are lost. The repeated hour
+    /// of that change is read with the summer offset, i.e. as the earlier of its two instants (MEASURED on a
+    /// Europe/Zurich server: <c>2026-10-25 02:30</c> gives <c>+02:00</c>), which can only hold the cursor back further.
+    /// Before SQL Server 2022 there is no time zone name to ask for, so the current offset is used (exact while the
+    /// offset has not changed since the transaction began). Needs <c>VIEW SERVER PERFORMANCE STATE</c>.
     /// </remarks>
     public (string Bound, string? Note) TemporalBound(string catalog)
     {
@@ -439,11 +445,15 @@ internal sealed class IvmPins
         string?[]? row;
         try
         {
+            var oldest = HasTimeZoneId(catalog)
+                ? "MIN(CAST(CAST(at.transaction_begin_time AS datetime2(7)) AT TIME ZONE CURRENT_TIMEZONE_ID() "
+                  + "AT TIME ZONE 'UTC' AS datetime2(7)))"
+                : "DATEADD(minute, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), CAST(MIN(at.transaction_begin_time) AS datetime2(7)))";
             row = HostSql.FirstRowStrings(Tsql.QueryText(catalog,
                 "SELECT CONVERT(varchar(27), DATEADD(second, -1, CASE WHEN o.oldest < n.now THEN o.oldest ELSE n.now END), 121) AS bound, "
                 + "CONVERT(varchar(27), o.oldest, 121) AS oldest, CASE WHEN o.oldest < n.now THEN 1 ELSE 0 END AS held "
                 + "FROM (SELECT SYSUTCDATETIME() AS now) n CROSS JOIN ("
-                + "SELECT DATEADD(minute, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), CAST(MIN(at.transaction_begin_time) AS datetime2(7))) AS oldest "
+                + $"SELECT {oldest} AS oldest "
                 + "FROM sys.dm_tran_active_transactions at "
                 + "JOIN sys.dm_tran_session_transactions st ON st.transaction_id = at.transaction_id "
                 + "WHERE st.is_user_transaction = 1 AND st.session_id <> @@SPID) o"));
@@ -460,6 +470,13 @@ internal sealed class IvmPins
         _temporal[catalog] = result;
         return result;
     }
+
+    /// <summary>Whether the catalog's server has <c>CURRENT_TIMEZONE_ID()</c>: SQL Server 2022 (16.x) and later, Azure
+    /// SQL Database (engine edition 5, always UTC) and Managed Instance (8).</summary>
+    private static bool HasTimeZoneId(string catalog) =>
+        HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+            "SELECT CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 16 "
+            + "OR CAST(SERVERPROPERTY('EngineEdition') AS int) IN (5, 8) THEN 1 ELSE 0 END AS z"))?[0] == "1";
 
     /// <summary>The CDC watermark of the catalog's database (<c>cdc.max_position()</c>), hex; NULL when nothing has
     /// been captured yet.</summary>

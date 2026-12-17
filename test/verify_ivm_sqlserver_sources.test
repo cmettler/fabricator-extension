@@ -216,6 +216,10 @@ FROM d WHERE _ivm_op IN ('C', 'R');
 ----
 true
 
+statement ok
+SET VARIABLE held_since = (SELECT regexp_extract(json_extract_string(_ivm_cursor, '$.sources.orders.note'), 'since (.*)$', 1)::TIMESTAMP
+  FROM d WHERE _ivm_op IN ('C', 'R'));
+
 query I
 SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D');
 ----
@@ -253,6 +257,15 @@ query TTIT
 SELECT segment, region, n, total FROM d WHERE _ivm_op = 'U';
 ----
 corp	us	1	3.00
+
+# the instant the cursor was held back to is the transaction's begin as SQL Server stamped its row (UTC), to within
+# the datetime rounding of transaction_begin_time: on a server that does not run in UTC (docs/ivm/09 §11.8) a
+# conversion error shows here as whole hours
+query T
+SELECT abs(date_diff('millisecond', getvariable('held_since'),
+  (SELECT vf::TIMESTAMP FROM fabricator_query('db', 'SELECT vf FROM dbo.ivs_orders WHERE id = 14')))) < 50;
+----
+true
 
 statement ok
 BEGIN;
