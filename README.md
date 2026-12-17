@@ -1698,13 +1698,15 @@ The freeze lasts milliseconds, not the length of the read.
 > **⚠ It needs `ALLOW_SNAPSHOT_ISOLATION ON` for the database.** Without it the read refuses and names the
 > `ALTER DATABASE` to run. `READ_COMMITTED_SNAPSHOT` is *not* required.
 
-**Exactly-once, or at-least-once, and you can tell which.** The capture job is asynchronous, so a
-transaction that committed just before the lock may not be captured yet — its rows would be in the baseline
-*and* above the handoff, i.e. delivered twice. Closing that gap needs `sys.sp_cdc_scan` to run inside the
-lock window, and **the capture job holds the log-scan session continuously while it is running**, so on a
-database with a running capture job that call is refused and the read is at-least-once. It says so at
-`WARNING` level (visible in `duckdb_logs`), it never loses a row, and it is the guarantee the usual tools for
-this handoff give unconditionally. Stop the capture job (`sys.sp_cdc_stop_job`) if the duplicates matter.
+**Exactly-once, also while the capture job runs.** The capture job is asynchronous, so a transaction that
+committed just before the lock may not be captured yet. The handoff therefore is the position the capture is
+forced to inside the lock window (`sys.sp_cdc_scan`) or, when the running capture job holds the log scan and
+refuses that call, the **end of the transaction log read under the lock**: every committed change of the table
+lies at or below it, every later one above it, so nothing is delivered twice and nothing is lost. Until the
+capture job has passed that position a read from it is simply empty. Reading the log end needs
+`VIEW DATABASE STATE` (`sys.dm_db_log_stats`, SQL Server 2016 SP2 or later); without it the handoff stays at the
+lagging capture watermark and the read is at-least-once, which it says at `WARNING` level (visible in
+`duckdb_logs`). (Until 0.2.21 a running capture job always meant at-least-once.)
 
 **What it refuses, and why:**
 

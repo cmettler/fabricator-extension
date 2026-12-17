@@ -57,6 +57,10 @@ public sealed partial class SqlServerCatalog
     /// attempt is still worth making because it COSTS 2 ms and it SUCCEEDS wherever the job is not running
     /// continuously, which includes Azure SQL Database (no SQL Agent at all) and any database whose job an
     /// operator has stopped.</para>
+    /// <para><b>⚠⚠ SUPERSEDED 2026-12-17: when the scan cannot run, the handoff now moves to the LOG END read under
+    /// the same lock (<see cref="CdcLogEndOn"/>), which is exact without the scan. At-least-once remains only where
+    /// the log end is unreadable (no VIEW DATABASE STATE, or a server before SQL Server 2016 SP2). The paragraph below
+    /// is the record of how it was before.</b></para>
     /// <para><b>⇒ AND THE GUARANTEE IS STATED HONESTLY: exactly-once when the scan runs, at-least-once
     /// otherwise</b> — never loss, in either case. The failure direction is a DUPLICATE for the transactions
     /// inside the capture lag: their rows are in the snapshot and their change rows are above the handoff, so
@@ -113,6 +117,7 @@ public sealed partial class SqlServerCatalog
 
             // Step 2: best-effort. See the remarks — one attempt, and its failure is expected.
             bool scanned;
+            byte[]? logEnd = null;
             try
             {
                 CdcExecuteOn(a, txA, "EXEC sys.sp_cdc_scan");
@@ -121,13 +126,21 @@ public sealed partial class SqlServerCatalog
             catch (SqlException ex)
             {
                 scanned = false;
-                Log.LogWarning(
-                    "cdc changes {Source}: could not force the capture job forward before the snapshot "
-                    + "({Number}: {Message}) - this read is AT-LEAST-ONCE rather than exactly-once, so a "
-                    + "transaction that committed within the capture lag may be delivered both in the "
-                    + "snapshot and again in the change stream. Nothing is lost. Stop the capture job "
-                    + "(sys.sp_cdc_stop_job) if the duplicates matter.",
-                    plan.SourceName, ex.Number, ex.Message.Split('\n')[0]);
+                // Step 2b (2026-12-17): the handoff at the LOG END instead of the lagging watermark. See
+                // CdcLogEndOn: under the lock every committed change of this table lies at or below it, every later
+                // one above it, so the handoff is exact although the capture job runs.
+                logEnd = CdcLogEndOn(a, txA, plan.SourceName);
+                if (logEnd is null)
+                {
+                    Log.LogWarning(
+                        "cdc changes {Source}: could not force the capture job forward before the snapshot "
+                        + "({Number}: {Message}), and the log end is not readable (sys.dm_db_log_stats needs VIEW "
+                        + "DATABASE STATE) - this read is AT-LEAST-ONCE rather than exactly-once, so a "
+                        + "transaction that committed within the capture lag may be delivered both in the "
+                        + "snapshot and again in the change stream. Nothing is lost. Stop the capture job "
+                        + "(sys.sp_cdc_stop_job) or grant VIEW DATABASE STATE if the duplicates matter.",
+                        plan.SourceName, ex.Number, ex.Message.Split('\n')[0]);
+                }
             }
 
             // Step 3: the handoff position, read on A in an ordinary transaction — which is what dissolves
@@ -165,7 +178,7 @@ public sealed partial class SqlServerCatalog
             // it loses data. Here the question is which POSITION TO HAND BACK as a cursor, where being too
             // HIGH is bounded by the snapshot (at-least-once, never loss) — and the two values are in fact
             // the same one, MEASURED: sp_cdc_cleanup_change_table moves start_lsn and the floor together.
-            byte[]? p0 = CdcScalarOn(a, txA, "SELECT sys.fn_cdc_get_max_lsn()") as byte[];
+            byte[]? p0 = logEnd ?? CdcScalarOn(a, txA, "SELECT sys.fn_cdc_get_max_lsn()") as byte[];
             if (p0 is not null && plan.CaptureInstance is { } resolvedInstance)
             {
                 using var floorCommand = a.CreateCommand();
@@ -214,8 +227,9 @@ public sealed partial class SqlServerCatalog
             a = null;
 
             byte[] handoff = CdcChangesPlan.HandoffPosition(p0);
-            Log.LogDebug("cdc changes {Source}: snapshot pinned, handoff {Handoff}, capture forced={Scanned}",
-                         plan.SourceName, CdcChangesPlan.Hex(p0), scanned);
+            Log.LogDebug("cdc changes {Source}: snapshot pinned, handoff {Handoff}, capture forced={Scanned}, "
+                         + "at the log end={LogEnd}", plan.SourceName, CdcChangesPlan.Hex(p0), scanned,
+                         logEnd is not null);
 
             // Step 6: the read itself, on B, in the pinned transaction.
             //
@@ -330,6 +344,45 @@ public sealed partial class SqlServerCatalog
         command.CommandTimeout = ResolveCommandTimeout();
         command.Transaction = transaction;
         command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// The end of the database's transaction log as a CDC LSN, read on <paramref name="a"/> while it holds the table
+    /// lock; null when it cannot be read.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why it is an exact handoff while the capture job runs</b> (2026-12-17). The lock is granted only when no
+    /// writer holds a lock on the table, so every change of the table has committed, and its commit record — the
+    /// <c>__$start_lsn</c> CDC reports — lies at or below the log end read now. A write after the release commits
+    /// later in the log, above it. So the snapshot pinned in this window holds exactly the changes at or below the log
+    /// end and the stream from it exactly those above, whatever the capture job has scanned so far. The capture
+    /// WATERMARK (<c>fn_cdc_get_max_lsn</c>) is no substitute: it lags by up to a polling interval, which is what made
+    /// this handoff at-least-once.</para>
+    /// <para><b>No wait for the watermark.</b> MEASURED on the rig: the watermark never reaches the log end — it is the
+    /// commit LSN of the last captured transaction, and the log grows past it (the capture job's own writes); on an
+    /// idle database it does not move at all. Nothing needs it to: until the capture passes the handoff, a read from it
+    /// is an empty window (an inverted window is empty, <c>CdcResolveWindow</c>), and CDC is complete up to its
+    /// watermark, so no change above the handoff is missed when it arrives.</para>
+    /// <para><c>log_end_lsn</c> is <c>VLF:block:slot</c> in hex (measured: <c>0000002D:00000728:0001</c>), the three
+    /// parts of a 10-byte CDC LSN. <c>sys.dm_db_log_stats</c> needs VIEW DATABASE STATE (VIEW DATABASE PERFORMANCE STATE
+    /// on SQL Server 2022) and SQL Server 2016 SP2 or later; without either the handoff stays at the watermark,
+    /// at-least-once as before. A failed statement here does not end the transaction (a permission error aborts the
+    /// statement only), and the lock stays held.</para>
+    /// </remarks>
+    private byte[]? CdcLogEndOn(SqlConnection a, SqlTransaction txA, string source)
+    {
+        try
+        {
+            var value = CdcScalarOn(a, txA,
+                "SELECT CONVERT(binary(10), '0x' + REPLACE(log_end_lsn, ':', ''), 1) FROM sys.dm_db_log_stats(DB_ID())");
+            return value is byte[] { Length: CdcChangesPlan.LsnBytes } lsn && !CdcChangesPlan.IsZeroLsn(lsn) ? lsn : null;
+        }
+        catch (SqlException ex)
+        {
+            Log.LogDebug("cdc changes {Source}: log end not readable ({Number}: {Message})",
+                         source, ex.Number, ex.Message.Split('\n')[0]);
+            return null;
+        }
     }
 
     private object? CdcScalarOn(SqlConnection connection, SqlTransaction transaction, string sql)

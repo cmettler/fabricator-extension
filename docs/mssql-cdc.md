@@ -3977,6 +3977,43 @@ Two properties follow, and both are worth stating because neither is a guess:
   does the cursor — which is the same reason §20 records that an EMPTY table snapshots to no rows and
   therefore to no handoff.
 
+## 30. The snapshot handoff at the LOG END — exactly-once while the capture job runs (2026-12-17)
+
+**What changed.** When `sys.sp_cdc_scan` cannot run inside the lock window (the capture job holds the database's log
+scan whenever it runs continuously, 22903, §20 / slice 8), the handoff used to be the capture WATERMARK, which lags by
+up to a polling interval: a transaction committed inside that lag came in the snapshot AND again after the handoff.
+Now the snapshot leg reads the **end of the transaction log** under the same lock (`sys.dm_db_log_stats(DB_ID())
+.log_end_lsn`, `SqlServerCatalog.CdcLogEndOn`) and hands over there.
+
+**Why it is exact.** The shared table lock is granted only when no writer holds a lock on the table, so every change of
+the table has committed and its commit record — CDC's `__$start_lsn` — lies at or below the log end read now; a write
+after the release commits later in the log, above it. The snapshot pinned in that window therefore holds exactly the
+changes at or below the handoff, and the stream from it exactly those above, whatever the capture job has scanned.
+
+**No wait for the watermark — MEASURED that there is none to wait for.** The watermark (`fn_cdc_get_max_lsn`) is the
+commit LSN of the last captured transaction: on the rig it stayed behind the log end for 25 s after a change (the log
+grows past the last commit, among others through the capture job's own writes) and did not move at all on an idle
+database. Nothing needs it to reach the handoff: an inverted window is empty (`CdcResolveWindow`), and CDC is complete
+up to its watermark, so a change above the handoff is delivered once the capture passes it. A consumer must only not
+move its cursor below the handoff (the IVM CDC source keeps its cursor when the pinned watermark is not above it).
+
+**Format.** `log_end_lsn` is `VLF:block:slot` in hex (`0000002D:00000728:0001`), the three parts of a 10-byte CDC LSN:
+`CONVERT(binary(10), '0x' + REPLACE(log_end_lsn, ':', ''), 1)`. It needs `VIEW DATABASE STATE` (VIEW DATABASE
+PERFORMANCE STATE on SQL Server 2022) and SQL Server 2016 SP2 or later; without either the handoff stays at the
+watermark, at-least-once with the WARNING as before. A permission error there aborts the statement only, and the lock
+stays held.
+
+**MEASURED on the rig** (a database with the capture job running, polling interval 5 s):
+
+| case | watermark handoff (0.2.21) | log-end handoff |
+|---|---|---|
+| insert 2 rows, snapshot at once, resume after capture | 2 delivered again, 3/3 | 0, 3/3; handoff above the watermark |
+| a writer inserting / updating / deleting every 20 ms, snapshot mid-write (66–76 rows), replay snapshot + changes vs the final table | all 71 snapshot rows delivered again | 0 duplicates, equal to the final table, 4/4 |
+
+**Gate:** `verify_mssql_cdc` §29b2 (a table inserted and snapshotted inside the capture lag; resuming after capture
+delivers none of those rows, then the update that came after), fails on 0.2.21 at that check; §29b now pins an LSN at
+or above the watermark instead of equality with it.
+
 ## Appendix — records moved verbatim from CLAUDE.md (2026-09-18)
 
 CLAUDE.md carried these as-built records inline until it grew to 10,776 lines — a file loaded into every

@@ -1500,18 +1500,22 @@ SELECT count(*), count(*) FILTER (_capture_instance IS NULL), count(*) FILTER (_
 3	3	0
 
 # ═══ §29b  The 0xFF padding, and the duplicate it prevents ════════════════════════════════════════════
-# ⚠⚠ The handoff LSN is the capture WATERMARK, so every change AT it is already in the snapshot. Our cursor
-# predicate is `lsn > cur OR (lsn = cur AND (seq > cur_seq OR (seq = cur_seq AND op > cur_op)))`, so the
-# 21-byte position has to make both tails unsatisfiable — padding the LSN with 0xFF rather than with zeros.
+# ⚠⚠ Every change AT the handoff LSN is already in the snapshot. Our cursor predicate is
+# `lsn > cur OR (lsn = cur AND (seq > cur_seq OR (seq = cur_seq AND op > cur_op)))`, so the 21-byte position has to
+# make both tails unsatisfiable — padding the LSN with 0xFF rather than with zeros. (The LSN is the capture WATERMARK
+# when the capture scan could be forced; while the capture job runs — as here — it is the LOG END read under the
+# lock since 2026-12-17, at or above the watermark: §29b2.)
 
 statement ok
 SET VARIABLE cdc_snap_h2 = (SELECT DISTINCT _position FROM c1.cdc.changes('dbo.cdc_snap', include := 'snapshot'));
 
-# It really is the watermark with eleven 0xFF bytes after it, not some other value that happens to work.
-query I
-SELECT getvariable('cdc_snap_h2') = (c1.cdc.max_position() || '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF'::BLOB);
+# It really is an LSN at or above the watermark with eleven 0xFF bytes after it, not some other value that happens
+# to work.
+query II
+SELECT getvariable('cdc_snap_h2')[11:21] = '\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF'::BLOB,
+       getvariable('cdc_snap_h2')[1:10] >= c1.cdc.max_position();
 ----
-true
+true	true
 
 # Nothing at or below it is delivered again.
 query I
@@ -1530,6 +1534,69 @@ query TI
 SELECT _change_type, id FROM c1.cdc.changes('dbo.cdc_snap', starting_position := getvariable('cdc_snap_z'));
 ----
 delete	2
+
+# ═══ §29b2  Exactly-once while the capture job runs (2026-12-17) ═══════════════════════════════════════
+# The capture job holds the database's log scan while it runs (sp_cdc_scan answers 22903), so the handoff used to
+# be the lagging WATERMARK: a transaction committed within the capture lag came in the snapshot AND again after the
+# handoff (MEASURED: every snapshot row of a busy table delivered twice). It is now the LOG END read under the lock:
+# at or below it every committed change of the table, above it every later one. Inserted and snapshotted at once,
+# inside the lag: the snapshot carries the rows, and once captured they do not come again after the handoff.
+
+statement ok
+SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_lag'') IS NOT NULL DROP TABLE dbo.cdc_lag; CREATE TABLE dbo.cdc_lag(id INT NOT NULL PRIMARY KEY, v INT NULL);');
+
+statement ok
+SELECT target, changed FROM c1.cdc.enable('dbo.cdc_lag', capture_instance := 'lag_v1');
+
+statement ok
+SELECT fabricator_exec('c1', 'DECLARE @i int = 0; WHILE @i < 60 AND sys.fn_cdc_get_min_lsn(''lag_v1'') IS NULL BEGIN WAITFOR DELAY ''00:00:01''; SET @i = @i + 1; END');
+
+statement ok
+SELECT fabricator_exec('c1', 'INSERT INTO dbo.cdc_lag VALUES (1, 1), (2, 2);');
+
+statement ok
+CREATE TEMP TABLE cdc_lag_snap AS SELECT * FROM c1.cdc.changes('dbo.cdc_lag', include := 'snapshot');
+
+query I
+SELECT count(*) FROM cdc_lag_snap WHERE id IN (1, 2);
+----
+2
+
+statement ok
+SET VARIABLE cdc_lag_h = (SELECT max(_position) FROM cdc_lag_snap);
+
+statement ok
+SELECT fabricator_exec('c1', 'DECLARE @i int = 0; WHILE @i < 60 AND NOT EXISTS (SELECT 1 FROM cdc.lag_v1_CT WHERE id = 2 AND __$start_lsn <= sys.fn_cdc_get_max_lsn()) BEGIN WAITFOR DELAY ''00:00:01''; SET @i = @i + 1; END');
+
+# the inserts were captured ...
+query I
+SELECT count(*) FROM c1.cdc.changes('dbo.cdc_lag') WHERE id IN (1, 2) AND _change_type = 'insert';
+----
+2
+
+# ... and are not delivered again after the handoff (on the watermark handoff: 2)
+query I
+SELECT count(*) FROM c1.cdc.changes('dbo.cdc_lag', starting_position := getvariable('cdc_lag_h')) WHERE id IN (1, 2);
+----
+0
+
+# a change after the snapshot is delivered
+statement ok
+SELECT fabricator_exec('c1', 'UPDATE dbo.cdc_lag SET v = 20 WHERE id = 2;');
+
+statement ok
+SELECT fabricator_exec('c1', 'DECLARE @i int = 0; WHILE @i < 60 AND NOT EXISTS (SELECT 1 FROM cdc.lag_v1_CT WHERE id = 2 AND v = 20 AND __$start_lsn <= sys.fn_cdc_get_max_lsn()) BEGIN WAITFOR DELAY ''00:00:01''; SET @i = @i + 1; END');
+
+query TII
+SELECT _change_type, id, v FROM c1.cdc.changes('dbo.cdc_lag', starting_position := getvariable('cdc_lag_h')) ORDER BY _position;
+----
+update_postimage	2	20
+
+statement ok
+SELECT target, changed FROM c1.cdc.disable('dbo.cdc_lag');
+
+statement ok
+SELECT fabricator_exec('c1', 'DROP TABLE dbo.cdc_lag;');
 
 # ═══ §29c  A snapshot IS the starting point, so a cursor beside it is refused ══════════════════════════
 # Neither reading is what anybody wants: a snapshot of the CURRENT table paired with an OLD cursor delivers
