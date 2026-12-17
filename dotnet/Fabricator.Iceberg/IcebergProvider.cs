@@ -344,9 +344,17 @@ internal sealed class IcebergCatalog : IProviderCatalog
     public IArrowArrayStream GetSchemas()
     {
         var names = new StringArray.Builder();
+        bool functions = false;
         foreach (var ns in AllNamespaces())
         {
-            names.Append(string.Join(".", ns.Levels));
+            var name = string.Join(".", ns.Levels);
+            functions |= name == IcebergFunctions.SchemaName;
+            names.Append(name);
+        }
+        if (!functions)
+        {
+            // the synthetic function schema: cat.iceberg.changes(...) and friends (IcebergFunctions)
+            names.Append(IcebergFunctions.SchemaName);
         }
         var array = names.Build();
         var schema = new ArrowSchema(new[] { new Field("schema_name", StringType.Default, false) }, null);
@@ -390,7 +398,69 @@ internal sealed class IcebergCatalog : IProviderCatalog
         return binding.Scan(specJson, filterValues);
     }
 
-    public IEnumerable<FunctionDeclaration> GetFunctions() => Array.Empty<FunctionDeclaration>();
+    // The `iceberg` function namespace (IcebergFunctions): table functions over a table's metadata, built per catalog
+    // because they read through it.
+    private CatalogFunctionSet Functions => _functions ??= new CatalogFunctionSet(tables: new ICatalogTableFunction[]
+    {
+        new IcebergSnapshotsFunction(this), new IcebergMetadataFunction(this), new IcebergChangesFunction(this),
+        new IcebergRewriteDataFilesFunction(this),
+    });
+    private CatalogFunctionSet? _functions;
+
+    public IEnumerable<FunctionDeclaration> GetFunctions() =>
+        Functions.Declarations(() => new[] { new SchemaPath(IcebergFunctions.SchemaName) });
+
+    public ArrowSchema GetFunctionParamSchema(SchemaPath s, string f) => Functions.ParamSchema(s, f) ?? throw NoFunction(s, f);
+    public ArrowSchema GetFunctionReturnSchema(SchemaPath s, string f) => Functions.ReturnSchema(s, f) ?? throw NoFunction(s, f);
+    public ArrowSchema GetFunctionOutputSchema(SchemaPath s, string f, RecordBatch? a = null) =>
+        Functions.OutputSchema(s, f, a) ?? throw NoFunction(s, f);
+    public ITableFunctionSession TableFnBind(SchemaPath s, string f, RecordBatch? a) =>
+        Functions.TableFnBind(s, f, a) ?? throw NoFunction(s, f);
+
+    private static NotSupportedException NoFunction(SchemaPath schema, string func) =>
+        new($"ewiceberg: no catalog function {schema}.\"{func}\".");
+
+    /// <summary><c>iceberg.rewrite_data_files</c>: engineered-wood's <see cref="RewriteDataFiles"/> (Java's bin-pack
+    /// strategy and defaults, or every file with <paramref name="rewriteAll"/>), committed to main. Rows keep their
+    /// row lineage, and the new files the planned snapshot's data sequence number.</summary>
+    internal IArrowArrayStream RewriteDataFiles(string qualified, bool rewriteAll)
+    {
+        if (ExplicitTxn(AmbientTransaction.Current) is not null)
+        {
+            throw new NotSupportedException(
+                "iceberg.rewrite_data_files inside an explicit transaction is not supported: it commits to the table's "
+                + "main branch itself, which a ROLLBACK could not undo. Run it outside the transaction.");
+        }
+        var table = LoadForFunction(qualified, "iceberg.rewrite_data_files");
+        var rewrite = new EngineeredWood.Iceberg.Data.RewriteDataFiles(ResolverFor(table));
+        if (rewriteAll)
+        {
+            rewrite = rewrite.RewriteAll();
+        }
+        var result = rewrite.ExecuteAsync(_catalog, table.Identifier).GetAwaiter().GetResult();
+        Log.LogDebug("iceberg {Table}: rewrite_data_files rewrote {Rewritten} file(s) into {Added}, snapshot(s) {Snapshots}",
+                     qualified, result.RewrittenDataFilesCount, result.AddedDataFilesCount, string.Join(",", result.SnapshotIds));
+        return IcebergFunctions.RewriteRow(result);
+    }
+
+    /// <summary>Loads the table an <c>iceberg.*</c> function names as <c>namespace.table</c> (the last dot splits).</summary>
+    internal EngineeredWood.Iceberg.Table LoadForFunction(string qualified, string what)
+    {
+        int dot = qualified.LastIndexOf('.');
+        if (dot <= 0 || dot == qualified.Length - 1)
+        {
+            throw new ArgumentException($"{what}: name the table as 'namespace.table', not '{qualified}'.");
+        }
+        var id = new TableIdentifier(ToNamespace(qualified[..dot]), qualified[(dot + 1)..]);
+        try
+        {
+            return _catalog.LoadTableAsync(id).GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is NoSuchTableException or NoSuchNamespaceException)
+        {
+            throw new ArgumentException($"{what}: no table {qualified}.", e);
+        }
+    }
     public IEnumerable<CatalogMacroDefinition> GetMacros() => Array.Empty<CatalogMacroDefinition>();
     public IEnumerable<ViewDefinition> GetViews() => Array.Empty<ViewDefinition>();
 

@@ -1,0 +1,573 @@
+# name: test/verify_ewiceberg_changes.test
+# description: EXPERIMENT (docs/iceberg-provider.md §0n): `cat.iceberg.changes(table, start_snapshot_id := s1
+#              [, end_snapshot_id := s2])` on `ewiceberg`, the change between two snapshots of a format-3 table read
+#              through row lineage (_row_id, _last_updated_sequence_number) as insert/delete rows, with
+#              `iceberg.snapshots` and `iceberg.metadata` beside it. Copy-on-write and merge-on-read (deletion
+#              vectors), writes by ewiceberg (engineered-wood) and by DuckDB's own iceberg extension, a schema change,
+#              and the refusals. After every snapshot the feed is checked row for row, and as a Z-set against the table
+#              read AT (VERSION => ...) by DuckDB's iceberg extension. Needs what verify_ewiceberg.test needs (the
+#              iceberg rig, an -IncludeIceberg payload, network for DuckDB's extensions, FABRICATOR_EWICEBERG=1).
+#              Re-runnable: tables are dropped first.
+# group: [fabricator]
+
+require fabricator
+
+require parquet
+
+require httpfs
+
+require icu
+
+require json
+
+require-env FABRICATOR_EWICEBERG
+
+statement ok
+INSTALL avro FROM core;
+
+statement ok
+INSTALL iceberg FROM core;
+
+statement ok
+LOAD iceberg;
+
+statement ok
+CREATE SECRET ice9100 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123', REGION 'us-east-1', ENDPOINT 'localhost:9100', URL_STYLE 'path', USE_SSL false, SCOPE 's3://warehouse');
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.ewchg;
+
+statement ok
+ATTACH 'warehouse' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'http://localhost:8181');
+
+# ---------------------------------------------------------------------------------------------------------
+# 0. The function namespace: three functions in a synthetic `iceberg` schema
+# ---------------------------------------------------------------------------------------------------------
+query T
+SELECT list_sort(list(function_name)) FROM duckdb_functions() WHERE database_name = 'ew' AND schema_name = 'iceberg';
+----
+[changes, metadata, rewrite_data_files, snapshots]
+
+statement ok
+DROP TABLE IF EXISTS ew.ewchg.t_cow;
+
+statement ok
+DROP TABLE IF EXISTS ew.ewchg.t_mor;
+
+statement ok
+CREATE TABLE ew.ewchg.t_cow WITH (format_version = '3', identifier_fields = 'id') AS SELECT range::INTEGER AS id, 'v' || range AS s FROM range(20);
+
+statement ok
+CREATE TABLE ew.ewchg.t_mor WITH (format_version = '3', identifier_fields = 'id', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read', "write.merge.mode" = 'merge-on-read') AS SELECT range::INTEGER AS id, 'v' || range AS s FROM range(20);
+
+query IT
+SELECT format_version, current_snapshot_id IS NOT NULL FROM ew.iceberg.metadata('ewchg.t_mor');
+----
+3	true
+
+# ---------------------------------------------------------------------------------------------------------
+# 1. The same statements on a copy-on-write and a merge-on-read table give the same feed
+# ---------------------------------------------------------------------------------------------------------
+foreach mode cow mor
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+statement ok
+SET VARIABLE s0 = getvariable('q');
+
+# no change between a snapshot and itself
+query I
+SELECT count(*) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('q'), end_snapshot_id := getvariable('q'));
+----
+0
+
+# 1.1 an INSERT (a second data file): its rows
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+INSERT INTO ew.ewchg.t_{mode} SELECT range::INTEGER, 'v' || range FROM range(20, 30);
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TI
+SELECT _change_type, count(*) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) GROUP BY ALL ORDER BY ALL
+----
+insert	10
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.2 an UPDATE of one row: the old version and the new one, nothing else of the rewritten file
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+UPDATE ew.ewchg.t_{mode} SET s = 'u3' WHERE id = 3;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	3	v3
+insert	3	u3
+
+# an update keeps the row's _row_id
+query I
+SELECT count(DISTINCT _row_id) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))
+----
+1
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.3 a DELETE of two rows of a file
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+DELETE FROM ew.ewchg.t_{mode} WHERE id IN (5, 6);
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	5	v5
+delete	6	v6
+
+# merge-on-read really wrote a deletion vector (a delete snapshot), copy-on-write rewrote the file
+query T
+SELECT operation = CASE '{mode}' WHEN 'mor' THEN 'delete' ELSE 'overwrite' END FROM ew.iceberg.snapshots('ewchg.t_{mode}') WHERE snapshot_id = getvariable('q');
+----
+true
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.4 a second DELETE in the same file: only its own row (merge-on-read: the deletion vectors are diffed)
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+DELETE FROM ew.ewchg.t_{mode} WHERE id = 7;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	7	v7
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.5 a DELETE in the second file
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+DELETE FROM ew.ewchg.t_{mode} WHERE id = 25;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	25	v25
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.6 an UPDATE to the same value: row lineage records it as changed (a delete and an insert that cancel)
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+UPDATE ew.ewchg.t_{mode} SET s = s WHERE id = 8;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	8	v8
+insert	8	v8
+
+# an update keeps the row's _row_id
+query I
+SELECT count(DISTINCT _row_id) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))
+----
+1
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.7 a MERGE (one snapshot): an update and an insert
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+MERGE INTO ew.ewchg.t_{mode} t USING (VALUES (9, 'm9'), (40, 'm40')) src(id, s) ON t.id = src.id WHEN MATCHED THEN UPDATE SET s = src.s WHEN NOT MATCHED THEN INSERT VALUES (src.id, src.s);
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	9	v9
+insert	9	m9
+insert	40	m40
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.8 DuckDB's iceberg extension as the writer: an INSERT
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+INSERT INTO ice.ewchg.t_{mode} VALUES (60, 'd60');
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+insert	60	d60
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.9 DuckDB's iceberg extension: a DELETE (its deletion vector)
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+DELETE FROM ice.ewchg.t_{mode} WHERE id = 10;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	10	v10
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.10 DuckDB's iceberg extension: an UPDATE
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+UPDATE ice.ewchg.t_{mode} SET s = 'd11' WHERE id = 11;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	11	v11
+insert	11	d11
+
+# an update keeps the row's _row_id
+query I
+SELECT count(DISTINCT _row_id) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))
+----
+1
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.11 a row inserted after s0 deleted again
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+DELETE FROM ew.ewchg.t_{mode} WHERE id = 60;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TIT
+SELECT _change_type, id, s FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	60	d60
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.12 a compaction: every data file rewritten, the rows carried over with their lineage, the new files with the
+# planned snapshot's data sequence number (so they are told apart from the old ones by path, not by sequence)
+statement ok
+SET VARIABLE p = getvariable('q');
+
+query II
+SELECT (rewritten_data_files_count > 0)::INTEGER, (added_data_files_count > 0)::INTEGER FROM ew.iceberg.rewrite_data_files('ewchg.t_{mode}', rewrite_all := true);
+----
+1	1
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query T
+SELECT operation FROM ew.iceberg.snapshots('ewchg.t_{mode}') WHERE snapshot_id = getvariable('q');
+----
+replace
+
+query I
+SELECT count(*) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))
+----
+0
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# 1.13 the whole window since s0: rows born and gone inside it (25, 60) do not appear
+query TI
+SELECT _change_type, count(*) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('s0'), end_snapshot_id := getvariable('q')) GROUP BY ALL ORDER BY ALL
+----
+delete	8
+insert	14
+
+query I
+SELECT count(*) FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('s0'), end_snapshot_id := getvariable('q')) WHERE id IN (25, 60)
+----
+0
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('s0'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('s0'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# the check is not vacuous: leaving the deletes out of the same window breaks it
+query I
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('s0'), end_snapshot_id := getvariable('q'))),
+z AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('s0')) UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q')))
+----
+8
+
+# 1.14 a schema change adds no snapshot
+statement ok
+ALTER TABLE ew.ewchg.t_{mode} ADD COLUMN n INTEGER DEFAULT 7;
+
+query T
+SELECT (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}')) = getvariable('q');
+----
+true
+
+# 1.15 an UPDATE after it: the old version reads the new column as its initial default
+statement ok
+SET VARIABLE p = getvariable('q');
+
+statement ok
+UPDATE ew.ewchg.t_{mode} SET n = 70 WHERE id = 0;
+
+statement ok
+SET VARIABLE q = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_{mode}'));
+
+query TITI
+SELECT _change_type, id, s, n FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q')) ORDER BY ALL
+----
+delete	0	v0	7
+insert	0	v0	70
+
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('p'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('p'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+# the window since s0 crosses the schema change
+# the Z-set check: the rows at the start, less the deletes, plus the inserts, are the rows at the end (read by
+# DuckDB's iceberg extension), and every delete is a row of the start
+query III
+WITH c AS (SELECT id, s, _change_type FROM ew.iceberg.changes('ewchg.t_{mode}', start_snapshot_id := getvariable('s0'), end_snapshot_id := getvariable('q'))),
+b AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('s0'))),
+a AS (SELECT id, s FROM ice.ewchg.t_{mode} AT (VERSION => getvariable('q'))),
+z AS ((SELECT * FROM b EXCEPT ALL SELECT id, s FROM c WHERE _change_type = 'delete') UNION ALL SELECT id, s FROM c WHERE _change_type = 'insert')
+SELECT (SELECT count(*) FROM (SELECT * FROM z EXCEPT ALL SELECT * FROM a)), (SELECT count(*) FROM (SELECT * FROM a EXCEPT ALL SELECT * FROM z)), (SELECT count(*) FROM (SELECT id, s FROM c WHERE _change_type = 'delete' EXCEPT ALL SELECT * FROM b))
+----
+0	0	0
+
+endloop
+
+# ---------------------------------------------------------------------------------------------------------
+# 2. iceberg.snapshots: every snapshot on the current lineage, by sequence number
+# ---------------------------------------------------------------------------------------------------------
+query III
+SELECT count(*), count(*) FILTER (WHERE is_current_ancestor), bool_and(parent_id IS NOT NULL OR sequence_number = 1)::INTEGER FROM ew.iceberg.snapshots('ewchg.t_mor');
+----
+14	14	1
+
+query T
+SELECT arg_max(snapshot_id, sequence_number) = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_mor')) FROM ew.iceberg.snapshots('ewchg.t_mor');
+----
+true
+
+# ---------------------------------------------------------------------------------------------------------
+# 3. Refusals
+# ---------------------------------------------------------------------------------------------------------
+statement error
+SELECT * FROM ew.iceberg.changes('ewchg.t_mor');
+----
+start_snapshot_id := <snapshot id> is required
+
+statement error
+SELECT * FROM ew.iceberg.changes('ewchg.t_mor', start_snapshot_id := 12345);
+----
+has no snapshot 12345
+
+# the window backwards: the end does not descend from the start
+statement error
+SELECT * FROM ew.iceberg.changes('ewchg.t_mor', start_snapshot_id := getvariable('q'), end_snapshot_id := getvariable('s0'));
+----
+does not descend from snapshot
+
+statement error
+SELECT * FROM ew.iceberg.changes('t_mor', start_snapshot_id := 1);
+----
+name the table as 'namespace.table'
+
+statement error
+SELECT * FROM ew.iceberg.changes('ewchg.no_such_table', start_snapshot_id := 1);
+----
+no table ewchg.no_such_table
+
+statement ok
+DROP TABLE IF EXISTS ew.ewchg.t_v2;
+
+statement ok
+CREATE TABLE ew.ewchg.t_v2 WITH (format_version = '2') AS SELECT 1 AS id;
+
+statement ok
+SET VARIABLE v2 = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewchg.t_v2'));
+
+statement error
+SELECT * FROM ew.iceberg.changes('ewchg.t_v2', start_snapshot_id := getvariable('v2'));
+----
+is format version 2; its changes are read through row lineage

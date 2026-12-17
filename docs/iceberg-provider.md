@@ -786,6 +786,62 @@ still refused); `OnConverted` is logged (`Fabricator.Delta.UniForm`, Information
 - Not measured: OneLake with V3 (no converter runs there; OneLake's own conversion of V3 tables not checked), a replay
   beyond 100 pending commits (the one-snapshot fallback), the latency a conversion adds.
 
+## 0n. A change feed through row lineage: `iceberg.changes` (2026-12-17, EW `90b849fc`)
+
+For incremental view maintenance over Iceberg (fx-ivm `docs/ivm/10-iceberg-row-lineage-source.md`, the user's idea:
+require v3 and use `_row_id` / `_last_updated_sequence_number`). Iceberg has no change files; engineered-wood has no
+changelog scan, but everything one needs is public: `TableScan.UseSnapshot(..).PlanFilesAsync()` gives a snapshot's
+`FileScanTask`s (data file, data sequence number, `first_row_id`, the delete files that apply), and
+`IcebergTableReader.ReadAsync(task, schema)` reads one task with the row lineage columns, each snapshot's deletes
+applied.
+
+**Built** (branch `feat/ewiceberg-changes` in `fx-v2-pick`, local; `Fabricator.Iceberg/IcebergFunctions.cs`): a
+synthetic `iceberg` FUNCTION schema on every ewiceberg catalog (as the Delta provider's `delta` one), with
+- `cat.iceberg.changes('ns.table', start_snapshot_id := s1 [, end_snapshot_id := s2])`: the table's columns (at `s2`'s
+  schema), `_change_type` ('insert' / 'delete'), `_row_id`, `_last_updated_sequence_number`. `s1` exclusive, `s2`
+  inclusive (default: the current snapshot), as Spark's changelog options. `s2` must descend from `s1`.
+- `cat.iceberg.snapshots('ns.table')`: snapshot_id, parent_id, sequence_number, committed_at, operation,
+  is_current_ancestor.
+- `cat.iceberg.metadata('ns.table')`: table_uuid, format_version, location, current_snapshot_id,
+  last_sequence_number, current_schema_id.
+- `cat.iceberg.rewrite_data_files('ns.table' [, rewrite_all := true])`: engineered-wood's `RewriteDataFiles` (Java's
+  bin-pack defaults), committed when it executes, refused inside an explicit transaction. Built because the gate needs
+  a compaction (below).
+
+**How `changes` reads** (plan `s1` and `s2`, key the tasks by data file path):
+- **insert**: rows of the files live at `s2` and not at `s1` whose `_last_updated_sequence_number` > `s1`'s sequence
+  number. The other rows of those files were carried over unchanged (copy-on-write, compaction): only their `_row_id`
+  is kept.
+- **delete**: rows live at `s1` in the files removed since, and in the files live at both whose deletes changed, less
+  the carried-over ids and (second kind) the ids still live at `s2` in the same file. The reader applies each snapshot's
+  deletes, so deletion vectors, position and equality deletes are all covered by the same diff.
+- ⚠ **The new files are told by PATH, not by sequence number, which corrects doc 10 §3.** engineered-wood's rewrite
+  (like Java's with `use-starting-sequence-number`) commits its files with the PLANNED snapshot's data sequence number;
+  a filter "data sequence number > S(s1)" skips them, their carried-over ids never cancel the old copies, and a
+  compaction reads as every row deleted. Measured with the mutant below.
+- Refused: a table below format version 3; a row without lineage (a file written before an upgrade to v3); a
+  carried-over `_row_id` that was not live at `s1` (inconsistent lineage); an unknown `s1`/`s2`; `s2` not descending
+  from `s1`; a lineage that cannot be followed (an expired ancestor).
+- Not built: the `replace`-snapshot shortcut of doc 10 §3 (a window of compactions only could be skipped without
+  reading a file). Today a compaction is read in full and nets to nothing.
+
+**Measured** (iceberg rig, payload `build/scratch/icechg`): gate `test/verify_ewiceberg_changes.test` (347, gated
+`FABRICATOR_EWICEBERG`, in neither tier like the other ewiceberg suites). The same statements on a v3 copy-on-write and
+a v3 merge-on-read table (the latter writes deletion vectors: checked by the snapshot operation): INSERT, UPDATE of one
+row (exactly its old and new version, same `_row_id`), DELETE of two rows, a second DELETE in the same file (only its
+row), a DELETE in another file, an UPDATE to the same value (a delete and an insert of equal values: lineage records a
+change, the Z-set nets to nothing), a MERGE (one snapshot), INSERT / DELETE / UPDATE by DuckDB's own iceberg extension
+(it keeps `_row_id` through its UPDATE), a row born and deleted inside the window (absent from the whole-window feed),
+a compaction (empty feed), ADD COLUMN (no snapshot) and an UPDATE after it (the old version reads the new column as its
+initial default). After every snapshot: the exact feed, and the Z-set check against DuckDB's iceberg extension reading
+`AT (VERSION => ...)` (start, less deletes, plus inserts = end, both ways; every delete a row of the start), with a
+control that leaving the deletes out breaks it. Mutants, all caught: every row of a new file an insert (line 124), the
+still-live ids not subtracted (329), deletes never compared (329), new files by sequence number (422, the compaction).
+The `replace` shortcut and the inconsistent-lineage refusal are not gated (no writer here produces the second).
+
+Not measured: equality deletes (no writer in the rig produces them), a table upgraded from v2, an expired `s1`, the
+memory of a large compaction window (every carried-over id is held in a set), Fabric's OneLake catalog.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:
