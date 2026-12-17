@@ -14,6 +14,7 @@
 > | [06-dbspnet-submodule.md](06-dbspnet-submodule.md) | MEASURED follow-up (user: "include dbsp-net like engineered-wood, use .NET 10/11"): build + run of EW and dbsp-net in one process |
 > | [07-fabric-warehouse-delta-time-travel.md](07-fabric-warehouse-delta-time-travel.md) | MEASURED live on Fabric (user challenged my claim that warehouse changes can be time-travelled through the Delta provider): it was wrong in two of three parts |
 > | [08-dbspnet-spike.md](08-dbspnet-spike.md) | **BUILT + MEASURED (step 3, 2026-12-13):** dbsp-net (now a submodule of this branch) keeps a join + GROUP BY view over SQL Server, fed from CDC or from temporal tables (incl. a columnstore table, where CDC is refused), applied by MERGE with the cursor in the target; exact under concurrency, a 15 s open transaction and a crash between apply and snapshot |
+> | [10-iceberg-row-lineage-source.md](10-iceberg-row-lineage-source.md) | **design draft, nothing built (2026-12-17):** an Iceberg source for `ivm_delta` through v3 row lineage (the snapshot as the cursor, `_last_updated_sequence_number` for the new versions, `_row_id` to drop unchanged moves) |
 
 ## 1. The question
 
