@@ -23,5 +23,18 @@ GROUP BY cu.segment, o.region
   `state_cache`: the local cache of a remote state.
 - The committed run is kept with the target: Delta's application transaction for a Delta target of the fabricator
   provider, else a row of `<catalog>.<schema>.ivm_state`.
-- A model can read another ivm model when that one's target is a Delta table with change data feed.
-- `--full-refresh` starts from nothing; a Delta target keeps its table (its rows are replaced in one commit).
+- `table_options`: a dict that becomes the target's `CREATE TABLE ... WITH (...)`.
+- A SQL Server target gets `PRIMARY KEY (key)` (a key column cannot be NULL there).
+- A model can read another ivm model when that one's target delivers its own changes: a Delta table with change
+  data feed, or a SQL Server system-versioned table:
+
+  ```sql
+  {{ config(materialized='ivm', database='sql', schema='dbo', key='segment,region', state='...',
+            table_options={'system_versioning': true, 'history_table_type': 'clustered columnstore'}) }}
+  ```
+
+  A model reading a SQL Server system-versioned table reads what was committed more than a second before its run
+  (its cursor is sealed at min(now, oldest open transaction) - 1 s), so in one `dbt run` it can be one change behind
+  the model before it; the next run reads that change.
+- `--full-refresh` starts from nothing; a Delta target and a system-versioned SQL Server target keep their table (its
+  rows are replaced in one transaction), so a model reading it stays incremental.

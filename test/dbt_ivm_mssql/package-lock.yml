@@ -1,0 +1,4 @@
+packages:
+  - local: ../../dbt/fabricator_ivm
+    name: fabricator_ivm
+sha1_hash: 378831134bd4fa0d257bcad5895da1a6951dd5e2

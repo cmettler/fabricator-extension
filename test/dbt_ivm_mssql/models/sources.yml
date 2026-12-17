@@ -1,0 +1,8 @@
+version: 2
+sources:
+  - name: sql
+    database: sql
+    schema: dbo
+    tables:
+      - name: orders      # system-versioned (temporal), created with WITH (system_versioning = true)
+      - name: customers   # captured by CDC

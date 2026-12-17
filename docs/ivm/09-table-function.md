@@ -631,8 +631,7 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
 
 ### 11.4 Not built / not measured
 
-- A SQL Server target through dbt (the marker-table path is the one measured in step 2 with SQL; not run through the
-  materialization), and a temporal or CDC source in a dbt model.
+- ~~A SQL Server target through dbt, and a temporal or CDC source in a dbt model~~ **BUILT 2026-12-17**, §11.5.
 - ~~The identity of a SQL Server source dropped and created again~~ **BUILT 2026-12-17:** every run records each SQL
   Server source's `object_id@create_date` (a temporal source also its history table's) in the snapshot metadata
   (`identities`), and the next run resets when it changed (`IvmSource.Identity`; a run made before has none and is not
@@ -646,3 +645,36 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
   existing target are not compared (a type change without a name change keeps the table).
 - Hooks run at the usual points; grants, docs persistence and contracts are not handled.
 - The driver is in no CI tier (it needs a dbt-duckdb environment).
+
+### 11.5 SQL Server through dbt (2026-12-17)
+
+A chain over a SQL Server database (`test/dbt_ivm_mssql/`, driver `run_dbt_ivm_mssql.py`, 132 checks, ~2 min): sources
+`orders` (system-versioned, created with fabricator's new `CREATE TABLE ... WITH (system_versioning = true,
+history_table_type = 'clustered columnstore')`) and `customers` (CDC, the capture job running), model `sql_seg` with a
+SQL Server target that is itself system-versioned, and `seg_totals` with a DuckDB target reading `sql_seg`'s history.
+The driver creates the database `IvmDbtTest` and drops it at the end (CDC disabled first).
+
+What the materialization needed (fabricator side: `0c9b57a`, fabricator's known-limitations 1.40):
+- `table_options` (a dict) becomes the target's `CREATE TABLE ... WITH (...)`; that is how a model's SQL Server target
+  becomes system-versioned, and so a source for the next model.
+- A SQL Server target gets `PRIMARY KEY (key)`: SQL Server updates and deletes rows by a key (without one the MERGE is
+  refused). Its text key columns used to map to `nvarchar(max)`, which SQL Server refuses as a key (1919); fabricator
+  now gives a key column `nvarchar(450)`.
+- A system-versioned target is KEPT on a full refresh, like a Delta target (rows replaced in one transaction): created
+  again it is a new table (`object_id@create_date`, §11.4), and the model reading it starts from nothing. Measured: the
+  full refresh keeps the table and the next model stays incremental.
+- `DROP TABLE` (and `CREATE OR REPLACE`) of a system-versioned table failed on every release (13552); fabricator now
+  drops it with its history. A target dropped outside dbt is created again by the next run, and the model reading it
+  resets with the reason ("was created again").
+
+MEASURED: after every run `sql_seg` equals its view over the current sources (both ways), and `seg_totals` equals its
+view over `sql_seg AT (TIMESTAMP => <its cursor>)`. A temporal source is read up to min(now, oldest open transaction)
+- 1 s, so in one `dbt run` the second model misses what the first committed in the second before; the next run starting
+more than a second later reads it (asserted after each catch-up run: `seg_totals` equals its view over `sql_seg` as it
+is). Also with 4 threads. Mutants caught: no PRIMARY KEY (run 1 fails), `table_options` not applied (run 1 fails: the
+second model's source delivers no changes), a system-versioned target recreated on a full refresh (the identity check
+of step 4a fails). The Delta driver (100) and all IVM suites unchanged.
+
+Not measured here: two dbt runs of one model at the same time; a SQL Server CDC target (a target is never captured by
+us; CDC on a target would need `cdc.enable` after the create).
+

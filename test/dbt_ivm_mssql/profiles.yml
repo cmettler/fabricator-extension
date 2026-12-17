@@ -1,0 +1,19 @@
+# Everything comes from the environment run_dbt_ivm_mssql.py sets; no secrets in this file (IVM_MSSQL_DSN is the
+# connection string of the database the driver creates).
+dbt_ivm_mssql_test:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('IVM_DBT_WORK') }}/ivm.duckdb"
+      schema: main
+      threads: "{{ env_var('IVM_DBT_THREADS', '1') | int }}"
+      config_options:
+        allow_unsigned_extensions: true
+      extensions:
+        - "{{ env_var('FABRICATOR_EXTENSION') }}"
+      attach:
+        - path: "{{ env_var('IVM_MSSQL_DSN') }}"
+          alias: sql
+          options:
+            type: fabricator

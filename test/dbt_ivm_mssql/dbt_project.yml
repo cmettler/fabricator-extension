@@ -1,0 +1,9 @@
+# The dbt test project of the ivm materialization over SQL Server (docs/ivm/09-table-function.md §11.5), driven by
+# run_dbt_ivm_mssql.py.
+name: dbt_ivm_mssql_test
+version: "0.0.1"
+config-version: 2
+profile: dbt_ivm_mssql_test
+model-paths: ["models"]
+macro-paths: ["macros"]
+packages-install-path: "{{ env_var('IVM_DBT_WORK') }}/dbt_packages"

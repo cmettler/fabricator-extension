@@ -12,7 +12,12 @@
     GROUP BY cu.segment, o.region
 
   config: key (required: the view's columns that identify a row), state (required: a directory or URL for the view's
-  run snapshots), state_cache (optional, for a remote state).
+  run snapshots), state_cache (optional, for a remote state), table_options (optional: a dict that becomes the
+  target's CREATE TABLE ... WITH (...), e.g. {'system_versioning': true, 'history_table_type': 'clustered columnstore'}
+  for a SQL Server target another ivm model reads).
+
+  A SQL Server target gets PRIMARY KEY (key): SQL Server updates and deletes rows by a key, and a key column of a text
+  type then gets a bounded length. A key column cannot hold NULL there.
 
   A run: ivm_delta into a temporary table, outside any transaction (it reads committed state and writes a snapshot);
   then, in ONE transaction, the target's rows (replace on 'R', merge per key) and the committed run id (the marker):
@@ -46,6 +51,7 @@
   {%- set key = config.require('key') -%}
   {%- set state = config.require('state') -%}
   {%- set state_cache = config.get('state_cache') -%}
+  {%- set table_options = config.get('table_options', {}) -%}
   {%- set target_relation = this.incorporate(type='table') -%}
   {%- set target_name = this.database ~ '.' ~ this.schema ~ '.' ~ this.identifier -%}
   {%- set temp_name = 'ivm_delta__' ~ this.identifier -%}
@@ -77,6 +83,12 @@
   {%- set is_delta = (run_query("select count(*) from duckdb_functions() where database_name = " ~ fabricator_ivm.ivm_quote(this.database)
         ~ " and schema_name = 'delta' and function_name = 'get_transaction_version'").columns[0].values()[0]) > 0 -%}
   {%- set marker_table = this.database ~ '.' ~ this.schema ~ '.ivm_state' -%}
+  {#- A SQL Server catalog of fabricator: every one has the cdc.* functions. -#}
+  {%- set is_sqlserver = (run_query("select count(*) from duckdb_functions() where database_name = " ~ fabricator_ivm.ivm_quote(this.database)
+        ~ " and schema_name = 'cdc' and function_name = 'changes'").columns[0].values()[0]) > 0 -%}
+  {#- A target that delivers its own changes (a SQL Server system-versioned table) is kept on a full refresh, like a
+      Delta target: created again it would be a new table, and a model reading it would have to start from nothing. -#}
+  {%- set keeps_changes = is_delta or (is_sqlserver and (table_options.get('system_versioning') | string | lower) in ['true', 'on', '1', 'yes']) -%}
 
   {#- The view's columns: DESCRIBE binds ivm_delta and does not run it. -#}
   {%- set described = run_query("describe select * from ivm_delta(" ~ args ~ ", committed_run := NULL)") -%}
@@ -101,13 +113,17 @@
     {%- set existing_columns = run_query("describe " ~ target_relation).columns[0].values() | map('lower') | list -%}
     {%- set columns_changed = existing_columns != (columns | map(attribute='name') | map('lower') | list) -%}
   {%- endif -%}
-  {%- set recreate = existing is none or columns_changed or (should_full_refresh() and not is_delta) -%}
+  {%- set recreate = existing is none or columns_changed or (should_full_refresh() and not keeps_changes) -%}
   {%- set reset = recreate or should_full_refresh() -%}
   {%- if recreate -%}
     {% call statement('ivm_create', auto_begin=False) -%}
       create or replace table {{ target_relation }} (
         {%- for c in columns %}{{ adapter.quote(c.name) }} {{ c.type }}{{ ", " if not loop.last }}{% endfor -%}
+        {%- if is_sqlserver %}, primary key ({% for k in key_names %}{{ adapter.quote(k) }}{{ ", " if not loop.last }}{% endfor %}){% endif -%}
       )
+      {%- if table_options %} with (
+        {%- for k, v in table_options.items() %}{{ k }} = {{ fabricator_ivm.ivm_quote(v | string | lower) if v is boolean else (v if v is number else fabricator_ivm.ivm_quote(v)) }}{{ ", " if not loop.last }}{% endfor -%}
+      ){%- endif %}
     {%- endcall %}
   {%- endif -%}
   {%- if not is_delta -%}
