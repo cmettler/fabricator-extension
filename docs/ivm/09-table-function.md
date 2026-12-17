@@ -353,8 +353,10 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   and the NEXT, unrelated `fabricator_query` on the pooled connection also at 5, and the one after. Inside
   `sp_executesql` the level was 5 during the call and 2 again afterwards; a trailing `SET ... READ COMMITTED` also
   restores it, but not when the read stops part-way. ⚠ `sys.dm_exec_sessions` showed 2 inside both: it reports the
-  level at the start of the batch, so it cannot measure this. Side finding for fabricator, not fixed: a user's own
-  `SET TRANSACTION ISOLATION LEVEL` in `fabricator_query` / `fabricator_exec` changes later statements of others.
+  level at the start of the batch, so it cannot measure this. Side finding for fabricator, FIXED 2026-12-16 as `506da4c`
+  on `v2.0-cyanoptera` (known-limitations 1.39): a user's own `SET TRANSACTION ISOLATION LEVEL` in `fabricator_query`
+  / `fabricator_exec` changed later statements of others (also a transaction at `mssql_read_isolation` and a lateral
+  TVF at `mssql_isolation_level`); the connection is now reset to READ COMMITTED before the pool gets it back.
 - **A temporal row carries its transaction's BEGIN time, and the DMV lists the transaction before its first write:**
   a session ran `BEGIN TRAN`, waited 4 s, inserted, committed; the row's `vf` was the BEGIN instant (11:30:13.010),
   not the insert (11:30:17.013), and a second session saw the transaction in `sys.dm_tran_active_transactions` at
@@ -487,7 +489,9 @@ The interfaces would also not have matched: dbsp-net's `ITableFileSystem` is an 
 
 ### 10.3 Side finding in fabricator: nested host queries leave their context behind
 
-Not fixed, recorded for a decision. A host query (`Host.Query`, the plugin service `IHostQuery`) runs its SQL on a new
+FIXED 2026-12-16 as `f50943a` on `v2.0-cyanoptera` (known-limitations 1.38; every native step of a host query now puts
+the three ambients back; gate: `verify_plugin`'s `plug_host_ambient`). `Fabricator.Ivm` keeps capturing the opener at
+`Execute` start, which is no longer needed but harmless. The record as found: a host query (`Host.Query`, the plugin service `IHostQuery`) runs its SQL on a new
 connection on the calling thread; when that SQL reads a fabricator catalog or table function, the scan sets
 `AmbientOpener` (and the settings session and transaction ambients) to the nested query's context via
 `set_active_opener`, which never restores them, and the nested connection is closed afterwards. So in one call:
@@ -582,6 +586,11 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
   `R` with the reason "has no version 8 any more"); a run after that (`C`, `C`).
 - `verify_ivm_delta` 130 → **153** (§7b: a source dropped, created again and brought to the same version number →
   `R` "was created again"; created again with fewer versions → `R` "has no version 2 any more").
+- 2026-12-17, on the fabricator fixes (ivm rebased onto `0b7540c`): `verify_ivm_delta` 153 → **175** (§7c: a source
+  replaced in its own log; the same columns → `C` with the replace's delete and insert, other columns → `R` "different
+  definition"), `verify_ivm_delta_commit` 173, `verify_ivm_delta_mssql` 101, `verify_ivm_sqlserver_sources` 171,
+  `verify_ivm_delta_remote_state` 113, the dbt driver all 100 checks. No code change was needed for the replace: the
+  identity check passes for a replace in the same log, and a column change resets through the definition fingerprint.
 - **Mutants caught:** the identity check off (`verify_ivm_delta` at the "created again" assertion; the driver at step
   10, where dbt fails with the old "is at version" refusal); a Delta target created again on every `--full-refresh`
   (the driver at step 4b: `seg_totals` starts from nothing, "has no version 3 any more", instead of `C`).
@@ -596,7 +605,13 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
   `auto_begin`, so every later `statement(..., auto_begin=False)` ran INSIDE that transaction (dbt's log showed `BEGIN`
   before the `create or replace table`). The materialization now reads the target's columns with `run_query` and
   nothing before the merge opens a transaction.
-- **Side finding in fabricator's Delta provider, not fixed (released 0.2.21), found through that:**
+- **Side finding in fabricator's Delta provider (released 0.2.21), FIXED 2026-12-16 as `661afc9` on `v2.0-cyanoptera`
+  (ABI v104, known-limitations 1.36): `CREATE OR REPLACE TABLE t (columns)` is now a new version in the same log, like
+  the AS SELECT form, ROLLBACK leaves the replaced table, and a transaction reads its own replace. Consequence here: a
+  source replaced in its own log keeps its identity; a replace with the same columns is read incrementally, one with
+  other columns resets through the definition fingerprint (`verify_ivm_delta` §7c). Found with it: across a replace
+  that changes the columns of a column-mapped table the change data feed read older rows as NULL; delta.changes now
+  refuses that range (known-limitations 1.37). The record as found:**
   - `BEGIN; CREATE OR REPLACE TABLE t (...); ROLLBACK;` on an EXISTING Delta table leaves NO table: the replace is
     immediate (documented: [delta-transactions.md](../delta-transactions.md) lists CREATE OR REPLACE as "not undone
     by ROLLBACK", so the old rows are gone by design), and the rollback then drops the new table as one "created in

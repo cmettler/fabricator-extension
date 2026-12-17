@@ -4,7 +4,8 @@
 #              into a DuckDB table, which must then equal the view recomputed by DuckDB over the sources AT the
 #              versions the run reports, in both directions. Also: a run whose merge is rolled back is ignored, an
 #              older result applied again changes nothing, a missing snapshot, a changed definition or a source
-#              dropped and created again resets, and older snapshots are deleted.
+#              dropped and created again resets, a source replaced in its own log is read incrementally when its
+#              columns stay and resets when they change, and older snapshots are deleted.
 #              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
 # group: [fabricator]
 
@@ -457,6 +458,70 @@ query I
 SELECT count(*) FROM r3 WHERE _ivm_op = 'U';
 ----
 0
+
+# ---- 7c. a source replaced in its OWN log (fabricator's CREATE OR REPLACE since ABI v104, either form: the log
+# continues, so the identity check passes). A replace that keeps the columns is an ordinary change the change data
+# feed carries; one that changes them changes the source's columns, which are part of the definition, so the run
+# resets for that before reading changes (on a column-mapped table delta.changes would refuse that range) ----
+
+statement ok
+CREATE TABLE lake.main.src2 (k VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO lake.main.src2 VALUES ('a', 1), ('b', 2);
+
+statement ok
+CREATE MACRO kv2(committed) AS TABLE SELECT * FROM ivm_delta('SELECT k, COUNT(*) AS n FROM src2 GROUP BY k',
+  sources := {'src2': 'lake.main.src2'}, key := 'k', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate4',
+  committed_run := committed);
+
+statement ok
+CREATE TEMP TABLE q1 AS SELECT * FROM kv2(NULL);
+
+statement ok
+SET VARIABLE k2run = (SELECT _ivm_run FROM q1 WHERE _ivm_op = 'R');
+
+# the same columns: the replace's deletes and inserts, read incrementally (b keeps its count and yields nothing)
+statement ok
+CREATE OR REPLACE TABLE lake.main.src2 AS SELECT * FROM (VALUES ('b', 5), ('c', 6)) t(k, v);
+
+statement ok
+CREATE TEMP TABLE q2 AS SELECT * FROM kv2(getvariable('k2run'));
+
+query T
+SELECT _ivm_op FROM q2 WHERE _ivm_op IN ('C', 'R');
+----
+C
+
+query TTI
+SELECT _ivm_op, k, n FROM q2 WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	a	1
+U	c	1
+
+statement ok
+SET VARIABLE k2run = (SELECT _ivm_run FROM q2 WHERE _ivm_op = 'C');
+
+# other columns: the definition changed, so the run starts from the table
+statement ok
+CREATE OR REPLACE TABLE lake.main.src2 (k VARCHAR, v INTEGER, w DOUBLE);
+
+statement ok
+INSERT INTO lake.main.src2 VALUES ('d', 1, 0.5);
+
+statement ok
+CREATE TEMP TABLE q3 AS SELECT * FROM kv2(getvariable('k2run'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%different definition%'
+FROM q3 WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+query TI
+SELECT k, n FROM q3 WHERE _ivm_op = 'U' ORDER BY k;
+----
+d	1
 
 # ---- 8. refusals ----
 

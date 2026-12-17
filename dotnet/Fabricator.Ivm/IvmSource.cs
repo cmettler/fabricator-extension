@@ -293,8 +293,9 @@ internal sealed class DeltaSource : IvmSource
     }
 
     /// <summary>The cursor is <c>version@commit time</c>: the version alone does not identify a position, because a
-    /// table dropped and created again (a dbt full refresh does that) starts a new log at version 0 and reaches the
-    /// old version numbers again. The commit time of the cursor's version tells the two instances apart
+    /// table dropped and created again starts a new log at version 0 and reaches the old version numbers again (so did
+    /// fabricator's column-list CREATE OR REPLACE before ABI v104; a replace in the same log keeps the identity, see
+    /// <see cref="Invalidated"/>). The commit time of the cursor's version tells the two instances apart
     /// (<see cref="Invalidated"/>). A cursor of a run made before that holds the version only and is not checked.
     /// </summary>
     public override string? Pin(IvmPins pins)
@@ -333,6 +334,10 @@ internal sealed class DeltaSource : IvmSource
                    + "its log was cleaned up past it)";
         }
 
+        // A replace in the SAME log (fabricator's CREATE OR REPLACE since ABI v104, either form) keeps this identity and
+        // needs no check here: one that keeps the columns is an ordinary change the change data feed carries (deletes of
+        // the old rows, inserts of the new), and one that changes them changes the source's columns, which are part of
+        // the definition fingerprint, so the run resets for that before any change is read.
         return now[0] == committedAt
             ? null
             : $"source '{Alias}' = '{Given}' was created again (its version {version} was committed at {committedAt}, "
