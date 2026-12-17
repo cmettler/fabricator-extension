@@ -1,6 +1,7 @@
 # 10 — An Iceberg source for `ivm_delta` through v3 row lineage (design draft, 2026-12-17)
 
-> **Status: design, nothing built.** The idea is the user's (2026-12-17): require Iceberg v3 row lineage, and use
+> **Status: BUILT (2026-12-17), see §8; §3 is corrected there (new files are told by path).** The idea is the user's
+> (2026-12-17): require Iceberg v3 row lineage, and use
 > `_row_id` and `_last_updated_sequence_number` as the watermark. This note works it out as a Z-set change feed for
 > `ivm_delta` (doc 09). Evidence tags as in the other reports: READ / DOCUMENTED / MEASURED / INFERRED.
 
@@ -39,8 +40,10 @@ Row lineage gives every row two values (DOCUMENTED, the v3 spec's writer rules):
 ## 3. The change between `s1` and `s2` as a Z-set
 
 **+1 (new row versions):** the live rows of `s2` with `_last_updated_sequence_number > S(s1)`.
-- Only data files with a data sequence number `> S(s1)` can hold such rows, because a file's rows are never newer
-  than the file. So the read is limited to files added after the cursor; the manifests say which.
+- Only files added after the cursor can hold such rows. ⚠ CORRECTED in §8: tell them by PATH (live at `s2`, not at
+  `s1`), not by "data sequence number `> S(s1)`": a compaction may commit its files with the data sequence number of
+  the snapshot it started from (engineered-wood's and Java's rewrite do), and the ids those files carry over must
+  still cancel the old copies.
 - In those files, rows a rewrite carried over unchanged keep their old `_last_updated_sequence_number` and fall out
   of the filter. A compaction therefore adds nothing.
 - `s2`'s deletes apply (only live rows count).
@@ -121,3 +124,30 @@ lineage; their source should be the Delta side.
   engineered-wood's merge-on-read UPDATE: measured for engineered-wood only, §1). For exactness it does not matter
   (§3); for the amount read it does.
 - Cost of reading `s1`'s rows for −1 on a large rewrite that is not marked `replace`.
+
+## 8. As built (2026-12-17)
+
+**fabricator** (branch `feat/ewiceberg-changes` in `fx-v2-pick`, docs/iceberg-provider.md §0n): an `iceberg` function
+schema on every ewiceberg catalog with `iceberg.changes('ns.t', start_snapshot_id := s1 [, end_snapshot_id := s2])`
+(insert/delete rows with `_row_id` and `_last_updated_sequence_number`), `iceberg.snapshots`, `iceberg.metadata` and
+`iceberg.rewrite_data_files`. §3 is implemented as written except that the new files are those live at `s2` and not at
+`s1` (by path), and a file live at both counts as changed when the set of delete files applying to it differs; the
+`replace` shortcut is not built. Gate `verify_ewiceberg_changes` (347): copy-on-write and merge-on-read, writes by
+engineered-wood and by DuckDB's iceberg extension, a compaction, a schema change; exact feed after every snapshot plus
+the Z-set check against DuckDB's extension. Four mutants caught, among them "new files by sequence number", which only
+the compaction exposes: with it, a compaction read as every row deleted.
+
+**ivm_delta** (`Fabricator.Ivm/IvmIcebergSource.cs`): a source whose catalog has `iceberg.changes` is an
+`IcebergSource`. Cursor: the current snapshot id (`_ivm_cursor.sources.<alias>.snapshot`; null while the table has no
+snapshot, and the first snapshot after that is read whole). Identity: the table uuid (a table dropped and created again
+resets with that reason). Invalidated: a cursor snapshot no longer on the current lineage (expired or rolled back).
+Reset reads `AT (VERSION => snapshot)`; a run reads `iceberg.changes` from the cursor to the pinned snapshot. A source
+below format version 3 is refused. Gate `test/verify_ivm_iceberg.test` (224, gated `FABRICATOR_IVM` +
+`FABRICATOR_EWICEBERG`, the iceberg rig): a join + GROUP BY view over a merge-on-read and a copy-on-write table, writes
+by ewiceberg and DuckDB's iceberg extension, no change, a compaction, two deletes in one file, a recreated source, a
+v2 source refused, a source empty at its first run; after every run the target equals the view recomputed by DuckDB's
+iceberg extension at the reported snapshots. Mutants caught: the first rows after an empty source dropped, no identity
+(the reset reason changes), deletes dropped.
+
+Not measured: equality deletes, a table upgraded from v2, an expired cursor snapshot (no expire function exposed yet),
+the cost of a large compaction window, Fabric's OneLake Iceberg catalog as a source.

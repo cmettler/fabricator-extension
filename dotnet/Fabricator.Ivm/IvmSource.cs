@@ -48,7 +48,7 @@ internal abstract class IvmSource
     /// <summary>The columns the view sees, as DuckDB hands them over Arrow, in table order.</summary>
     public Schema Columns { get; }
 
-    /// <summary><c>delta</c>, <c>temporal</c> or <c>cdc</c>: how the source delivers its changes.</summary>
+    /// <summary><c>delta</c>, <c>temporal</c>, <c>cdc</c> or <c>iceberg</c>: how the source delivers its changes.</summary>
     public abstract string Kind { get; }
 
     /// <summary>The name of the cursor in <c>_ivm_cursor.sources.&lt;alias&gt;</c>.</summary>
@@ -83,10 +83,16 @@ internal abstract class IvmSource
             return SqlServerSource.Resolve(alias, given, catalog, schemaName, table);
         }
 
+        // An Iceberg catalog of the ewiceberg provider advertises iceberg.changes (read through v3 row lineage).
+        if (HasFunction(catalog, "iceberg", "changes"))
+        {
+            return IcebergSource.Resolve(alias, given, catalog, schemaName, table);
+        }
+
         throw new NotSupportedException(
             $"ivm_delta: source '{alias}' = '{given}': catalog '{catalog}' delivers no changes. A source must be a "
-            + "Delta table of the fabricator provider with change data feed, or a SQL Server table that is "
-            + "system-versioned (temporal) or captured by CDC.");
+            + "Delta table of the fabricator provider with change data feed, a SQL Server table that is "
+            + "system-versioned (temporal) or captured by CDC, or a format-3 Iceberg table of the ewiceberg provider.");
     }
 
     private static bool HasFunction(string catalog, string schema, string name) =>

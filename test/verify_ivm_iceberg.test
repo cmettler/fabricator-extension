@@ -1,0 +1,663 @@
+# name: test/verify_ivm_iceberg.test
+# description: EXPERIMENT (docs/ivm/10-iceberg-row-lineage-source.md): ivm_delta over format-3 Iceberg tables of the
+#              ewiceberg provider, read through row lineage by cat.iceberg.changes (fabricator docs/iceberg-provider.md
+#              §0n). A join + GROUP BY view over a merge-on-read and a copy-on-write table; after each run the result
+#              is merged into a DuckDB table, which must equal the view recomputed over the sources AT the snapshots
+#              the run reports, read by DuckDB's own iceberg extension. Writes by ewiceberg and by DuckDB's iceberg
+#              extension, a compaction, a source dropped and created again (reset by its table uuid), a source that
+#              had no snapshot at its first run, and a v2 source refused.
+#              Needs a payload published with `publish-managed.ps1 -IncludeIvm -IncludeIceberg`, the iceberg rig
+#              (docs/iceberg-provider.md §0), network for DuckDB's extensions, FABRICATOR_IVM=1 and
+#              FABRICATOR_EWICEBERG=1. Re-runnable: tables are dropped first.
+# group: [fabricator]
+
+require fabricator
+
+require json
+
+require parquet
+
+require httpfs
+
+require icu
+
+require-env FABRICATOR_IVM
+
+require-env FABRICATOR_EWICEBERG
+
+require-env FABRICATOR_DELTA_WRITE_DIR
+
+statement ok
+INSTALL avro FROM core;
+
+statement ok
+INSTALL iceberg FROM core;
+
+statement ok
+LOAD iceberg;
+
+statement ok
+CREATE SECRET ice9100 (TYPE s3, KEY_ID 'miniouser', SECRET 'miniosecret123', REGION 'us-east-1', ENDPOINT 'localhost:9100', URL_STYLE 'path', USE_SSL false, SCOPE 's3://warehouse');
+
+statement ok
+ATTACH 'warehouse' AS ice (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS ice.ewivm;
+
+statement ok
+ATTACH 'warehouse' AS ew (TYPE fabricator, PROVIDER 'ewiceberg', endpoint 'http://localhost:8181');
+
+statement ok
+DROP TABLE IF EXISTS ew.ewivm.customers;
+
+statement ok
+DROP TABLE IF EXISTS ew.ewivm.orders;
+
+statement ok
+CREATE TABLE ew.ewivm.customers WITH (format_version = '3', identifier_fields = 'cust') AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'retail')) v(cust, segment);
+
+statement ok
+CREATE TABLE ew.ewivm.orders WITH (format_version = '3', identifier_fields = 'id', "write.delete.mode" = 'merge-on-read', "write.update.mode" = 'merge-on-read', "write.merge.mode" = 'merge-on-read') AS SELECT * FROM (VALUES
+  (10, 1, 'eu', 5.50::DECIMAL(18,2)), (11, 2, 'us', 7.25::DECIMAL(18,2)), (12, 3, 'eu', 1.00::DECIMAL(18,2)))
+  v(id, cust, region, amount);
+
+statement ok
+CREATE TABLE mv (segment VARCHAR, region VARCHAR, n BIGINT, total DECIMAL(38,2));
+
+statement ok
+CREATE TABLE mv_state (run BIGINT);
+
+statement ok
+INSERT INTO mv_state VALUES (NULL);
+
+statement ok
+CREATE MACRO sales(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+     FROM orders o JOIN customers cu ON o.cust = cu.cust GROUP BY cu.segment, o.region',
+  sources := {'orders': 'ew.ewivm.orders', 'customers': 'ew.ewivm.customers'},
+  key := 'segment,region', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate_ice', committed_run := committed);
+
+# (set to real snapshots first: the macro body is bound when it is created, and DuckDB's iceberg extension resolves
+# the snapshot there)
+statement ok
+SET VARIABLE so = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders'));
+
+statement ok
+SET VARIABLE sc = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+
+statement ok
+CREATE MACRO truth() AS TABLE
+  SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+  FROM (SELECT * FROM ice.ewivm.orders AT (VERSION => getvariable('so'))) o
+  JOIN (SELECT * FROM ice.ewivm.customers AT (VERSION => getvariable('sc'))) cu ON o.cust = cu.cust
+  GROUP BY ALL;
+
+# ---- 1. first run: the whole view ----
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TI
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+R	1
+U	2
+
+query T
+SELECT json_extract_string(_ivm_cursor, '$.reset') LIKE 'no committed run' FROM d WHERE _ivm_op = 'R';
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM mv;
+----
+2
+
+# ---- 2. ewiceberg writes: an insert, a merge-on-read update and delete, a customer moving segment (copy-on-write) ----
+
+statement ok
+INSERT INTO ew.ewivm.orders VALUES (13, 1, 'us', 2.00);
+
+statement ok
+UPDATE ew.ewivm.orders SET amount = 6.00 WHERE id = 10;
+
+statement ok
+DELETE FROM ew.ewivm.orders WHERE id = 11;
+
+statement ok
+UPDATE ew.ewivm.customers SET segment = 'corp' WHERE cust = 3;
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TI
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+C	1
+D	1
+U	3
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	corp	us	1	7.25
+U	corp	eu	1	1.00
+U	retail	eu	1	6.00
+U	retail	us	1	2.00
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 3. DuckDB's iceberg extension writes (its deletion vectors) ----
+
+statement ok
+INSERT INTO ice.ewivm.orders VALUES (14, 2, 'eu', 3.00);
+
+statement ok
+DELETE FROM ice.ewivm.orders WHERE id = 13;
+
+statement ok
+UPDATE ice.ewivm.customers SET segment = 'retail' WHERE cust = 2;
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	retail	us	1	2.00
+U	retail	eu	2	9.00
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 4. no change ----
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TI
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+C	1
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 5. a compaction of orders: a new snapshot, no change to the view ----
+
+query I
+SELECT (rewritten_data_files_count > 0)::INTEGER FROM ew.iceberg.rewrite_data_files('ewivm.orders', rewrite_all := true);
+----
+1
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TI
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+C	1
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 6. two merge-on-read deletes in the compacted file, one run after each ----
+
+statement ok
+DELETE FROM ew.ewivm.orders WHERE id = 10;
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+U	retail	eu	1	3.00
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+statement ok
+DELETE FROM ew.ewivm.orders WHERE id = 12;
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TTTIR
+SELECT _ivm_op, segment, region, n, total FROM d WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+D	corp	eu	1	1.00
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 7. customers dropped and created again: another table uuid, so the run resets ----
+
+statement ok
+DROP TABLE ew.ewivm.customers;
+
+statement ok
+CREATE TABLE ew.ewivm.customers WITH (format_version = '3') AS SELECT * FROM (VALUES (1, 'retail'), (2, 'corp'), (3, 'corp')) v(cust, segment);
+
+statement ok
+DROP TABLE IF EXISTS d;
+
+statement ok
+SET VARIABLE run = (SELECT run FROM mv_state);
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
+
+query TI
+SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+----
+R	1
+U	1
+
+query T
+SELECT json_extract_string(_ivm_cursor, '$.reset') LIKE '%''customers'' = ''ew.ewivm.customers'' was created again%' FROM d WHERE _ivm_op = 'R';
+----
+true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the cursor is each source's current snapshot (nothing was written since the run)
+query II
+SELECT getvariable('so') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.orders')),
+       getvariable('sc') = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.customers'));
+----
+true	true
+
+# the target equals the view recomputed by DuckDB's iceberg extension at those snapshots, both ways
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())),
+       (SELECT count(*) FROM (SELECT * FROM truth() EXCEPT ALL SELECT * FROM mv));
+----
+0	0
+
+# ---- 8. a format-2 source is refused, with the reason ----
+
+statement ok
+DROP TABLE IF EXISTS ew.ewivm.v2src;
+
+statement ok
+CREATE TABLE ew.ewivm.v2src WITH (format_version = '2') AS SELECT 1 AS k;
+
+statement error
+SELECT * FROM ivm_delta('SELECT k, COUNT(*) AS n FROM s GROUP BY k', sources := {'s': 'ew.ewivm.v2src'}, key := 'k',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate_v2', committed_run := NULL);
+----
+is an Iceberg table of format version 2
+
+# ---- 9. a source with no snapshot at its first run (created without rows), then its first rows ----
+
+statement ok
+DROP TABLE IF EXISTS ew.ewivm.ev;
+
+statement ok
+CREATE TABLE ew.ewivm.ev (k INTEGER, v INTEGER) WITH (format_version = '3');
+
+query T
+SELECT current_snapshot_id IS NULL FROM ew.iceberg.metadata('ewivm.ev');
+----
+true
+
+statement ok
+CREATE MACRO evsum(committed) AS TABLE SELECT * FROM ivm_delta('SELECT k, SUM(v) AS s FROM ev GROUP BY k',
+  sources := {'ev': 'ew.ewivm.ev'}, key := 'k', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate_ev',
+  committed_run := committed);
+
+statement ok
+CREATE TEMP TABLE e1 AS SELECT * FROM evsum(NULL);
+
+query TI
+SELECT _ivm_op, count(*) FROM e1 GROUP BY ALL ORDER BY 1;
+----
+R	1
+
+query T
+SELECT json_extract(_ivm_cursor, '$.sources.ev.snapshot') IS NULL OR json_extract(_ivm_cursor, '$.sources.ev.snapshot')::VARCHAR = 'null' FROM e1;
+----
+true
+
+statement ok
+INSERT INTO ew.ewivm.ev VALUES (1, 10), (1, 5), (2, 7);
+
+statement ok
+SET VARIABLE evrun = (SELECT _ivm_run FROM e1);
+
+statement ok
+CREATE TEMP TABLE e2 AS SELECT * FROM evsum(getvariable('evrun'));
+
+query TII
+SELECT _ivm_op, k, s FROM e2 WHERE _ivm_op IN ('U', 'D') ORDER BY ALL;
+----
+U	1	15
+U	2	7
+
+query I
+SELECT json_extract(_ivm_cursor, '$.sources.ev.snapshot')::BIGINT = (SELECT current_snapshot_id FROM ew.iceberg.metadata('ewivm.ev')) FROM e2 WHERE _ivm_op = 'C';
+----
+true
