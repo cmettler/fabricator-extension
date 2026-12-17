@@ -391,8 +391,9 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   inside the capture lag, counted once).
 - A large-value column under CDC could take its unrecorded before-image value from the paired after image (an
   untouched column did not change). Not built: refused.
-- The temporal bound on a server that does not run in UTC; a CDC table empty at its reset (the NULL cursor path);
-  concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
+- ~~A CDC table empty at its reset (the NULL cursor path)~~ **MEASURED + FIXED 2026-12-17**, §11.7 (the log end read
+  before the snapshot is its cursor now).
+- The temporal bound on a server that does not run in UTC; concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
   `verify_mssql_cdc`, not on a test here).
 - A temporal source and the truth check share fabricator's `AT (TIMESTAMP)`, which reads at READ COMMITTED: with
   concurrent writers that read can see a version in both the table and its history (INFERRED from the same race
@@ -732,3 +733,43 @@ pinned). The mutant that ignores the `modify_date` fails at the reset check; wit
 off.
 
 Drivers: SQL Server 132 -> 155 checks, Delta 100 -> 139. Mutant: the marker UPDATE without `AND run = base` lets both runs commit (exits [0, 0] in both SQL Server rounds). The target still equalled its view there, because both runs applied the same change as absolute values. What the compare-and-set prevents is a run computed from a superseded state committing over a newer one, with its marker and its state.
+
+### 11.7 A CDC table empty at its reset (2026-12-17)
+
+A CDC source starts with a snapshot (`cdc.changes(include := 'snapshot+changes', exactly_once := true)`), and its
+cursor was the largest position read. An empty table gives no row, so the cursor stayed NULL, and every later run took
+the whole table again: a snapshot and a table lock per run while it stayed empty. That was meant to be exact, because
+the table had contributed nothing.
+
+MEASURED, it was not exact for a view over more than one table. Gate: `verify_ivm_sqlserver_sources` §2.6, a join of
+an empty CDC table with one that has rows, capture job stopped. In the run in which rows first arrived:
+- the formerly empty table was taken as it was NOW (its snapshot);
+- the other table was read only up to the catalog's pinned watermark, which did not include that table's change made
+  at the same time (not captured yet).
+
+The view of that run joined two different instants: 2 rows too many and 1 missing against the tables. The next run,
+after the capture, put it right.
+
+Fixed in `CdcSource.ReadAll`: the log end of the database (`sys.dm_db_log_stats.log_end_lsn` as a 10-byte LSN) is read
+BEFORE the snapshot. When the snapshot then has no row, that log end is the cursor (note "empty at its snapshot: read
+on from the log end before it"), and from then on the table is read by its changes up to the same pinned watermark as
+every other table of the database. This is exact: a transaction that committed at or below that point committed before
+the snapshot, so the empty snapshot shows that it left the table empty; whatever commits later is a change after the
+cursor. Until the capture passes the cursor, the table delivers nothing and keeps it, like the other tables. Where the
+log end cannot be read (no VIEW DATABASE STATE, SQL Server before 2016 SP2), the cursor stays NULL as before. The
+snapshot itself is refused there anyway (`exactly_once`).
+
+Gate: §2.6 (245 -> 299). It checks:
+- the first run: an empty view, a 10-byte cursor with the note;
+- a run while the table is still empty;
+- rows and a change of the other table, not captured: the run sees neither, and the view stays the view at the
+  watermark;
+- after the capture: the view equals the truth, and the run after it finds nothing;
+- the table emptied again: the deletes retract everything.
+
+Mutants:
+- the old NULL cursor fails at the first run's check;
+- without that check, the old code fails at the uncaptured run, because it delivered the new rows from its snapshot.
+
+Not changed: a NON-empty snapshot still hands over at its own position, so after a reset the tables of one view can
+still sit at different positions for that one run (§9.2).

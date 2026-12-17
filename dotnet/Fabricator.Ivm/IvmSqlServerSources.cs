@@ -236,9 +236,14 @@ internal sealed class TemporalSource : IvmSource
 /// twice counts twice in a Z-set, so an at-least-once handoff is refused rather than taken. Since the handoff moved to
 /// the log end (docs/mssql-cdc.md §30) it is exact while the capture job runs; it is refused only where the log end
 /// cannot be read (no VIEW DATABASE STATE). Until the capture job passes the handoff, a run reads nothing and keeps the
-/// cursor (<see cref="ReadChanges"/>). The cursor is the largest position read: the handoff, or the last change after it. A
-/// read with no row at all leaves the cursor NULL and the table is snapshotted again next time, which is exact because
-/// it contributed nothing so far.</para>
+/// cursor (<see cref="ReadChanges"/>). The cursor is the largest position read: the handoff, or the last change after it.
+/// A read with no row at all takes the LOG END read before the snapshot (<see cref="LogEnd"/>) as its cursor, and the
+/// table is then read like any other captured table, by its changes up to the catalog's pinned watermark. Exact: a
+/// transaction that committed at or below that point committed before the snapshot, so the empty snapshot shows that
+/// it left the table empty. Before 2026-12-17 such a read left the cursor NULL and every later run took the whole table
+/// again; MEASURED, the run in which rows first appeared then joined this table as it was NOW with the other tables at
+/// their watermark (a view one row off for that run, docs/ivm/09 §11.7). Where the log end cannot be read the cursor
+/// stays NULL as before (the snapshot itself is refused there).</para>
 /// <para><b>Changes:</b> <c>images := 'both'</c>, so an UPDATE retracts its old row; from the cursor (exclusive) to
 /// the catalog's pinned <c>max_position()</c> (inclusive). A <c>varchar(max)</c> / <c>nvarchar(max)</c> /
 /// <c>varbinary(max)</c> column is not recorded in a before image when the update did not touch it, so its -1 would
@@ -313,6 +318,7 @@ internal sealed class CdcSource : IvmSource
                   + $" WHERE {ChangeTypes}";
         var n = Columns.FieldsList.Count;
         var chunks = new List<SourceChunk>();
+        var logEnd = LogEnd(Catalog);
         string? cursor = null;
         foreach (var batch in HostSql.ReadAll(sql))
         {
@@ -329,7 +335,31 @@ internal sealed class CdcSource : IvmSource
             chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
         }
 
-        return new SourceRead(chunks, cursor, cursor is null ? "empty: snapshot again next run" : null);
+        if (cursor is not null)
+        {
+            return new SourceRead(chunks, cursor);
+        }
+
+        return logEnd is null
+            ? new SourceRead(chunks, null, "empty: snapshot again next run")
+            : new SourceRead(chunks, logEnd, "empty at its snapshot: read on from the log end before it");
+    }
+
+    /// <summary>The log end of the catalog's database as a 10-byte LSN (hex), read BEFORE a snapshot; null where it
+    /// cannot be read (VIEW DATABASE STATE, SQL Server before 2016 SP2), which also makes the snapshot's
+    /// <c>exactly_once</c> refuse.</summary>
+    private static string? LogEnd(string catalog)
+    {
+        try
+        {
+            return HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+                "SELECT CONVERT(varchar(20), CONVERT(binary(10), '0x' + REPLACE(log_end_lsn, ':', ''), 1), 2) "
+                + "FROM sys.dm_db_log_stats(DB_ID())"))?[0];
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return null;
+        }
     }
 
     public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)

@@ -3,7 +3,8 @@
 #              system-versioned (temporal) tables, checked after every run against the view recomputed by fabricator
 #              AT (TIMESTAMP => the run's sealed cursor), including a transaction held open by another connection while
 #              a run passes, one source dropped and created again and one switched off and on again (SYSTEM_VERSIONING) over its history table (the run resets); a view over a CDC-captured table (initial load exact while the capture job runs, with a
-#              row inserted inside the capture lag; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
+#              row inserted inside the capture lag; then incremental through cdc.changes with images 'both'; a CDC table empty at
+#              its reset, joined with one that has rows); a mixed view, a Delta
 #              table joined to a temporal SQL Server table; and the refusals (large-value columns under CDC, a table
 #              that delivers no changes, exactly_once without a snapshot).
 #              Needs the SQL Server rig with SQL Server Agent (MSSQL_TESTDB_DSN; the capture job must start), a payload
@@ -33,7 +34,8 @@ SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'DECLARE @t int = 0; WHILE @t < 10
 statement ok
 SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'IF OBJECT_ID(''dbo.ivs_orders'') IS NOT NULL BEGIN ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_orders; DROP TABLE dbo.ivs_orders_hist; END;
   IF OBJECT_ID(''dbo.ivs_customers'') IS NOT NULL BEGIN ALTER TABLE dbo.ivs_customers SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_customers; DROP TABLE dbo.ivs_customers_hist; END;
-  DROP TABLE IF EXISTS dbo.ivc_pay; DROP TABLE IF EXISTS dbo.ivc_lob; DROP TABLE IF EXISTS dbo.ivc_plain;');
+  DROP TABLE IF EXISTS dbo.ivc_pay; DROP TABLE IF EXISTS dbo.ivc_lob; DROP TABLE IF EXISTS dbo.ivc_plain;
+  DROP TABLE IF EXISTS dbo.ivc_bonus;');
 
 statement ok
 SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'CREATE TABLE dbo.ivs_customers (cust INT NOT NULL PRIMARY KEY, segment NVARCHAR(20) NOT NULL,
@@ -47,7 +49,8 @@ SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'CREATE TABLE dbo.ivs_customers (c
   CREATE TABLE dbo.ivc_pay (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL, amount DECIMAL(18,2) NOT NULL);
   INSERT INTO dbo.ivc_pay VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5);
   CREATE TABLE dbo.ivc_lob (id INT NOT NULL PRIMARY KEY, note NVARCHAR(MAX));
-  CREATE TABLE dbo.ivc_plain (id INT NOT NULL PRIMARY KEY);');
+  CREATE TABLE dbo.ivc_plain (id INT NOT NULL PRIMARY KEY);
+  CREATE TABLE dbo.ivc_bonus (id INT NOT NULL PRIMARY KEY, cust INT NOT NULL, amount DECIMAL(18,2) NOT NULL);');
 
 statement ok
 ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
@@ -698,6 +701,179 @@ SELECT count(*) FROM dc WHERE _ivm_op IN ('U', 'D');
 ----
 0
 
+# ---- 2.6 a CDC table EMPTY at its reset (2026-12-17): its snapshot has no row, so its cursor is the log end read
+#      before the snapshot, and from then on it is read by its changes up to the same pinned watermark as the other
+#      table. (Before, the cursor stayed NULL, every run took the whole table again, and the run in which rows first
+#      appeared joined this table as it was NOW with the other table at its watermark: a view one row off for that
+#      run.) A join with a table that has rows; the capture job is stopped (2.1), capture_now() makes changes visible ----
+
+statement ok
+SELECT target, changed FROM db.cdc.enable('dbo.ivc_bonus');
+
+statement ok
+CREATE TABLE mv_b (cust INTEGER, n BIGINT, bonus DECIMAL(38,2));
+
+statement ok
+CREATE MACRO truth_b() AS TABLE
+  SELECT p.cust, COUNT(*) AS n, SUM(b.amount) AS bonus FROM db.dbo.ivc_pay p JOIN db.dbo.ivc_bonus b ON p.cust = b.cust
+  GROUP BY p.cust;
+
+statement ok
+CREATE MACRO bonus_c(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT p.cust, COUNT(*) AS n, SUM(b.amount) AS bonus FROM pay p JOIN bonus b ON p.cust = b.cust GROUP BY p.cust',
+  sources := {'pay': 'db.dbo.ivc_pay', 'bonus': 'db.dbo.ivc_bonus'}, key := 'cust',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/state_b', committed_run := committed);
+
+# the first run: 'R', no row; the empty table's cursor is a 10-byte LSN (the log end) with its note, the other table's
+# the 21-byte position of its snapshot
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(NULL);
+
+query TIIIT
+SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')),
+       length(json_extract_string(_ivm_cursor, '$.sources.bonus.position')),
+       length(json_extract_string(_ivm_cursor, '$.sources.pay.position')),
+       json_extract_string(_ivm_cursor, '$.sources.bonus.note')
+FROM db_ WHERE _ivm_op IN ('C', 'R');
+----
+R	0	20	42	empty at its snapshot: read on from the log end before it
+
+statement ok
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+
+# still empty, the other table changes: both are read by their changes now
+statement ok
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivc_pay VALUES (5, 3, 2);');
+
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE db_;
+
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
+
+query TIIT
+SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')),
+       length(json_extract_string(_ivm_cursor, '$.sources.bonus.position')),
+       json_extract_string(_ivm_cursor, '$.sources.bonus.position') = json_extract_string(_ivm_cursor, '$.sources.pay.position')
+FROM db_ WHERE _ivm_op IN ('C', 'R');
+----
+C	0	20	true
+
+statement ok
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+
+# rows arrive in the empty table and the other table changes, neither captured yet (the job is stopped and nobody
+# called capture_now): the run sees neither, the view stays the view of both tables at the watermark (no bonus row
+# there yet: empty). This is the run that used to join the new rows with the other table's older state
+statement ok
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivc_bonus VALUES (1, 1, 100), (2, 3, 30), (3, 3, 3), (4, 8, 80);
+  UPDATE dbo.ivc_pay SET cust = 3 WHERE id = 1;');
+
+statement ok
+DROP TABLE db_;
+
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
+
+query TI
+SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')) FROM db_ WHERE _ivm_op IN ('C', 'R');
+----
+C	0
+
+statement ok
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+
+# captured: both tables' changes come in together, the view is the truth
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE db_;
+
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_b t USING (SELECT * FROM db_ WHERE _ivm_op IN ('U', 'D')) s ON t.cust = s.cust
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, bonus = s.bonus
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.cust, s.n, s.bonus);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_b EXCEPT ALL SELECT * FROM truth_b())),
+       (SELECT count(*) FROM (SELECT * FROM truth_b() EXCEPT ALL SELECT * FROM mv_b));
+----
+0	0
+
+# cust 1 has a bonus but no payment any more (the update moved it to cust 3): 3 payments x 2 bonus rows of cust 3
+query IIT
+SELECT * FROM mv_b ORDER BY cust;
+----
+3	6	99.00
+
+# nothing changed since: nothing to do
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE db_;
+
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
+
+query TI
+SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')) FROM db_ WHERE _ivm_op IN ('C', 'R');
+----
+C	0
+
+statement ok
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+
+# emptied again: the deletes retract everything
+statement ok
+SELECT fabricator_exec('db', 'DELETE FROM dbo.ivc_bonus;');
+
+statement ok
+SELECT * FROM db.cdc.capture_now();
+
+statement ok
+DROP TABLE db_;
+
+statement ok
+CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
+
+statement ok
+BEGIN;
+
+statement ok
+MERGE INTO mv_b t USING (SELECT * FROM db_ WHERE _ivm_op IN ('U', 'D')) s ON t.cust = s.cust
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, bonus = s.bonus
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.cust, s.n, s.bonus);
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*) FROM mv_b), (SELECT count(*) FROM truth_b());
+----
+0	0
+
+statement ok
+DROP TABLE db_;
+
 # ---- 2.5 refusals ----
 
 # a large-value column has no before image unless the update touched it
@@ -843,4 +1019,4 @@ SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'DECLARE @t int = 0; WHILE @t < 10
 statement ok
 SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_orders; DROP TABLE dbo.ivs_orders_hist;
   ALTER TABLE dbo.ivs_customers SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.ivs_customers; DROP TABLE dbo.ivs_customers_hist;
-  DROP TABLE dbo.ivc_pay; DROP TABLE dbo.ivc_lob; DROP TABLE dbo.ivc_plain;');
+  DROP TABLE dbo.ivc_pay; DROP TABLE dbo.ivc_lob; DROP TABLE dbo.ivc_plain; DROP TABLE dbo.ivc_bonus;');
