@@ -149,6 +149,9 @@
         ~ " where _ivm_op in ('U', 'D')) from " ~ temp_name ~ " where _ivm_op in ('C', 'R')").rows[0] -%}
   {%- set op, run, base, cursor, changed = info[0], info[1], info[2], info[3], info[4] -%}
   {%- set expected = recorded if reset else base -%}
+  {#- Before the transaction: a run that then loses to another run of the same model (its compare-and-set fails)
+      still says which committed run it was computed from. -#}
+  {{ log("ivm " ~ target_name ~ ": computed " ~ op ~ " run " ~ run ~ " base " ~ base ~ " changed " ~ changed, info=True) }}
 
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 

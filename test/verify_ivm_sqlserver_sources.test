@@ -2,7 +2,7 @@
 # description: EXPERIMENT (docs/ivm/09-table-function.md §9, step 3): ivm_delta over SQL Server sources. A view over two
 #              system-versioned (temporal) tables, checked after every run against the view recomputed by fabricator
 #              AT (TIMESTAMP => the run's sealed cursor), including a transaction held open by another connection while
-#              a run passes, and one source dropped and created again (the run resets); a view over a CDC-captured table (initial load exact while the capture job runs, with a
+#              a run passes, one source dropped and created again and one switched off and on again (SYSTEM_VERSIONING) over its history table (the run resets); a view over a CDC-captured table (initial load exact while the capture job runs, with a
 #              row inserted inside the capture lag; then incremental through cdc.changes with images 'both'); a mixed view, a Delta
 #              table joined to a temporal SQL Server table; and the refusals (large-value columns under CDC, a table
 #              that delivers no changes, exactly_once without a snapshot).
@@ -379,6 +379,180 @@ C	0
 
 statement ok
 SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# ---- 1.6 SYSTEM_VERSIONING switched off and on again over the SAME history table (2026-12-17): what changed in between
+#      is not in the history (an UPDATE leaves no old version, a DELETE no trace), and the objects are the same ones.
+#      The history table's modify_date is part of the identity, so the run starts from the table. Reading on would
+#      have added the updated order's new version without retracting the old one and kept the deleted order ----
+
+# control first: REORGANIZE and statistics of the history table leave its modify_date alone, the run reads on (and
+# takes an order the next step deletes; orders 12 and 15 are the ones section 3 does not need)
+statement ok
+SELECT fabricator_exec('db', 'INSERT INTO dbo.ivs_orders (id, cust, region, amount) VALUES (15, 3, ''eu'', 4.00);
+  ALTER INDEX ALL ON dbo.ivs_orders_hist REORGANIZE; UPDATE STATISTICS dbo.ivs_orders_hist;');
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TT
+SELECT _ivm_op, (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D')) > 0 FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+# off, an update and a delete nobody versions, on again over the same history table
+statement ok
+SELECT fabricator_exec('db', 'ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = OFF);
+  UPDATE dbo.ivs_orders SET amount = amount + 100 WHERE id = 12; DELETE FROM dbo.ivs_orders WHERE id = 15;
+  ALTER TABLE dbo.ivs_orders SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.ivs_orders_hist));');
+
+# the history kept nothing of them
+query I
+SELECT n FROM fabricator_query('db', 'SELECT count(*) AS n FROM dbo.ivs_orders_hist WHERE id IN (12, 15)');
+----
+0
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%''orders'' = ''db.dbo.ivs_orders'' had its history table [dbo].[ivs_orders_hist] altered (at %): SYSTEM_VERSIONING switched off and on again leaves what changed in between out of the history%'
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
+
+# the next run reads on from here
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TI
+SELECT _ivm_op, (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D')) FROM d WHERE _ivm_op IN ('C', 'R');
+----
+C	0
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+# the price: an index REBUILD of the history table sets its modify_date too, and the run starts from the table again
+# although nothing was lost
+statement ok
+SELECT fabricator_exec('db', 'ALTER INDEX ALL ON dbo.ivs_orders_hist REBUILD;');
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 1200);
+
+statement ok
+DROP TABLE d;
+
+statement ok
+CREATE TEMP TABLE d AS SELECT * FROM sales_t(getvariable('run_t'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.reset') LIKE '%had its history table [dbo].[ivs_orders_hist] altered%'
+FROM d WHERE _ivm_op IN ('C', 'R');
+----
+R	true
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM mv_t WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO mv_t t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
+  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE run_t = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE tt = (SELECT json_extract_string(_ivm_cursor, '$.sources.orders.time')::TIMESTAMP FROM d WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mv_t EXCEPT ALL SELECT * FROM truth_t())),
+       (SELECT count(*) FROM (SELECT * FROM truth_t() EXCEPT ALL SELECT * FROM mv_t));
+----
+0	0
 
 # ═══ 2. a view over a CDC-captured table ═════════════════════════════════════════════════════════════════════════
 

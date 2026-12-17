@@ -4,7 +4,7 @@ dbt_ivm_test:
   outputs:
     dev:
       type: duckdb
-      path: "{{ env_var('IVM_DBT_WORK') }}/ivm.duckdb"
+      path: "{{ env_var('IVM_DBT_DB', env_var('IVM_DBT_WORK') ~ '/ivm.duckdb') }}"
       schema: main
       threads: "{{ env_var('IVM_DBT_THREADS', '1') | int }}"
       config_options:

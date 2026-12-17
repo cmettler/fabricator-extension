@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import duckdb
 
@@ -87,14 +88,14 @@ def run(label, *args, expect, threads=1, vars_=None):
     return runs
 
 
-def verify(label, runs, totals_v2=False):
+def verify(label, runs, totals_v2=False, models=("seg_region", "seg_totals")):
     try:
-        verify_(label, runs, totals_v2)
+        verify_(label, runs, totals_v2, models)
     except duckdb.Error as e:
         check(f"{label}: targets readable", False, str(e).splitlines()[0])
 
 
-def verify_(label, runs, totals_v2):
+def verify_(label, runs, totals_v2, models):
     con = connect()
     try:
         truth_a = ("SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total "
@@ -103,6 +104,8 @@ def verify_(label, runs, totals_v2):
                    f"FROM ({truth_a}) GROUP BY segment")
         for name, target, truth in (("seg_region", "lake.main.seg_region", truth_a),
                                     ("seg_totals", "ivm.main.seg_totals", truth_b)):
+            if name not in models:
+                continue
             extra = con.execute(f"SELECT count(*) FROM (SELECT * FROM {target} EXCEPT ALL {truth})").fetchone()[0]
             missing = con.execute(f"SELECT count(*) FROM ({truth} EXCEPT ALL SELECT * FROM {target})").fetchone()[0]
             check(f"{label}: {name} equals its view", extra == 0 and missing == 0,
@@ -116,6 +119,55 @@ def verify_(label, runs, totals_v2):
             check(f"{label}: seg_totals' marker row holds its run", v == runs["seg_totals"]["run"], f"{v}")
     finally:
         con.close()
+
+
+# Why a loser of a two-runs-at-once round may fail: the compare-and-set of the Delta marker (the app transaction's
+# expected version) found another run there, or Delta's own check found the table moved under a change that does not
+# commute with this one.
+LOSER_REASONS = (r"transaction version conflict on '[^']*' for app 'fabricator\.ivm'", r"delta transaction conflict on")
+
+
+def race(label, model, barrier_ms=8000, reasons=LOSER_REASONS):
+    """Two dbt processes run `model` at once: their own DuckDB files, the Delta target (its marker) and the state
+    directory shared. The model's test hook (IVM_DBT_BARRIER_MS) holds each run after ivm_delta and before its
+    transaction, so both compute from the same committed run, and exactly one of them may commit."""
+    print(f"--- {label}: two dbt run -s {model} at once")
+    procs = []
+    for i in (1, 2):
+        tag = re.sub(r"\W+", "_", label) + f"_{i}"
+        env = dict(ENV, IVM_DBT_THREADS="1", IVM_DBT_DB=f"{WORK}/{tag}.duckdb", DBT_TARGET_PATH=f"{WORK}/target_{tag}",
+                   DBT_LOG_PATH=f"{WORK}/logs_{tag}", IVM_DBT_BARRIER_MS=str(barrier_ms))
+        cmd = [DBT, "--no-use-colors", "run", "-s", model, "--project-dir", str(HERE), "--profiles-dir", str(HERE)]
+        procs.append((time.time(), subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                    text=True, encoding="utf-8", errors="replace")))
+    outs, rcs, secs = [], [], []
+    for started, p in procs:
+        outs.append(p.communicate()[0])
+        rcs.append(p.returncode)
+        secs.append(time.time() - started)
+    computed = [re.search(rf"ivm \S+\.main\.{model}: computed ([CR]) run (\d+) base (\S+)", o) for o in outs]
+    print(f"  (exits {rcs}, {secs[0]:.1f} s and {secs[1]:.1f} s; computed from base "
+          f"{[c.group(3) if c else None for c in computed]})")
+    check(f"{label}: both runs computed their change", all(computed))
+    check(f"{label}: both computed from the same committed run",
+          all(computed) and computed[0].group(3) == computed[1].group(3))
+    check(f"{label}: exactly one run committed", sorted(rc == 0 for rc in rcs) == [False, True], f"exits {rcs}")
+    if sorted(rc == 0 for rc in rcs) != [False, True]:
+        for o in outs:
+            print(o[-3000:])
+        return {}
+    winner, loser = (0, 1) if rcs[0] == 0 else (1, 0)
+    reason = next((m.group(0) for r in reasons for m in [re.search(r, outs[loser])] if m), None)
+    print(f"  (the loser: {reason or outs[loser][-1500:]})")
+    check(f"{label}: the loser failed for a reason of the protocol", reason is not None)
+    runs = {}
+    for m in re.finditer(r"ivm (\S+)\.main\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
+                         outs[winner]):
+        runs[m.group(2)] = {"op": m.group(3), "run": int(m.group(4)), "changed": int(m.group(6)),
+                            "cursor": json.loads(m.group(7))}
+    check(f"{label}: the winner committed its computed run",
+          model in runs and computed[winner] is not None and runs[model]["run"] == int(computed[winner].group(2)))
+    return runs
 
 
 def change(*statements):
@@ -193,6 +245,23 @@ def main():
 
     runs = run("11 after that", expect={"seg_region": ("C", False), "seg_totals": ("C", False)})
     verify("11", runs)
+
+    # two runs of seg_region at once, after a change: one commits, the other is refused at COMMIT and leaves no
+    # version on the target; the next run goes on from the winner
+    change("UPDATE lake.main.orders SET amount = amount + 1 WHERE id = 14")
+    runs = race("12a two runs at once (an update)", "seg_region")
+    verify("12a", runs, models=("seg_region",))
+    change("INSERT INTO lake.main.orders VALUES (18, 3, 'apac', 2.75)", "DELETE FROM lake.main.orders WHERE id = 16")
+    runs = race("12b two runs at once (an insert and a delete)", "seg_region")
+    verify("12b", runs, models=("seg_region",))
+    # without a change neither commit touches a data file, so Delta's own check lets both through, and the
+    # compare-and-set of the marker (expected := the base run) is what refuses the second
+    runs = race("12c two runs at once (no change)", "seg_region", reasons=LOSER_REASONS[:1])
+    verify("12c", runs, models=("seg_region",))
+    runs = run("12d after them", expect={"seg_region": ("C", False), "seg_totals": ("C", True)})
+    verify("12d", runs)
+    runs = run("13 no change", expect={"seg_region": ("C", False), "seg_totals": ("C", False)})
+    verify("13", runs)
 
     print()
     if FAILURES:

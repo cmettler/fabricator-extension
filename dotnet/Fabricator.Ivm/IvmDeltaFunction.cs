@@ -327,9 +327,8 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
                     var identitiesOfRun = meta.TryGetValue("identities", out var ids) ? ReadCursors(ids) : null;
                     var invalidated = _sources
                         .Select(s => identitiesOfRun is not null && identitiesOfRun.TryGetValue(s.Alias, out var was)
-                                     && was is not null && was != identities[s.Alias]
-                            ? $"source '{s.Alias}' = '{s.Given}' was created again (its table was {was}, now "
-                              + $"{identities[s.Alias] ?? "none"})"
+                                     && was is not null && s.IdentityChanged(was, identities[s.Alias]) is { } changed
+                            ? $"source '{s.Alias}' = '{s.Given}' {changed}"
                             : s.Invalidated(cursorsOfRun.TryGetValue(s.Alias, out var c) ? c : null))
                         .FirstOrDefault(r => r is not null);
                     if (invalidated is not null)

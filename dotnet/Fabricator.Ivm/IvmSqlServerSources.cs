@@ -15,13 +15,15 @@ namespace Fabricator.Ivm;
 internal static class SqlServerSource
 {
     /// <summary><c>object_id@create_date</c> of the table (with <paramref name="temporal"/> also of its history table,
-    /// after a slash), or null when there is no such table.</summary>
+    /// after a slash, and the history table's <c>modify_date</c> after a <c>#</c>), or null when there is no such
+    /// table.</summary>
     internal static string? ObjectIdentity(string catalog, string schemaName, string table, bool temporal)
     {
         var objectName = Tsql.NString(Tsql.Ident(schemaName) + "." + Tsql.Ident(table));
         var sql = temporal
             ? "SELECT CONCAT(t.object_id, '@', CONVERT(varchar(27), t.create_date, 121), '/', h.object_id, '@', "
-              + "CONVERT(varchar(27), h.create_date, 121)) FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id "
+              + "CONVERT(varchar(27), h.create_date, 121), '#', CONVERT(varchar(27), h.modify_date, 121)) "
+              + "FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id "
               + $"WHERE t.object_id = OBJECT_ID({objectName})"
             : "SELECT CONCAT(o.object_id, '@', CONVERT(varchar(27), o.create_date, 121)) FROM sys.objects o "
               + $"WHERE o.object_id = OBJECT_ID({objectName})";
@@ -111,11 +113,40 @@ internal sealed class TemporalSource : IvmSource
 
     public override string Kind => "temporal";
 
-    /// <summary>The table's and its history table's <c>object_id@create_date</c>: dropped and created again, or given a
-    /// new history table, the run starts from the table (the old history, and with it the old rows' retractions, is
-    /// gone). Not seen: SYSTEM_VERSIONING switched off and on again over the SAME history table, whose changes in
-    /// between were never versioned.</summary>
+    /// <summary>The table's and its history table's <c>object_id@create_date</c>, and the history table's
+    /// <c>modify_date</c>: dropped and created again, or given a new history table, the run starts from the table (the
+    /// old history, and with it the old rows' retractions, is gone); see <see cref="IdentityChanged"/> for the
+    /// <c>modify_date</c>.</summary>
     public override string? Identity() => SqlServerSource.ObjectIdentity(Catalog, SchemaName, Table, temporal: true);
+
+    /// <summary>The objects first (created again); then the history table's <c>modify_date</c>. MEASURED (SQL Server
+    /// 2025): SYSTEM_VERSIONING switched off and on again over the SAME history table sets it on both tables, and what
+    /// changed in between is not in the history at all (an UPDATE leaves no old version, a DELETE no trace), so a run
+    /// reading on would keep the old rows' contributions. A column change and an index REBUILD or CREATE of the
+    /// history table set it too and reset as well (nothing was lost there); REORGANIZE, statistics and a new retention
+    /// period do not. A run recorded before the <c>modify_date</c> was part of the identity has none and is compared by
+    /// its objects only.</summary>
+    public override string? IdentityChanged(string was, string? now)
+    {
+        var (wasObjects, wasModified) = SplitModified(was);
+        var (nowObjects, nowModified) = SplitModified(now);
+        if (wasObjects != nowObjects)
+        {
+            return base.IdentityChanged(wasObjects!, nowObjects);
+        }
+
+        return wasModified is null || wasModified == nowModified
+            ? null
+            : $"had its history table {_history} altered (at {nowModified}, server time; the run recorded "
+              + $"{wasModified}): SYSTEM_VERSIONING switched off and on again leaves what changed in between out of "
+              + "the history (a column change or an index rebuild of the history table alters it too)";
+    }
+
+    private static (string? Objects, string? Modified) SplitModified(string? identity)
+    {
+        var hash = identity?.IndexOf('#', StringComparison.Ordinal) ?? -1;
+        return hash < 0 ? (identity, null) : (identity![..hash], identity[(hash + 1)..]);
+    }
 
     public override string CursorName => "time";
 

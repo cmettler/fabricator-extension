@@ -638,9 +638,10 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
   checked). MEASURED without the check: a temporal source dropped and created again left 4 rows of the old table's
   segments in the view, no error (their retractions went with the old history); a CDC source fails at the new capture
   instance's retention floor instead. Gate: `verify_ivm_sqlserver_sources` §1.5 (174 -> 196; the reset, the view equal to
-  the truth, and the next run incremental again), mutant (identities not compared) caught. Not seen: SYSTEM_VERSIONING
-  switched off and on over the same history table.
-- Two dbt runs of one model at the same time (the marker's compare-and-set decides; not run through dbt).
+  the truth, and the next run incremental again), mutant (identities not compared) caught.
+  ~~Not seen: SYSTEM_VERSIONING switched off and on over the same history table~~ **BUILT 2026-12-17**, §11.6 (the
+  history table's `modify_date` is part of the identity).
+- ~~Two dbt runs of one model at the same time~~ **MEASURED 2026-12-17**, §11.6: exactly one commits.
 - Column names are compared and keyed case-insensitively, but quoted mixed-case names are not tested; types of an
   existing target are not compared (a type change without a name change keeps the table).
 - Hooks run at the usual points; grants, docs persistence and contracts are not handled.
@@ -675,6 +676,59 @@ is). Also with 4 threads. Mutants caught: no PRIMARY KEY (run 1 fails), `table_o
 second model's source delivers no changes), a system-versioned target recreated on a full refresh (the identity check
 of step 4a fails). The Delta driver (100) and all IVM suites unchanged.
 
-Not measured here: two dbt runs of one model at the same time; a SQL Server CDC target (a target is never captured by
-us; CDC on a target would need `cdc.enable` after the create).
+Not measured here: a SQL Server CDC target (a target is never captured by us; CDC on a target would need `cdc.enable`
+after the create). Two runs of one model at the same time: §11.6.
 
+### 11.6 Two runs of one model at once; SYSTEM_VERSIONING switched off and on (2026-12-17)
+
+**Two dbt runs of one model at the same time.** Both drivers have rounds in which two dbt processes run the first model
+together. Each process has its own DuckDB file (`IVM_DBT_DB`, new in both profiles). The target, its marker and the
+state directory are shared, as in a real setup with two workers. A test hook in the model (`IVM_DBT_BARRIER_MS`: an
+in-transaction pre-hook, `fabricator_wait`) holds each run after `ivm_delta` and before its transaction, so both
+compute from the same committed run. The materialization logs `ivm <target>: computed <op> run <n> base <m> ...`
+before its transaction, so a run that loses still says which base it had.
+
+MEASURED, in every round both runs computed from the same base and exactly one committed. The target equals its view
+and its marker holds the winner's run. The next run is incremental and finds nothing left to do.
+- SQL Server target (2 rounds: after a temporal change, after a CDC change): the loser's MERGE waits on the
+  winner's row locks until the winner commits. Its marker UPDATE (`WHERE run = base`) then finds no row, and the
+  check fails with "the committed run of sql.dbo.sql_seg moved while this run was computed". No deadlock was seen;
+  both processes end together (~16 s with an 8 s hold).
+- Delta target (3 rounds): after an update, and after an insert plus a delete, Delta's own check refuses the loser
+  first ("delta transaction conflict"): both rewrote the same files. After no change, neither commit touches a data
+  file, Delta lets both through, and the marker's compare-and-set (`expected :=` the base run) refuses the second:
+  "transaction version conflict … for app 'fabricator.ivm'".
+
+The loser's snapshot stays in the state directory until a later committed run is newer than it; it is never read.
+
+**SYSTEM_VERSIONING switched off and on again over the same history table** (MEASURED, SQL Server 2025):
+- The objects stay the same (`object_id@create_date` of both tables unchanged), so the identity check of §11.4 did
+  not see it.
+- What changed in between is not in the history at all: an UPDATE leaves no old version, a DELETE leaves no trace.
+- MEASURED without a check, a run reading on keeps the old version's contribution: the view is one row off.
+- What sets the history table's `modify_date`:
+
+  | operation | sets it |
+  |---|---|
+  | switching SYSTEM_VERSIONING (on both tables) | yes |
+  | a column change | yes |
+  | `ALTER INDEX … REBUILD` on the history table | yes |
+  | `REORGANIZE` (also with `COMPRESS_ALL_ROW_GROUPS`) | no |
+  | `UPDATE STATISTICS` | no |
+  | a new retention period | no |
+  | a REBUILD of the current table | no (sets the current table's `modify_date`) |
+
+So the identity of a temporal source now carries the history table's `modify_date` (`…#<modify_date>`), and the run
+resets with its own reason: "had its history table … altered (at …, server time …): SYSTEM_VERSIONING switched off
+and on again leaves what changed in between out of the history". A REBUILD of the history table resets too, although
+nothing was lost: that is the price, and the suite pins it.
+
+A run recorded before has no `modify_date` and is compared by its objects only, so the change makes no existing
+state reset.
+
+Gate: `verify_ivm_sqlserver_sources` §1.6 (196 -> 245): REORGANIZE and statistics as the control (the run reads on),
+then off/update/delete/on (the reset, the view equal to the truth, the next run incremental), then a REBUILD (reset,
+pinned). The mutant that ignores the `modify_date` fails at the reset check; without that check the view is one row
+off.
+
+Drivers: SQL Server 132 -> 155 checks, Delta 100 -> 139. Mutant: the marker UPDATE without `AND run = base` lets both runs commit (exits [0, 0] in both SQL Server rounds). The target still equalled its view there, because both runs applied the same change as absolute values. What the compare-and-set prevents is a run computed from a superseded state committing over a newer one, with its marker and its state.

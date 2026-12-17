@@ -154,6 +154,54 @@ def verify(label, runs, totals_current=False):
         con.close()
 
 
+# Why a loser of a two-runs-at-once round may fail: its compare-and-set on the marker row found another run there (the
+# materialization's check), or SQL Server chose it as a deadlock victim while both merged the same rows.
+LOSER_REASONS = (r"the committed run of \S+ moved while this run was computed", r"(?i)deadlock")
+
+
+def race(label, model, barrier_ms=8000):
+    """Two dbt processes run `model` at once: their own DuckDB files, the target, its marker and the state directory
+    shared. The model's test hook (IVM_DBT_BARRIER_MS) holds each run after ivm_delta and before its transaction, so
+    both compute from the same committed run, and exactly one of them may commit. Returns the winner's run."""
+    print(f"--- {label}: two dbt run -s {model} at once")
+    procs = []
+    for i in (1, 2):
+        tag = re.sub(r"\W+", "_", label) + f"_{i}"
+        env = dict(ENV, IVM_DBT_THREADS="1", IVM_DBT_DB=f"{WORK}/{tag}.duckdb", DBT_TARGET_PATH=f"{WORK}/target_{tag}",
+                   DBT_LOG_PATH=f"{WORK}/logs_{tag}", IVM_DBT_BARRIER_MS=str(barrier_ms))
+        cmd = [DBT, "--no-use-colors", "run", "-s", model, "--project-dir", str(HERE), "--profiles-dir", str(HERE)]
+        procs.append((time.time(), subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                    text=True, encoding="utf-8", errors="replace")))
+    outs, rcs, secs = [], [], []
+    for started, p in procs:
+        outs.append(p.communicate()[0])
+        rcs.append(p.returncode)
+        secs.append(time.time() - started)
+    computed = [re.search(rf"ivm \S+\.\w+\.{model}: computed ([CR]) run (\d+) base (\S+)", o) for o in outs]
+    print(f"  (exits {rcs}, {secs[0]:.1f} s and {secs[1]:.1f} s; computed from base "
+          f"{[c.group(3) if c else None for c in computed]})")
+    check(f"{label}: both runs computed their change", all(computed))
+    check(f"{label}: both computed from the same committed run",
+          all(computed) and computed[0].group(3) == computed[1].group(3))
+    check(f"{label}: exactly one run committed", sorted(rc == 0 for rc in rcs) == [False, True], f"exits {rcs}")
+    if sorted(rc == 0 for rc in rcs) != [False, True]:
+        for o in outs:
+            print(mask(o[-3000:]))
+        return {}
+    winner, loser = (0, 1) if rcs[0] == 0 else (1, 0)
+    reason = next((m.group(0) for r in LOSER_REASONS for m in [re.search(r, outs[loser])] if m), None)
+    print(f"  (the loser: {reason or mask(outs[loser][-1500:])})")
+    check(f"{label}: the loser failed for a reason of the protocol", reason is not None)
+    runs = {}
+    for m in re.finditer(r"ivm (\S+)\.(\w+)\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
+                         outs[winner]):
+        runs[m.group(3)] = {"op": m.group(4), "run": int(m.group(5)), "changed": int(m.group(7)),
+                            "cursor": json.loads(m.group(8))}
+    check(f"{label}: the winner committed its computed run",
+          model in runs and computed[winner] and runs[model]["run"] == int(computed[winner].group(2)))
+    return runs
+
+
 def change(*statements, captured=0):
     """DuckDB statements against the test database; `captured` = change-table rows CDC must have captured after
     them (an INSERT or DELETE of customers adds one, an UPDATE two) before the next run may start."""
@@ -323,8 +371,20 @@ def main():
     runs = run("7b after that", expect={"sql_seg": ("C", False), "seg_totals": ("C", None)})
     verify("7b", runs, totals_current=True)
 
-    runs = run("8 no change", expect={"sql_seg": ("C", False), "seg_totals": ("C", False)})
-    verify("8", runs, totals_current=True)
+    # two runs of sql_seg at once, after a change of each source kind: one commits, the other is refused and leaves
+    # nothing on the server; the next run goes on from the winner
+    change("UPDATE sql.dbo.orders SET amount = amount + 1 WHERE id = 14")
+    runs = race("8a two runs at once (temporal change)", "sql_seg")
+    verify("8a", runs)
+    change("UPDATE sql.dbo.customers SET segment = 'gov' WHERE cust = 5", captured=2)
+    runs = race("8b two runs at once (CDC change)", "sql_seg")
+    verify("8b", runs)
+    runs = run("8c after them", expect={"sql_seg": ("C", False), "seg_totals": ("C", None)})
+    verify("8c", runs)
+    time.sleep(SEAL)
+
+    runs = run("9 no change", expect={"sql_seg": ("C", False), "seg_totals": ("C", False)})
+    verify("9", runs, totals_current=True)
 
     print()
     keep = os.environ.get("IVM_DBT_KEEP") == "1"

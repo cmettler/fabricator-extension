@@ -189,6 +189,11 @@ internal abstract class IvmSource
     /// itself identifies the instance (Delta, see <see cref="Invalidated"/>) or there is nothing to record.</summary>
     public virtual string? Identity() => null;
 
+    /// <summary>Why the source is no longer the instance a run recorded as <paramref name="was"/> (its
+    /// <see cref="Identity"/> then), or null when it still is. The reason follows "source 'alias' = 'given' ".</summary>
+    public virtual string? IdentityChanged(string was, string? now) =>
+        was == now ? null : $"was created again (its table was {was}, now {now ?? "none"})";
+
     /// <summary>Weights by Delta change type, which <c>cdc.changes</c> spells the same way: an insert or a
     /// postimage +1, a delete or a preimage -1.</summary>
     protected static long[] WeightsByChangeType(StringArray types)

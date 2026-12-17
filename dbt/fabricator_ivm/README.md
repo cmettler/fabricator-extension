@@ -38,3 +38,14 @@ GROUP BY cu.segment, o.region
   the model before it; the next run reads that change.
 - `--full-refresh` starts from nothing; a Delta target and a system-versioned SQL Server target keep their table (its
   rows are replaced in one transaction), so a model reading it stays incremental.
+- Two runs of one model at the same time (two dbt processes, one target, one state): exactly one commits. The other
+  fails, and leaves nothing on the target. Its error depends on the target:
+  - a row in `ivm_state`: "the committed run of ... moved while this run was computed";
+  - a Delta target: "delta transaction conflict" when both changed rows, "transaction version conflict" when neither
+    did.
+
+  Run it again; it goes on from the winner. Each run logs `ivm <target>: computed <op> run <n> base <m> ...` before
+  its transaction, so a failed run still says which committed run it was computed from.
+- A source that is a SQL Server system-versioned table starts from nothing when its history table was altered since
+  the last run: switching SYSTEM_VERSIONING off and on again leaves what changed in between out of the history. A
+  column change or an index REBUILD of the history table counts too; REORGANIZE and statistics do not.
