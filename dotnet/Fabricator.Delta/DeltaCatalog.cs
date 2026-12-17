@@ -6517,10 +6517,10 @@ public sealed partial class DeltaCatalog : IProviderCatalog
     /// here it matters more: a silently dropped <c>SET</c> leaves the author believing the table is being
     /// written one way while every later INSERT writes it another, and nothing says so until someone reads
     /// the files.</para>
-    /// <para>⚠ The CREATE-ONLY flags (deletion_vectors / row_tracking / change_data_feed /
-    /// in_commit_timestamps / column_mapping / variant_shredding) are refused BY NAME with the reason, because they are real
-    /// WITH options and the natural assumption is that SET can change them. They enable a table FEATURE
-    /// and need a protocol upgrade, which is what <c>delta.set_tblproperties</c> refuses them for too.</para>
+    /// <para>The table FEATURES (deletion_vectors / row_tracking / change_data_feed / in_commit_timestamps /
+    /// column_mapping / variant_shredding / type_widening, and <c>iceberg_compat</c> through
+    /// <see cref="IcebergCompatUpdates"/>) are SET options too: engineered-wood's AlterTablePropertiesAsync declares
+    /// the feature in the protocol in the same commit and refuses what Spark refuses on an existing table.</para>
     /// <para>⚠ A raw <c>fabricator.*</c> or <c>delta.*</c> property name passes through unchanged, which
     /// is the escape hatch for anything this list does not spell — the same surface
     /// <c>delta.set_tblproperties</c> offers, reachable now from DDL.</para>
@@ -6595,9 +6595,61 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                     + "parquet_row_groups_per_file, parquet_file_size_bytes, parquet_dictionary_size_limit, "
                     + "parquet_version, parquet_bloom_filter_columns, "
                     + "parquet_bloom_filter_false_positive_ratio, the features type_widening, deletion_vectors, "
-                    + "change_data_feed, row_tracking, in_commit_timestamps, column_mapping, variant_shredding — or a "
-                    + "raw 'fabricator.parquet.*' / 'delta.*' property name.");
+                    + "change_data_feed, row_tracking, in_commit_timestamps, column_mapping, variant_shredding, "
+                    + "iceberg_compat — or a raw 'fabricator.parquet.*' / 'delta.*' property name.");
         }
+    }
+
+    /// <summary>The properties <c>ALTER TABLE … SET (iceberg_compat = 'v1' | 'v2' | 'v3' | 'none')</c> and
+    /// <c>RESET (iceberg_compat)</c> change. One option, because the property depends on the VALUE (a version is its own
+    /// key, <c>delta.enableIcebergCompatV&lt;n&gt;</c>), as the CREATE WITH key of the same name.</summary>
+    /// <remarks>
+    /// <para>A version sets its key and REMOVES the other two, so <c>'v1'</c> to <c>'v2'</c> is one statement
+    /// (engineered-wood refuses two versions at once). <c>'none'</c> and RESET remove all three: engineered-wood then
+    /// drops <c>iceberg</c> from <c>delta.universalFormat.enabledFormats</c> as Spark does, and refuses to turn V3 off.</para>
+    /// <para><c>'v3'</c> also sets <c>delta.enableRowTracking = true</c> unless the statement names row tracking itself:
+    /// V3 requires it, and Spark sets it only when the property is ABSENT, while an existing table must have switched
+    /// row tracking off first (Spark's CheckNoRowTrackingBeforeUpgradeV3), which leaves it present as 'false'.</para>
+    /// <para>Everything else is engineered-wood's, as delta-spark enforces it on an existing table, and measured
+    /// (2026-12-17): V1/V2 refuse a table whose deletion vectors are enabled or were enabled before this commit, and
+    /// one whose files still carry a deletion vector (OPTIMIZE rewrites them); column mapping must be on or turned on
+    /// in the same statement (<c>column_mapping = 'name'</c>; Spark does not turn it on for an existing table).</para>
+    /// </remarks>
+    private static List<KeyValuePair<string, string?>> IcebergCompatUpdates(string? value, IReadOnlyCollection<string> names)
+    {
+        if (names.Any(n => n.StartsWith("delta.enableIcebergCompat", StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException(
+                "ALTER TABLE: iceberg_compat and a 'delta.enableIcebergCompatV<n>' property in one statement; name the "
+                + "version once.");
+        }
+        string[] keys =
+        {
+            EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV1Key,
+            EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV2Key,
+            EngineeredWood.DeltaLake.Schema.IcebergCompat.EnableV3Key,
+        };
+        string? target = value?.Trim().ToLowerInvariant() switch
+        {
+            null or "none" or "false" => null,
+            "v1" or "1" => keys[0],
+            "v2" or "2" => keys[1],
+            "v3" or "3" => keys[2],
+            _ => throw new ArgumentException(
+                $"ALTER TABLE SET (iceberg_compat): unknown version '{value}' (expected 'v1', 'v2', 'v3' or 'none')."),
+        };
+        var updates = new List<KeyValuePair<string, string?>>(4);
+        foreach (var key in keys)
+        {
+            updates.Add(new KeyValuePair<string, string?>(key, key == target ? "true" : null));
+        }
+        if (target == keys[2]
+            && !names.Any(n => n.Equals("row_tracking", StringComparison.OrdinalIgnoreCase)
+                               || n.Equals("delta.enableRowTracking", StringComparison.OrdinalIgnoreCase)))
+        {
+            updates.Add(new KeyValuePair<string, string?>("delta.enableRowTracking", "true"));
+        }
+        return updates;
     }
 
     public void AlterTable(AlterTableSpec spec, IReadOnlyList<string> schemaPath, string t, Field? c)
@@ -6858,8 +6910,14 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                     ? (IEnumerable<string>)spec.RequireResetOptions()
                     : spec.RequireOptions().Keys;
                 var updates = new List<KeyValuePair<string, string?>>();
-                foreach (var name in names)
+                var nameList = names.ToList();
+                foreach (var name in nameList)
                 {
+                    if (name.Equals("iceberg_compat", StringComparison.OrdinalIgnoreCase))
+                    {
+                        updates.AddRange(IcebergCompatUpdates(reset ? null : spec.RequireOptions()[name], nameList));
+                        continue;
+                    }
                     // RESET is SET with a null value — the UNSET spelling SetTableProperties already takes,
                     // which is why removing an override needs no second mechanism.
                     var property = TableOptionProperty(name, reset ? "RESET" : "SET");

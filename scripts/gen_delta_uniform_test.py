@@ -248,6 +248,137 @@ for compat in ("v2", "v3"):
     w(TAB.join(["0", "0", "5", "2"]))
     w("")
 
+# ---- UniForm turned on for an EXISTING table: ALTER TABLE ... SET (iceberg_compat = ..., UniForm) -------------------
+# The table is written first without IcebergCompat (its files carry no Iceberg field ids, and a table without column
+# mapping no materialized partition values either), then switched. engineered-wood's converter writes ONE snapshot for
+# the state at the switch (measured), then one per data-changing commit as above.
+ALTER_PRE = 3  # STEPS[0..2] (two INSERTs and a DELETE) run before the switch
+
+
+def compare(t, p, n, snaps, v3):
+    c = counts("m")
+    cols = ["0", "0"] + [str(x) for x in c] + [str(snaps)]
+    q = (f"SELECT (SELECT count(*) FROM (SELECT * FROM {t} EXCEPT ALL SELECT * FROM iceberg_scan('{p}'))), "
+         f"(SELECT count(*) FROM (SELECT * FROM iceberg_scan('{p}') EXCEPT ALL SELECT * FROM {t})), "
+         f"(SELECT count(*) FROM iceberg_scan('{p}')), "
+         f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region = 'US'), "
+         f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE region IS NULL), "
+         f"(SELECT count(*) FROM iceberg_scan('{p}') WHERE amount > 50), "
+         f"(SELECT count(*) FROM iceberg_snapshots('{p}'))")
+    if v3:
+        # the rows from before the switch too: their Iceberg _row_id is the Delta row id they already had
+        q += (f", (SELECT count(*) FILTER (WHERE d.__delta_row_id = i._row_id) FROM "
+              f"(SELECT id, __delta_row_id FROM r_{n}.main.{n}) d JOIN (SELECT id, _row_id FROM iceberg_scan('{p}')) i "
+              f"USING (id))")
+        cols.append(str(c[0]))
+        w("statement ok")
+        w(f"SELECT fabricator_refresh_cache('r_{n}');")
+        w("")
+    w("query " + "I" * len(cols))
+    w(q + ";")
+    w("----")
+    w(TAB.join(cols))
+    w("")
+
+
+def refuse(stmt, msg):
+    w("statement error")
+    w(stmt + ";")
+    w("----")
+    w(msg)
+    w("")
+
+
+w("statement ok")
+w("ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/un' AS ln (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}', "
+  "deletion_vectors false, column_mapping 'none');")
+w("")
+UF = "\"delta.universalFormat.enabledFormats\" = 'iceberg'"
+for n, cat, rdir, part, v3, what in (
+        ("a_v2_none_p", "ln", "un", True, False,
+         "a table without column mapping and without deletion vectors, partitioned: column_mapping = 'name' in the "
+         "same statement"),
+        ("a_v2_dv_np", "l", "u", False, False,
+         "a table with deletion vectors in its files: deletion vectors off first, then OPTIMIZE rewrites the files"),
+        ("a_v3_p", "l", "u", True, True,
+         "IcebergCompatV3: row tracking switched off first (Spark's rule), the switch turns it on again")):
+    t = f"{cat}.main.{n}"
+    p = "${FABRICATOR_DELTA_WRITE_DIR}/" + rdir + "/" + n
+    w("# " + "=" * 108)
+    w(f"# {sec}. UniForm turned on for an existing table by ALTER TABLE SET (iceberg_compat = ...): {what}.")
+    w("# " + "=" * 108)
+    sec += 1
+    w("statement ok")
+    w(f"CREATE TABLE {t} ({COLS})" + (" PARTITIONED BY (region)" if part else "") + ";")
+    w("")
+    if v3:
+        w("statement ok")
+        w(f"ATTACH '${{FABRICATOR_DELTA_WRITE_DIR}}/u' AS r_{n} (TYPE fabricator, PROVIDER 'delta', native_read true);")
+        w("")
+    local.execute(f"DROP TABLE IF EXISTS m; CREATE TABLE m ({COLS})")
+    for i, (what_s, s) in enumerate(STEPS[:ALTER_PRE]):
+        w(f"# {n} step {i} (before the switch): {what_s}")
+        w("statement ok")
+        w(s.format(t=t) + ";")
+        w("")
+        local.execute(s.format(t="m"))
+    w("# no Iceberg metadata yet")
+    w("query I")
+    w(f"SELECT count(*) FROM glob('{p}/metadata/*');")
+    w("----")
+    w("0")
+    w("")
+    if n == "a_v2_none_p":
+        refuse(f"ALTER TABLE {t} SET (iceberg_compat = 'v2', {UF})",
+               "Iceberg compatibility requires column mapping to be enabled in 'name' or 'id' mode.")
+        enable = f"ALTER TABLE {t} SET (iceberg_compat = 'v2', column_mapping = 'name', {UF})"
+    elif n == "a_v2_dv_np":
+        # (on a table whose files carry none, the refusal is that deletion vectors must have been off BEFORE this
+        # commit: verify_delta_tblproperties section 11)
+        refuse(f"ALTER TABLE {t} SET (iceberg_compat = 'v2', deletion_vectors = false, {UF})",
+               "cannot be enabled while data files carry deletion vectors")
+        w("statement ok")
+        w(f"ALTER TABLE {t} SET (deletion_vectors = false);")
+        w("")
+        refuse(f"ALTER TABLE {t} SET (iceberg_compat = 'v2', {UF})",
+               "cannot be enabled while data files carry deletion vectors")
+        w("statement ok")
+        w(f"SELECT fabricator_exec('l', 'OPTIMIZE main.{n}');")
+        w("")
+        enable = f"ALTER TABLE {t} SET (iceberg_compat = 'v2', {UF})"
+    else:
+        refuse(f"ALTER TABLE {t} SET (iceberg_compat = 'v3', {UF})",
+               "cannot be enabled on an existing table whose row tracking is already enabled.")
+        w("statement ok")
+        w(f"ALTER TABLE {t} SET (row_tracking = false);")
+        w("")
+        enable = f"ALTER TABLE {t} SET (iceberg_compat = 'v3', {UF})"
+    w("# the switch: the converter writes the Iceberg table at once")
+    w("statement ok")
+    w(enable + ";")
+    w("")
+    snaps = 1
+    compare(t, p, n, snaps, v3)
+    for i, (what_s, s) in enumerate(STEPS[ALTER_PRE:], start=ALTER_PRE):
+        w(f"# {n} step {i}: {what_s}")
+        w("statement ok")
+        if s == "OPTIMIZE":
+            w(f"SELECT fabricator_exec('{cat}', 'OPTIMIZE main.{n}');")
+        else:
+            w(s.format(t=t) + ";")
+            local.execute(s.format(t="m"))
+        w("")
+        if not s.startswith("ALTER"):
+            snaps += 1
+        compare(t, p, n, snaps, v3)
+    w(f"# format version {'3' if v3 else '2'} throughout; the protocol declares the feature")
+    w("query II")
+    w(f"SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('{p}/metadata/v*.metadata.json')), "
+      f"(SELECT count(*) FROM read_text('{p}/_delta_log/*.json') WHERE content LIKE '%\"icebergCompatV{'3' if v3 else '2'}\"%') > 0;")
+    w("----")
+    w(TAB.join(["3" if v3 else "2", "true"]))
+    w("")
+
 w("# " + "=" * 108)
 w(f"# {sec}. The control: the same table without the UniForm property gets no Iceberg metadata at all.")
 w("# " + "=" * 108)

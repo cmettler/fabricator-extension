@@ -842,6 +842,40 @@ The `replace` shortcut and the inconsistent-lineage refusal are not gated (no wr
 Not measured: equality deletes (no writer in the rig produces them), a table upgraded from v2, an expired `s1`, the
 memory of a large compaction window (every carried-over id is held in a set), Fabric's OneLake catalog.
 
+## 0o. IcebergCompat and UniForm switched on for an existing Delta table (2026-12-17, EW `90b849fc`)
+
+`ALTER TABLE … SET (iceberg_compat = 'v1' | 'v2' | 'v3' | 'none')` and `RESET (iceberg_compat)` on the Delta provider
+(`DeltaCatalog.IcebergCompatUpdates`), on top of the table-properties fix that routes ALTER SET through
+engineered-wood's `AlterTablePropertiesAsync` (EW #1147, known-limitations 1.41). A version sets its key and removes
+the other two (V1 → V2 in one statement; EW refuses two at once); `'none'` and RESET remove all three, and EW then
+drops `iceberg` from `delta.universalFormat.enabledFormats` as Spark does. `'v3'` also sets `delta.enableRowTracking =
+true` unless the statement names row tracking. UniForm is the plain property beside it, as at CREATE.
+
+Measured first with the raw keys (2026-12-17), every rule engineered-wood's, as delta-spark 4.4 enforces it:
+
+- V1/V2 refuse deletion vectors that are enabled OR were enabled before the commit, so switching them off in the
+  same statement is refused; a table whose files carry a deletion vector is refused until they are rewritten
+  (`OPTIMIZE` does it). Our catalog default has deletion vectors on, so V2 on a default table is two statements.
+- Column mapping must be on or turned on in the same statement; Spark does not turn it on for an existing table
+  (`RequireColumnMapping`, `autoEnableOnExistingTable = false`, read in delta `f7baebd16`), so neither do we.
+- V3 is refused on a table whose row tracking is ENABLED ("disable row tracking first", Spark's
+  CheckNoRowTrackingBeforeUpgradeV3) and also when the commit leaves it `false` ("V3 requires row tracking"); Spark
+  sets the property only when it is absent. The way through: `row_tracking = false` in one statement, then V3
+  with row tracking `true` (what `'v3'` adds). V3 cannot be switched off. V2 → V3 on a table whose files carry no
+  row ids is refused (no backfill).
+- The converter runs at the ALTER: ONE Iceberg snapshot for the table as it stands, then one per commit. DuckDB's
+  `iceberg_scan` reads the files written before the switch exactly as the Delta provider does: files without Iceberg
+  field ids (a table that had no column mapping), partition values from the manifests (no materialized partition
+  columns in those files, filter on the partition column included), the pre-switch deletion vector on V3; under V3
+  the pre-switch rows' `_row_id` is their Delta row id (89 of 89).
+
+Gates: `verify_delta_tblproperties` §11 (hermetic: config, protocol, refusals, the converter's metadata.json and
+format version; 195 → 250), four mutants caught (other versions kept, RESET removing nothing, no row tracking for V3,
+the raw-key check gone); `verify_delta_uniform` gained a section per variant (V2 on a partitioned table without
+column mapping, V2 with deletion-vector files after OPTIMIZE, V3) with `iceberg_scan` against the Delta read after
+every statement (802 → 1040, both engines). Not measured: OneLake (no converter there; OneLake converts itself),
+S3 (the converter is the same as at CREATE), a table Spark wrote.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:

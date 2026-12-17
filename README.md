@@ -4979,6 +4979,18 @@ CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY
 - Refused at CREATE: V1/V2 with deletion vectors (they are on by default, so V2 needs `deletion_vectors = false`),
   `column_mapping = 'none'`, V1 with a map or list column, and the property spelling
   `"delta.enableIcebergCompatV2"` (use the key).
+- **On an existing table**, `ALTER TABLE … SET (iceberg_compat = 'v1' | 'v2' | 'v3')` sets that version and removes
+  another one (V1 → V2 is one statement); `'none'` or `RESET (iceberg_compat)` removes it, and with it `iceberg`
+  from `"delta.universalFormat.enabledFormats"`. Spark's rules for an existing table apply (engineered-wood enforces
+  them):
+  - V1/V2: deletion vectors switched off in an EARLIER statement, and no data file still carrying one (`OPTIMIZE`
+    rewrites those);
+  - column mapping on, or turned on in the same statement with `column_mapping = 'name'` (⚠ for good: it cannot be
+    switched off again, and SQL Server's DELTA reader refuses a column-mapped table);
+  - V3: row tracking switched off in an earlier statement (the switch turns it on again), and data files that carry
+    row ids, i.e. a table that had row tracking from its creation (the catalog default); V3 cannot be switched off.
+  - The files already written stay as they are. The first statement that reaches the switch is refused with the
+    rule it breaks, and nothing is written.
 - **Every write to such a table goes through engineered-wood's writer, whatever `native_write` says**: DuckDB's
   Parquet writer leaves partition columns out of the files. engineered-wood itself marks the table as one whose data
   files it must write (`SupportsExternalDataFileCommit = false`, as for identity columns, CHECK constraints,
@@ -5017,6 +5029,22 @@ SELECT *, _row_id FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
   partition filters and NULL partitions included, with column mapping `'name'` and `'id'`; on V3 every row's
   `_row_id` equals its `__delta_row_id`.
 - Refused at CREATE without `iceberg_compat`.
+- **On an existing table** in one `ALTER TABLE` statement, after the steps IcebergCompat needs there (see above):
+
+  ```sql
+  -- a table created with the catalog defaults (deletion vectors, column mapping 'name', row tracking)
+  ALTER TABLE lake.main.t SET (deletion_vectors = false);
+  SELECT fabricator_exec('lake', 'OPTIMIZE main.t');   -- only when its files carry deletion vectors
+  ALTER TABLE lake.main.t SET (iceberg_compat = 'v2', "delta.universalFormat.enabledFormats" = 'iceberg');
+  -- or V3, which keeps deletion vectors
+  ALTER TABLE lake.main.t3 SET (row_tracking = false);
+  ALTER TABLE lake.main.t3 SET (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+  ```
+
+  The converter writes the Iceberg table at that ALTER, as one snapshot for the table as it stands, then one per
+  commit. Measured on both engines (V2 on a partitioned table without column mapping, V2 after OPTIMIZE, V3): the
+  files written before the switch read through `iceberg_scan` exactly as through the Delta provider, partition
+  values and filters included, and on V3 the rows from before the switch keep their row id as `_row_id`.
 - Every Delta commit that changes data becomes its own Iceberg snapshot (an ALTER adds none), so Iceberg's history
   follows Delta's. A conversion that finds commits it missed replays them one by one; it brings Iceberg to the
   Delta table in ONE snapshot instead when more than 100 are pending, the table was never converted, a commit file
@@ -5440,7 +5468,9 @@ ALTER TABLE lake.events RESET (parquet_compression);
   alike.
 - An **unknown option is refused**, never ignored.
 - The **feature flags** of the `WITH` clause are `SET` options too (`deletion_vectors`, `change_data_feed`,
-  `row_tracking`, `in_commit_timestamps`, `column_mapping`, `variant_shredding`, `type_widening`): the commit
+  `row_tracking`, `in_commit_timestamps`, `column_mapping`, `variant_shredding`, `type_widening`, and
+  `iceberg_compat` — what an existing table needs for it is under **IcebergCompat** in
+  [Delta Lake provider](#delta-lake-provider)): the commit
   declares the feature in the table's protocol, as Spark's `ALTER TABLE … SET TBLPROPERTIES` does, and the same
   holds for a raw `"delta.enable…"` name and for `set_tblproperties`. What Spark refuses is refused: column mapping
   only goes from `none` to `name`, row tracking needs data files that already carry row ids, and keys the table

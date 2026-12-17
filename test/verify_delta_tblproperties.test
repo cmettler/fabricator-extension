@@ -870,3 +870,204 @@ ALTER TABLE ft.main.p RESET (parquet_compression);
 
 statement ok
 DETACH ft;
+
+# ============================================================================================================
+# 11. ALTER TABLE SET (iceberg_compat = 'v1' | 'v2' | 'v3' | 'none') / RESET (iceberg_compat) on an existing table:
+#     the version's key is set and the other two removed (RESET and 'none' remove all three), 'v3' also turns row
+#     tracking on; the rest is engineered-wood's, as delta-spark enforces it on an existing table. The Iceberg side,
+#     read by DuckDB's iceberg extension after every step: verify_delta_uniform.test (gated, network).
+# ============================================================================================================
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/icc' AS icc (TYPE fabricator, PROVIDER 'delta');
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/icn' AS icn (TYPE fabricator, PROVIDER 'delta', deletion_vectors false, column_mapping 'none');
+
+statement ok
+CREATE MACRO last_config(dir) AS TABLE
+  SELECT json_extract(j, '$.metaData.configuration') AS c
+  FROM read_ndjson_objects(dir || '/_delta_log/*.json', filename = true) t(j, f)
+  WHERE json_extract(j, '$.metaData') IS NOT NULL ORDER BY f DESC LIMIT 1;
+
+statement ok
+CREATE TABLE icn.main.b AS SELECT range::INTEGER AS id, 'x' || range AS s FROM range(5);
+
+# column mapping must be on, or turned on in the same statement (Spark does not turn it on for an existing table)
+statement error
+ALTER TABLE icn.main.b SET (iceberg_compat = 'v1');
+----
+Iceberg compatibility requires column mapping to be enabled in 'name' or 'id' mode.
+
+statement ok
+ALTER TABLE icn.main.b SET (iceberg_compat = 'v1', column_mapping = 'name');
+
+query TTT
+SELECT c->>'delta.enableIcebergCompatV1', c->>'delta.columnMapping.mode', c->>'delta.enableIcebergCompatV2'
+FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/icn/b');
+----
+true	name	NULL
+
+query T
+SELECT list_contains(json_extract_string(p, '$.writerFeatures[*]'), 'icebergCompatV1') FROM last_protocol('${FABRICATOR_DELTA_WRITE_DIR}/icn/b');
+----
+true
+
+# no UniForm asked for: no Iceberg metadata
+query I
+SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/icn/b/metadata/*');
+----
+0
+
+# v1 -> v2 in one statement (engineered-wood refuses two versions at once); with UniForm the converter writes the
+# Iceberg table at the ALTER itself
+statement ok
+ALTER TABLE icn.main.b SET (iceberg_compat = 'v2', "delta.universalFormat.enabledFormats" = 'iceberg');
+
+query TTT
+SELECT c->>'delta.enableIcebergCompatV1', c->>'delta.enableIcebergCompatV2', c->>'delta.universalFormat.enabledFormats'
+FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/icn/b');
+----
+NULL	true	iceberg
+
+query II
+SELECT count(*) > 0, max(((content::JSON)->>'format-version')::INTEGER)
+FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/icn/b/metadata/v*.metadata.json');
+----
+true	2
+
+# the data is untouched and the table still reads
+query II
+SELECT count(*), string_agg(s, ',' ORDER BY id) FROM icn.main.b;
+----
+5	x0,x1,x2,x3,x4
+
+statement error
+ALTER TABLE icn.main.b SET (iceberg_compat = 'v9');
+----
+unknown version 'v9' (expected 'v1', 'v2', 'v3' or 'none')
+
+statement error
+ALTER TABLE icn.main.b SET (iceberg_compat = 'v2', "delta.enableIcebergCompatV1" = 'false');
+----
+name the version once
+
+# RESET removes the version and, as Spark does, iceberg from enabledFormats
+statement ok
+ALTER TABLE icn.main.b RESET (iceberg_compat);
+
+query TT
+SELECT c->>'delta.enableIcebergCompatV2', c->>'delta.universalFormat.enabledFormats' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/icn/b');
+----
+NULL	NULL
+
+# 'none' on a table without IcebergCompat is no error
+statement ok
+ALTER TABLE icn.main.b SET (iceberg_compat = 'none');
+
+# --- a table with deletion vectors enabled (the catalog default), its files carrying none -----------------------
+statement ok
+CREATE TABLE icc.main.d AS SELECT range::INTEGER AS id FROM range(10);
+
+statement error
+ALTER TABLE icc.main.d SET (iceberg_compat = 'v2');
+----
+'delta.enableDeletionVectors' must be false
+
+# switching them off in the same statement is not enough: they must have been off BEFORE it (delta-spark's rule)
+statement error
+ALTER TABLE icc.main.d SET (iceberg_compat = 'v2', deletion_vectors = false);
+----
+must have been false before this commit.
+
+statement ok
+ALTER TABLE icc.main.d SET (deletion_vectors = false);
+
+statement ok
+ALTER TABLE icc.main.d SET (iceberg_compat = 'v2');
+
+query TT
+SELECT c->>'delta.enableIcebergCompatV2', c->>'delta.enableDeletionVectors' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/icc/d');
+----
+true	false
+
+# --- a table whose files carry a deletion vector: OPTIMIZE rewrites them ----------------------------------------
+statement ok
+CREATE TABLE icc.main.d2 (id INTEGER);
+
+statement ok
+INSERT INTO icc.main.d2 SELECT range FROM range(10);
+
+statement ok
+INSERT INTO icc.main.d2 SELECT range FROM range(10, 20);
+
+statement ok
+DELETE FROM icc.main.d2 WHERE id % 3 = 0;
+
+statement ok
+ALTER TABLE icc.main.d2 SET (deletion_vectors = false);
+
+statement error
+ALTER TABLE icc.main.d2 SET (iceberg_compat = 'v2');
+----
+cannot be enabled while data files carry deletion vectors
+
+statement ok
+SELECT fabricator_exec('icc', 'OPTIMIZE main.d2');
+
+statement ok
+ALTER TABLE icc.main.d2 SET (iceberg_compat = 'v2');
+
+query II
+SELECT count(*), sum(id) FROM icc.main.d2;
+----
+13	127
+
+# --- IcebergCompatV3: a table with row tracking enabled (the catalog default) switches it off first -------------
+statement ok
+CREATE TABLE icc.main.e AS SELECT range::INTEGER AS id FROM range(10);
+
+statement error
+ALTER TABLE icc.main.e SET (iceberg_compat = 'v3');
+----
+cannot be enabled on an existing table whose row tracking is already enabled.
+
+statement ok
+ALTER TABLE icc.main.e SET (row_tracking = false);
+
+# the statement's own row_tracking = false is kept, and refused
+statement error
+ALTER TABLE icc.main.e SET (iceberg_compat = 'v3', row_tracking = false);
+----
+IcebergCompatV3 requires row tracking
+
+# otherwise 'v3' turns it on again (V3 requires it; Spark sets it only when the property is absent)
+statement ok
+ALTER TABLE icc.main.e SET (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+
+query TTT
+SELECT c->>'delta.enableIcebergCompatV3', c->>'delta.enableRowTracking', c->>'delta.universalFormat.enabledFormats'
+FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/icc/e');
+----
+true	true	iceberg
+
+query I
+SELECT max(((content::JSON)->>'format-version')::INTEGER) FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/icc/e/metadata/v*.metadata.json');
+----
+3
+
+# V3 stays on
+statement error
+ALTER TABLE icc.main.e SET (iceberg_compat = 'none');
+----
+IcebergCompatV3 cannot be disabled
+
+statement error
+ALTER TABLE icc.main.e RESET (iceberg_compat);
+----
+IcebergCompatV3 cannot be disabled
+
+statement ok
+DETACH icc;
+
+statement ok
+DETACH icn;
