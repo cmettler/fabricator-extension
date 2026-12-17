@@ -4498,8 +4498,7 @@ table*, so a stray `SET` in someone's session must not silently change a table's
 remains the per-statement escape hatch.
 
 ⚠ A `CREATE OR REPLACE` **inherits** the declaration and cannot **change** it: its `WITH` applies to that
-statement's write only. (Same as every create flag — `deletion_vectors` and friends are also fixed at
-creation.) To change a declaration, use
+statement's write only. To change a declaration, use `ALTER TABLE … SET (…)` (below) or
 `SELECT * FROM lake.delta.set_tblproperties('main.t', '{"fabricator.parquet.compression":"gzip"}')` (a table function, so it needs the `FROM`).
 A bare `CREATE TABLE ... WITH (<tuning>)` with no `AS SELECT` is still refused — there is no write for it to
 apply to.
@@ -4872,8 +4871,10 @@ principal wins even if `PROVIDER` says something else:
 >
 > The same applies to a column invariant (`delta.invariants`) and to generated columns. Note
 > `CREATE OR REPLACE TABLE` is **not** an escape — it replaces the data and carries the declaration forward.
-> fabricator does not create constrained tables itself (`CREATE TABLE … CHECK (…)` is unsupported), so this
-> is about tables another engine wrote.
+> `CREATE TABLE … CHECK (…)` is unsupported; a constraint is added to an existing table with
+> `SELECT * FROM lake.delta.set_tblproperties('main.t', '{"delta.constraints.pos":"id > 0"}')`, which first
+> checks the rows the table holds and refuses with their count if any violates it (Spark's
+> `ALTER TABLE … ADD CONSTRAINT`), in a call of its own.
 
 > ### ⚠ Creating a table AND filling it is two commits, not one
 >
@@ -5437,10 +5438,14 @@ ALTER TABLE lake.events RESET (parquet_compression);
   statement `WITH` → table property → `SET delta_write_options` → ATTACH default → engine default.
 - A **list literal** (`['a','b']`) is accepted wherever a comma-separated list is, in `WITH` and `SET`
   alike.
-- An **unknown option is refused**, never ignored. So are the create-only feature flags
-  (`deletion_vectors`, `row_tracking`, `change_data_feed`, `in_commit_timestamps`, `column_mapping`,
-  `variant_shredding`):
-  they enable a table feature that needs a protocol upgrade, and the error says so.
+- An **unknown option is refused**, never ignored.
+- The **feature flags** of the `WITH` clause are `SET` options too (`deletion_vectors`, `change_data_feed`,
+  `row_tracking`, `in_commit_timestamps`, `column_mapping`, `variant_shredding`, `type_widening`): the commit
+  declares the feature in the table's protocol, as Spark's `ALTER TABLE … SET TBLPROPERTIES` does, and the same
+  holds for a raw `"delta.enable…"` name and for `set_tblproperties`. What Spark refuses is refused: column mapping
+  only goes from `none` to `name`, row tracking needs data files that already carry row ids, and keys the table
+  manages itself cannot be set. Switching a feature off leaves it in the protocol (files written while it was on
+  may need it).
 - A raw property name passes through (`SET ("fabricator.parquet.compression" = 'gzip')`), which is the
   escape hatch for anything the vocabulary above does not spell — the same surface
   `<catalog>.delta.set_tblproperties` offers, reachable from DDL.

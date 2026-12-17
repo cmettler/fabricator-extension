@@ -537,6 +537,23 @@ Found on the way, NOT fixed: a table created in a schema that the ATTACH's `sche
 right after its CREATE (`Table with name x does not exist!` on the next statement; the table exists on the server).
 Measured on 0.2.21 and on the fixed build alike; an existing table in such a schema is reached by name.
 
+### ~~1.41~~ FIXED 2026-12-17 — a feature property set on an existing Delta table left its protocol behind
+
+`ALTER TABLE t SET ("delta.enableDeletionVectors" = 'true')` (a raw property name, accepted since ABI v92) wrote the
+property into the table's configuration and nothing into its protocol: measured on 0.2.21, a table created with
+`deletion_vectors = false` stayed at protocol (1, 2), and its next DELETE wrote a deletion vector into it. A reader
+that trusts the protocol may then return the deleted rows; ours read them right. The same path took the other
+feature keys (change data feed, row tracking, in-commit timestamps, column mapping) without their protocol, and
+`set_tblproperties` / ALTER set a `delta.constraints.<name>` without checking the rows the table held or raising the
+protocol to the writer version CHECK constraints need. Now both `set_tblproperties` and `ALTER TABLE … SET/RESET`
+go through engineered-wood's `AlterTablePropertiesAsync` (Spark's `ALTER TABLE … SET/UNSET TBLPROPERTIES`): a
+feature property declares the feature in the same commit, what Spark refuses is refused (column mapping other than
+`none` to `name`, row tracking on files without row ids, managed keys), and a constraint key goes through
+`AddConstraintAsync` (rows checked first, `checkConstraints` declared) in a call of its own. Behaviour change: the
+feature keys used to be refused on an existing table and now enable the feature; a constraint that the rows violate
+is refused. Gate: `verify_delta_tblproperties` §10 (both engines); mutants (the old configuration-only commit,
+constraints not routed, an unset requiring the key) caught.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

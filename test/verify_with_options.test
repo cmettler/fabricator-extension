@@ -1152,9 +1152,18 @@ ALTER TABLE lake.main.opts RESET (nonsense);
 ----
 unknown table option
 
-# A CREATE-ONLY feature flag is refused BY NAME with the reason, because it IS a real WITH option and the
-# natural assumption is that SET can change it.
-statement error
+# A feature flag of the WITH clause is a SET option too (since 2026-12-17): engineered-wood's
+# AlterTablePropertiesAsync declares the feature in the protocol in the same commit, and refuses what Spark
+# refuses — here a column-mapping change other than 'none' to 'name' (verify_delta_tblproperties §10 has the rest).
+statement ok
 ALTER TABLE lake.main.opts SET (deletion_vectors = true);
+
+query T
+SELECT value FROM lake.delta.tblproperties('opts') WHERE property = 'delta.enableDeletionVectors';
 ----
-enables a table FEATURE
+true
+
+statement error
+ALTER TABLE lake.main.opts SET (column_mapping = 'id');
+----
+column mapping

@@ -9,6 +9,8 @@
 #              partitioned / identity / variant / nested-mapped tables keep the bin-pack fallback.
 # group: [fabricator]
 
+require json
+
 require fabricator
 
 require parquet
@@ -717,8 +719,26 @@ CREATE TABLE lake.main.rspark SORTED BY (k) AS SELECT i::BIGINT AS id, (99 - i):
 statement ok
 INSERT INTO lake.main.rspark SELECT i::BIGINT, (99 - i)::BIGINT FROM range(50, 100) r(i);
 
+# The Spark-style names are written the way a Spark-written table has them: in a metaData commit of their own
+# (the table's latest metaData with the two names changed). Neither set_tblproperties nor ALTER TABLE SET may
+# change them (Spark and engineered-wood refuse: the table manages them), so the fixture writes the commit itself.
+# The version written is the next one, which the count before it pins (a COPY onto an existing commit
+# file would REPLACE it: measured, the INSERT's rows vanished).
+query I
+SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/clustopt/rspark/_delta_log/*.json');
+----
+3
+
 statement ok
-SELECT * FROM lake.delta.set_tblproperties('main.rspark', '{"delta.rowTracking.materializedRowIdColumnName":"_row-id-col-spark","delta.rowTracking.materializedRowCommitVersionColumnName":"_row-commit-version-col-spark"}');
+COPY (SELECT json_merge_patch(json_extract(j, '$.metaData'), '{"configuration":{"delta.rowTracking.materializedRowIdColumnName":"_row-id-col-spark","delta.rowTracking.materializedRowCommitVersionColumnName":"_row-commit-version-col-spark"}}') AS metaData
+      FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/clustopt/rspark/_delta_log/*.json', filename = true) t(j, f)
+      WHERE json_extract(j, '$.metaData') IS NOT NULL ORDER BY f DESC LIMIT 1)
+  TO '${FABRICATOR_DELTA_WRITE_DIR}/clustopt/rspark/_delta_log/00000000000000000003.json' (FORMAT json);
+
+query T
+SELECT value FROM lake.delta.tblproperties('main.rspark') WHERE property = 'delta.rowTracking.materializedRowIdColumnName';
+----
+_row-id-col-spark
 
 statement ok
 CREATE TEMP TABLE rspark_before AS SELECT id, __delta_row_id AS rid FROM lake.main.rspark;

@@ -1940,21 +1940,14 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         });
     }
 
-    // Table-FEATURE properties: enabling these requires a protocol upgrade (reader/writer feature + supporting
-    // metadata), so they can't be flipped by a plain metaData commit on an existing table — they're set at
-    // CREATE via the ATTACH option. A set_tblproperties attempt on one is rejected with a clear pointer.
-    private static readonly System.Collections.Generic.HashSet<string> FeatureProperties = new(System.StringComparer.OrdinalIgnoreCase)
-    {
-        "delta.enableDeletionVectors", "delta.enableChangeDataFeed", "delta.enableRowTracking",
-        "delta.enableInCommitTimestamps", "delta.columnMapping.mode",
-        EngineeredWood.DeltaLake.VariantShreddingConfig.EnableKey,
-    };
-
-    // cat.delta.set_tblproperties('schema.table', properties): SET/UNSET delta.* properties via ONE metaData
-    // commit. `properties` is a JSON object {"delta.isolationLevel":"Serializable", …} (a null value UNSETs).
-    // Commits IMMEDIATELY (like OPTIMIZE/VACUUM) — an administrative metadata change, not part of a
-    // surrounding DuckDB transaction. Feature-enabling keys are rejected (set at CREATE). Runs at EXECUTION,
-    // never at bind (the binding defers the core — see StreamTableBinding).
+    // cat.delta.set_tblproperties('schema.table', properties): SET/UNSET properties in ONE commit through
+    // engineered-wood's AlterTablePropertiesAsync (DeltaReader.SetTableProperties), Spark's ALTER TABLE … SET/UNSET
+    // TBLPROPERTIES: `properties` is a JSON object {"delta.isolationLevel":"Serializable", …} (a null value UNSETs);
+    // a property that enables a table FEATURE declares it in the protocol in the same commit, and what Spark refuses
+    // (column mapping off, row tracking on files without row ids, …) is refused. A delta.constraints.<name> key is a
+    // CHECK constraint (checked against the rows, in a call of its own). Commits IMMEDIATELY (like OPTIMIZE/VACUUM)
+    // — an administrative metadata change, not part of a surrounding DuckDB transaction. Runs at EXECUTION, never at
+    // bind (the binding defers the core — see StreamTableBinding).
     private IArrowArrayStream SetTblPropertiesCore(string tableRef, string propsJson)
     {
         var path = ResolveTableRefPath(tableRef, "delta.set_tblproperties");
@@ -1973,13 +1966,6 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             }
             foreach (var p in doc.RootElement.EnumerateObject())
             {
-                if (FeatureProperties.Contains(p.Name))
-                {
-                    throw new System.NotSupportedException(
-                        $"delta.set_tblproperties: '{p.Name}' enables a table FEATURE that needs a protocol "
-                        + "upgrade — set it at CREATE via the ATTACH option (deletion_vectors / row_tracking / "
-                        + "change_data_feed / column_mapping), not on an existing table.");
-                }
                 string? val = p.Value.ValueKind switch
                 {
                     System.Text.Json.JsonValueKind.Null => null,
@@ -6539,6 +6525,14 @@ public sealed partial class DeltaCatalog : IProviderCatalog
     /// is the escape hatch for anything this list does not spell — the same surface
     /// <c>delta.set_tblproperties</c> offers, reachable now from DDL.</para>
     /// </remarks>
+    // The friendly ALTER TABLE SET names whose value is a boolean (normalised to Delta's "true"/"false").
+    private static bool BooleanTableOption(string name) => name.ToLowerInvariant() switch
+    {
+        "type_widening" or "deletion_vectors" or "change_data_feed" or "row_tracking" or "in_commit_timestamps"
+            or "variant_shredding" => true,
+        _ => false,
+    };
+
     private static string TableOptionProperty(string name, string verb)
     {
         switch (name.ToLowerInvariant())
@@ -6572,20 +6566,23 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             case "parquet_bloom_filter_false_positive_ratio":
             case "bloom_filter_false_positive_ratio":
                 return ParquetTuning.BloomFilterFppKey;
+            // The table FEATURES, as CREATE TABLE … WITH (…) names them: engineered-wood's AlterTablePropertiesAsync
+            // declares the feature in the protocol in the same commit, as Spark does, and refuses what Spark refuses
+            // (column mapping off or to id, row tracking on files without row ids, …).
             case "type_widening":
-                // Unlike the features below, this one can be switched on later: the property commit declares
-                // the typeWidening feature in the same commit (DeltaReader.TypeWideningProtocol), as Spark does.
                 return EngineeredWood.DeltaLake.Schema.TypeWidening.EnableKey;
             case "deletion_vectors":
-            case "row_tracking":
+                return "delta.enableDeletionVectors";
             case "change_data_feed":
+                return "delta.enableChangeDataFeed";
+            case "row_tracking":
+                return "delta.enableRowTracking";
             case "in_commit_timestamps":
+                return "delta.enableInCommitTimestamps";
             case "column_mapping":
+                return "delta.columnMapping.mode";
             case "variant_shredding":
-                throw new NotSupportedException(
-                    $"ALTER TABLE {verb} ({name}): that enables a table FEATURE and needs a protocol "
-                    + "upgrade — set it at CREATE, via the ATTACH option or CREATE TABLE … WITH (…). "
-                    + "SET/RESET change the per-table WRITE TUNING only.");
+                return EngineeredWood.DeltaLake.VariantShreddingConfig.EnableKey;
             default:
                 if (name.StartsWith(ParquetTuning.Prefix, StringComparison.OrdinalIgnoreCase)
                     || name.StartsWith("delta.", StringComparison.OrdinalIgnoreCase))
@@ -6597,8 +6594,9 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                     + "parquet_compression_level, parquet_row_group_size, parquet_row_group_size_bytes, "
                     + "parquet_row_groups_per_file, parquet_file_size_bytes, parquet_dictionary_size_limit, "
                     + "parquet_version, parquet_bloom_filter_columns, "
-                    + "parquet_bloom_filter_false_positive_ratio — or a raw 'fabricator.parquet.*' / "
-                    + "'delta.*' property name.");
+                    + "parquet_bloom_filter_false_positive_ratio, the features type_widening, deletion_vectors, "
+                    + "change_data_feed, row_tracking, in_commit_timestamps, column_mapping, variant_shredding — or a "
+                    + "raw 'fabricator.parquet.*' / 'delta.*' property name.");
         }
     }
 
@@ -6866,8 +6864,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                     // which is why removing an override needs no second mechanism.
                     var property = TableOptionProperty(name, reset ? "RESET" : "SET");
                     string? value = reset ? null : spec.RequireOptions()[name];
-                    if (value is not null && string.Equals(property, EngineeredWood.DeltaLake.Schema.TypeWidening.EnableKey,
-                                                           StringComparison.Ordinal))
+                    if (value is not null && BooleanTableOption(name))
                     {
                         value = value.Trim().ToLowerInvariant() switch
                         {

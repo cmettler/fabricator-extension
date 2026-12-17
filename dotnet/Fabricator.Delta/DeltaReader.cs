@@ -91,10 +91,17 @@ internal static class DeltaReader
         }
     }
 
-    /// <summary>SET/UNSET table properties as ONE metaData commit (merges <paramref name="updates"/> into the
-    /// current <c>configuration</c>; a null value UNSETs the key). Returns the new commit version. Backs
-    /// <c>delta.set_tblproperties</c>. Pure config change — no protocol upgrade (the caller rejects
-    /// feature-enabling keys); the merged metaData rides <c>extraActions</c> exactly like a buffered ALTER.</summary>
+    /// <summary>SET/UNSET table properties (a null value UNSETs the key, and a key the table does not have is no
+    /// error) through engineered-wood's <c>AlterTablePropertiesAsync</c>, Spark's <c>ALTER TABLE … SET/UNSET
+    /// TBLPROPERTIES</c>: one commit, and a property that enables a table feature declares it in the protocol in that
+    /// commit (deletion vectors, change data feed, in-commit timestamps, type widening, row tracking where the files
+    /// carry row ids, column mapping none to name, IcebergCompat, …); what Spark refuses is refused. A
+    /// <c>delta.constraints.&lt;name&gt;</c> key is a CHECK constraint instead (<c>AddConstraintAsync</c>, which
+    /// checks the rows the table holds and declares <c>checkConstraints</c>; null drops it), in a call of its own.
+    /// Returns the new commit version. Backs <c>delta.set_tblproperties</c> and <c>ALTER TABLE … SET/RESET (…)</c>.</summary>
+    /// <remarks>Until 2026-12-17 this wrote the merged configuration itself with only the type-widening protocol
+    /// beside it, so a raw <c>delta.enableDeletionVectors</c> through ALTER left a (1, 2) table at (1, 2) and the next
+    /// DELETE wrote a deletion vector into it (known-limitations 1.41).</remarks>
     public static long SetTableProperties(nint opener, string path, IReadOnlyList<KeyValuePair<string, string?>> updates)
         => SetTablePropertiesAsync(opener, path, updates).GetAwaiter().GetResult();
 
@@ -267,118 +274,60 @@ internal static class DeltaReader
             System.Array.Empty<WrittenDataFile>(), DeltaWriteMode.Append,
             extraActions: new DeltaAction[] { metaData },
             expectedVersion: expectedVersion, operation: operation,
-            // ⚠ VACUOUSLY TRUE and load-bearing, for the reason set_tblproperties records at length: the file
-            // list is EMPTY, so this commit writes no rows and nothing a CHECK constraint or invariant covers
-            // can be violated — while engineered-wood applies its refusal to the CALL rather than to the rows,
-            // so without this a constrained table would reject every comment edit too.
+            // ⚠ VACUOUSLY TRUE and load-bearing: the file list is EMPTY, so this commit writes no rows and
+            // nothing a CHECK constraint or invariant covers can be violated — while engineered-wood applies its
+            // refusal to the CALL rather than to the rows, so without this a constrained table would reject every
+            // comment edit. (MEASURED on the property path before it moved to AlterTablePropertiesAsync: removing
+            // a constraint failed with "this write path cannot evaluate it against the rows".)
             constraintsEnforcedByCaller: true);
 
     private static async Task<long> SetTablePropertiesAsync(
         nint opener, string path, IReadOnlyList<KeyValuePair<string, string?>> updates)
     {
+        const string ConstraintPrefix = "delta.constraints.";
+        var constraints = updates.Where(u => u.Key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (constraints.Count > 0 && constraints.Count != updates.Count)
+        {
+            throw new ArgumentException(
+                "a CHECK constraint (delta.constraints.<name>) goes in a call of its own: adding one reads the table to "
+                + "check the rows it holds, and is a commit of its own (Spark's ALTER TABLE ... ADD CONSTRAINT).");
+        }
         var fs = TableFileSystems.Create(opener, path);
         var table = await DeltaTable.OpenAsync(fs, DeltaWriter.Options(fs: fs)).ConfigureAwait(false);
         try
         {
-            var snapshot = table.CurrentSnapshot;
-            var merged = snapshot.Metadata.Configuration is null
-                ? new Dictionary<string, string>()
-                : snapshot.Metadata.Configuration.ToDictionary(kv => kv.Key, kv => kv.Value);
+            if (constraints.Count > 0)
+            {
+                long version = -1;
+                foreach (var c in constraints)
+                {
+                    string name = c.Key.Substring(ConstraintPrefix.Length);
+                    version = c.Value is null
+                        ? await table.DropConstraintAsync(name, ifExists: true).ConfigureAwait(false)
+                        : await table.AddConstraintAsync(name, c.Value).ConfigureAwait(false);
+                }
+                return version;
+            }
+            var set = new Dictionary<string, string>(StringComparer.Ordinal);
+            var unset = new List<string>();
             foreach (var kv in updates)
             {
                 if (kv.Value is null)
                 {
-                    merged.Remove(kv.Key);
+                    unset.Add(kv.Key);
                 }
                 else
                 {
-                    merged[kv.Key] = kv.Value;
+                    set[kv.Key] = kv.Value;
                 }
             }
-            var metaData = snapshot.Metadata with { Configuration = merged };
-            var actions = new List<DeltaAction>(2);
-            if (TypeWideningProtocol(snapshot.Protocol, merged) is { } protocol)
-            {
-                actions.Add(protocol);
-            }
-            actions.Add(metaData);
-            return await table.CommitDataFilesAsync(
-                System.Array.Empty<WrittenDataFile>(), DeltaWriteMode.Append,
-                extraActions: actions,
-                expectedVersion: snapshot.Version, operation: "SET TBLPROPERTIES",
-                // ⚠ VACUOUSLY TRUE, AND THAT IS THE WHOLE JUSTIFICATION — the file list is
-                // Array.Empty, so this commit writes NO ROWS and there is nothing a CHECK constraint,
-                // an invariant or a generation expression could be violated by. engineered-wood applies
-                // its refusal to the CALL rather than to the rows, so without this a table declaring
-                // delta.constraints.* rejects every property edit — including the one that would REMOVE
-                // the constraint. MEASURED before fixing: `set_tblproperties('…', '{"delta.constraints.
-                // pos": null}')` failed with "this write path cannot evaluate it against the rows",
-                // i.e. the declaration was a ONE-WAY DOOR and the only escape was DROP + re-create.
-                // ⚠ Legitimate ONLY while the file list is empty. Passing this on a call that writes
-                // files would be a claim we cannot support, and a wrong one poisons the table for every
-                // later reader.
-                constraintsEnforcedByCaller: true).ConfigureAwait(false);
+            return await table.AlterTablePropertiesAsync(set.Count > 0 ? set : null, unset.Count > 0 ? unset : null,
+                                                         ifExists: true).ConfigureAwait(false);
         }
         finally
         {
             await table.DisposeAsync().ConfigureAwait(false);
         }
-    }
-
-    /// <summary>
-    /// The protocol a commit enabling <c>delta.enableTypeWidening</c> must carry, or null when none is needed
-    /// (not enabled, or the feature is already declared). Spark declares the feature in the same commit that sets
-    /// the property; a table with the property and without the feature is one strict readers refuse
-    /// (<c>DELTA_FEATURES_PROTOCOL_METADATA_MISMATCH</c>). engineered-wood consumes feature properties only at
-    /// CREATE and asks a host committing <c>metaData</c> for the protocol action itself.
-    /// </summary>
-    /// <remarks><c>typeWidening</c> is a reader-writer feature, so the result is always the table-features
-    /// protocol (3, 7): the features a legacy version implied are listed explicitly (the Delta spec's upgrade
-    /// table, as engineered-wood and Spark derive them; <c>columnMapping</c> only from reader 2 on), then
-    /// <c>typeWidening</c> is added to both sides. Enabling never removes a feature, and disabling leaves it, as
-    /// in Spark: files written while it was on may still need it to be read.</remarks>
-    internal static EngineeredWood.DeltaLake.Actions.ProtocolAction? TypeWideningProtocol(
-        EngineeredWood.DeltaLake.Actions.ProtocolAction protocol, IReadOnlyDictionary<string, string>? config)
-    {
-        const string feature = "typeWidening";
-        if (!EngineeredWood.DeltaLake.Schema.TypeWidening.IsEnabled(config)
-            || (protocol.ReaderFeatures?.Contains(feature) == true && protocol.WriterFeatures?.Contains(feature) == true))
-        {
-            return null;
-        }
-        List<string> writer;
-        if (protocol.MinWriterVersion >= 7)
-        {
-            writer = new List<string>(protocol.WriterFeatures ?? System.Array.Empty<string>());
-        }
-        else
-        {
-            int w = protocol.MinWriterVersion;
-            writer = new List<string>();
-            if (w >= 2) { writer.Add("appendOnly"); writer.Add("invariants"); }
-            if (w >= 3) { writer.Add("checkConstraints"); }
-            if (w >= 4) { writer.Add("changeDataFeed"); writer.Add("generatedColumns"); }
-            if (w >= 5 && protocol.MinReaderVersion >= 2) { writer.Add("columnMapping"); }
-            if (w >= 6) { writer.Add("identityColumns"); }
-        }
-        var reader = protocol.MinReaderVersion >= 3
-            ? new List<string>(protocol.ReaderFeatures ?? System.Array.Empty<string>())
-            : protocol.MinReaderVersion >= 2 ? new List<string> { "columnMapping" } : new List<string>();
-        if (!writer.Contains(feature))
-        {
-            writer.Add(feature);
-        }
-        if (!reader.Contains(feature))
-        {
-            reader.Add(feature);
-        }
-        return new EngineeredWood.DeltaLake.Actions.ProtocolAction
-        {
-            MinReaderVersion = 3,
-            MinWriterVersion = 7,
-            ReaderFeatures = reader,
-            WriterFeatures = writer,
-        };
     }
 
     /// <summary>ALTER TABLE … SET SORTED BY (cols) / RESET SORTED BY (<paramref name="cols"/> empty):

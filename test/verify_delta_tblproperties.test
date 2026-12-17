@@ -3,6 +3,8 @@
 #              honoring delta.isolationLevel per-table (the TABLE property overrides the catalog default).
 # group: [fabricator]
 
+require json
+
 require fabricator
 
 require parquet
@@ -51,11 +53,15 @@ SELECT count(*) FROM lake.delta.tblproperties('main.t') WHERE property = 'custom
 ----
 0
 
-# feature-enabling keys are rejected (need a protocol upgrade at CREATE)
-statement error
+# a feature-enabling key enables the feature: the commit declares it in the protocol (engineered-wood's
+# AlterTablePropertiesAsync, as Spark; section 10 has the matrix). It was refused until 2026-12-17.
+statement ok
 SELECT * FROM lake.delta.set_tblproperties('main.t', '{"delta.enableChangeDataFeed":"true"}');
+
+query T
+SELECT value FROM lake.delta.tblproperties('main.t') WHERE property = 'delta.enableChangeDataFeed';
 ----
-enables a table FEATURE
+true
 
 # survives re-attach (it's a real metaData commit)
 statement ok
@@ -713,3 +719,154 @@ SELECT count(*), sum(id) FROM mck.main.t;
 
 statement ok
 DETACH mck;
+
+# ============================================================================
+# 10. TABLE FEATURES through set_tblproperties and ALTER TABLE SET (2026-12-17): both go through engineered-wood's
+#     AlterTablePropertiesAsync (#1147), Spark's ALTER TABLE ... SET/UNSET TBLPROPERTIES. A property that enables a
+#     table feature declares the feature in the protocol IN THE SAME COMMIT, and what Spark refuses is refused.
+#     Until then the ALTER path passed a raw delta.* feature key through as configuration only: a (1, 2) table
+#     stayed (1, 2), and its next DELETE wrote a deletion vector into it (known-limitations 1.41). A
+#     delta.constraints.<name> key is a CHECK constraint (AddConstraintAsync: the rows are checked first).
+# ============================================================================
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/feat' AS ft (TYPE fabricator, PROVIDER 'delta', deletion_vectors false, column_mapping 'none');
+
+statement ok
+CREATE MACRO last_protocol(dir) AS TABLE
+  SELECT json_extract(j, '$.protocol') AS p
+  FROM read_ndjson_objects(dir || '/_delta_log/*.json', filename = true) t(j, f)
+  WHERE json_extract(j, '$.protocol') IS NOT NULL ORDER BY f DESC LIMIT 1;
+
+statement ok
+CREATE TABLE ft.main.p AS SELECT range::INTEGER AS id FROM range(5);
+
+# the precondition: a protocol (1, 2) table
+query II
+SELECT json_extract(p, '$.minReaderVersion')::INT, json_extract(p, '$.minWriterVersion')::INT
+FROM last_protocol('${FABRICATOR_DELTA_WRITE_DIR}/feat/p');
+----
+1	2
+
+# the raw key through ALTER TABLE SET: the commit raises the protocol and declares deletion vectors on both sides
+statement ok
+ALTER TABLE ft.main.p SET ("delta.enableDeletionVectors" = 'true');
+
+query IITT
+SELECT json_extract(p, '$.minReaderVersion')::INT, json_extract(p, '$.minWriterVersion')::INT,
+       list_contains(json_extract_string(p, '$.readerFeatures[*]'), 'deletionVectors'),
+       list_contains(json_extract_string(p, '$.writerFeatures[*]'), 'deletionVectors')
+FROM last_protocol('${FABRICATOR_DELTA_WRITE_DIR}/feat/p');
+----
+3	7	true	true
+
+# the next DELETE writes a deletion vector, now into a table whose protocol has them, and reads right
+statement ok
+DELETE FROM ft.main.p WHERE id = 2;
+
+query T
+SELECT list(id ORDER BY id) FROM ft.main.p;
+----
+[0, 1, 3, 4]
+
+query I
+SELECT count(*) FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/feat/p/_delta_log/*.json') t(j)
+WHERE json_extract(j, '$.add.deletionVector') IS NOT NULL;
+----
+1
+
+# change data feed through set_tblproperties (refused until 2026-12-17): declared, and the feed is written
+statement ok
+SELECT * FROM ft.delta.set_tblproperties('main.p', '{"delta.enableChangeDataFeed":"true"}');
+
+query T
+SELECT list_contains(json_extract_string(p, '$.writerFeatures[*]'), 'changeDataFeed')
+FROM last_protocol('${FABRICATOR_DELTA_WRITE_DIR}/feat/p');
+----
+true
+
+statement ok
+SET VARIABLE cdf_from = (SELECT max(version) + 1 FROM ft.delta.snapshots('main.p'));
+
+statement ok
+UPDATE ft.main.p SET id = 30 WHERE id = 3;
+
+query TI
+SELECT _change_type, id FROM ft.delta.changes('main.p', starting_version := getvariable('cdf_from')) ORDER BY ALL;
+----
+update_postimage	30
+update_preimage	3
+
+# column mapping 'none' to 'name' (the WITH clause's name): each column keeps its name as its physical name, so the
+# files already written stay readable, and a RENAME works afterwards
+statement ok
+ALTER TABLE ft.main.p SET (column_mapping = 'name');
+
+statement ok
+ALTER TABLE ft.main.p RENAME COLUMN id TO ident;
+
+query T
+SELECT list(ident ORDER BY ident) FROM ft.main.p;
+----
+[0, 1, 4, 30]
+
+# ... and turning it off again, or to 'id', is refused as Spark refuses it
+statement error
+ALTER TABLE ft.main.p SET (column_mapping = 'none');
+----
+Column mapping cannot be turned off
+
+statement error
+ALTER TABLE ft.main.p SET (column_mapping = 'id');
+----
+Only 'none' to 'name' is
+
+# row tracking on a table whose files carry no row ids needs a backfill, which is refused
+statement error
+ALTER TABLE ft.main.p SET (row_tracking = true);
+----
+has no row ids
+
+# keys the table manages itself are refused
+statement error
+SELECT * FROM ft.delta.set_tblproperties('main.p', '{"delta.columnMapping.maxColumnId":"99"}');
+----
+the table manages it
+
+# a CHECK constraint is checked against the rows the table holds: 30 violates this one, nothing is committed
+statement error
+SELECT * FROM ft.delta.set_tblproperties('main.p', '{"delta.constraints.small":"ident < 10"}');
+----
+rows in the table violate the new CHECK constraint
+
+query I
+SELECT count(*) FROM ft.delta.tblproperties('main.p') WHERE property LIKE 'delta.constraints.%';
+----
+0
+
+# one the rows satisfy is added, declares checkConstraints, and is enforced
+statement ok
+SELECT * FROM ft.delta.set_tblproperties('main.p', '{"delta.constraints.nonneg":"ident >= 0"}');
+
+query T
+SELECT list_contains(json_extract_string(p, '$.writerFeatures[*]'), 'checkConstraints')
+FROM last_protocol('${FABRICATOR_DELTA_WRITE_DIR}/feat/p');
+----
+true
+
+statement error
+INSERT INTO ft.main.p VALUES (-1);
+----
+is violated by a row being written
+
+# a constraint goes in a call of its own
+statement error
+SELECT * FROM ft.delta.set_tblproperties('main.p', '{"delta.constraints.x":"ident > -5","delta.logRetentionDuration":"interval 1 days"}');
+----
+goes in a call of its own
+
+# RESET of an option the table does not have is no error
+statement ok
+ALTER TABLE ft.main.p RESET (parquet_compression);
+
+statement ok
+DETACH ft;

@@ -788,7 +788,7 @@ still refused); `OnConverted` is logged (`Fabricator.Delta.UniForm`, Information
 
 ## 0n. A change feed through row lineage: `iceberg.changes` (2026-12-17, EW `90b849fc`)
 
-For incremental view maintenance over Iceberg (fx-ivm `docs/ivm/10-iceberg-row-lineage-source.md`, the user's idea:
+For incremental view maintenance over Iceberg (doc 10 on the `ivm` branch, the user's idea:
 require v3 and use `_row_id` / `_last_updated_sequence_number`). Iceberg has no change files; engineered-wood has no
 changelog scan, but everything one needs is public: `TableScan.UseSnapshot(..).PlanFilesAsync()` gives a snapshot's
 `FileScanTask`s (data file, data sequence number, `first_row_id`, the delete files that apply), and

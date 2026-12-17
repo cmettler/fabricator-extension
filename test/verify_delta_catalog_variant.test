@@ -409,16 +409,32 @@ SELECT
 ----
 1	0	0
 
-# The switch is a CREATE flag: an existing table cannot change it (enabling needs a protocol upgrade).
-statement error
+# The switch can be changed on an existing table (since 2026-12-17, engineered-wood's AlterTablePropertiesAsync):
+# switched off, the protocol keeps the feature (it is never lowered: files written while it was on need it), and
+# switched on again through set_tblproperties.
+statement ok
 ALTER TABLE nshred.main.shrednative SET (variant_shredding = false);
-----
-enables a table FEATURE
 
-statement error
-SELECT * FROM nshred.delta.set_tblproperties('main.shrednative', '{"delta.enableVariantShredding": "false"}');
+query T
+SELECT value FROM nshred.delta.tblproperties('main.shrednative') WHERE property = 'delta.enableVariantShredding';
 ----
-enables a table FEATURE
+false
+
+# the table's latest protocol action still lists the feature
+query T
+SELECT list_contains(json_extract_string(j, '$.protocol.writerFeatures[*]'), 'variantShredding')
+FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/varnativeshred/shrednative/_delta_log/*.json', filename = true) t(j, f)
+WHERE json_extract(j, '$.protocol') IS NOT NULL ORDER BY f DESC LIMIT 1;
+----
+true
+
+statement ok
+SELECT * FROM nshred.delta.set_tblproperties('main.shrednative', '{"delta.enableVariantShredding": "true"}');
+
+query T
+SELECT value FROM nshred.delta.tblproperties('main.shrednative') WHERE property = 'delta.enableVariantShredding';
+----
+true
 
 statement error
 CREATE TABLE nshred.main.rawprop WITH ("delta.enableVariantShredding" = 'true') AS SELECT {'a': 1}::VARIANT AS v;

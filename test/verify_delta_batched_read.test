@@ -1341,8 +1341,26 @@ CREATE TABLE b.main.rtspark AS SELECT i::BIGINT AS id, i::BIGINT AS v FROM range
 statement ok
 INSERT INTO b.main.rtspark SELECT i::BIGINT, i::BIGINT FROM range(10, 20) r(i);
 
+# The Spark-style names are written the way a Spark-written table has them: in a metaData commit of their own
+# (the table's latest metaData with the two names changed). Neither set_tblproperties nor ALTER TABLE SET may
+# change them (Spark and engineered-wood refuse: the table manages them), so the fixture writes the commit itself.
+# The version written is the next one, which the count before it pins (a COPY onto an existing commit
+# file would REPLACE it: measured, the INSERT's rows vanished).
+query I
+SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/br/rtspark/_delta_log/*.json');
+----
+3
+
 statement ok
-SELECT * FROM b.delta.set_tblproperties('main.rtspark', '{"delta.rowTracking.materializedRowIdColumnName":"_row-id-col-spark","delta.rowTracking.materializedRowCommitVersionColumnName":"_row-commit-version-col-spark"}');
+COPY (SELECT json_merge_patch(json_extract(j, '$.metaData'), '{"configuration":{"delta.rowTracking.materializedRowIdColumnName":"_row-id-col-spark","delta.rowTracking.materializedRowCommitVersionColumnName":"_row-commit-version-col-spark"}}') AS metaData
+      FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/br/rtspark/_delta_log/*.json', filename = true) t(j, f)
+      WHERE json_extract(j, '$.metaData') IS NOT NULL ORDER BY f DESC LIMIT 1)
+  TO '${FABRICATOR_DELTA_WRITE_DIR}/br/rtspark/_delta_log/00000000000000000003.json' (FORMAT json);
+
+query T
+SELECT value FROM b.delta.tblproperties('main.rtspark') WHERE property = 'delta.rowTracking.materializedRowIdColumnName';
+----
+_row-id-col-spark
 
 statement ok
 UPDATE b.main.rtspark SET v = v + 100 WHERE id IN (2, 3, 12);
