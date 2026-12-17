@@ -1,0 +1,381 @@
+# name: test/verify_mssql_temporal_create.test
+# description: CREATE TABLE ... WITH (system_versioning = true, ...) on the SQL Server provider: a system-versioned
+#              (temporal) table with HIDDEN period columns, its history table named, kept for a retention period
+#              and stored as a clustered columnstore on request (by default as the table itself is stored). DML
+#              writes the history, AT (TIMESTAMP => ...) reads it, DROP TABLE removes the table and its history
+#              (SQL Server refuses a plain DROP of a system-versioned table, 13552), and a key column of a text type
+#              gets a bounded length instead of MAX (which SQL Server refuses as a key, 1919).
+# group: [fabricator]
+
+require fabricator
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
+
+# ---- 0. setup: nothing left from an earlier run (raw T-SQL, so this does not depend on the code under test)
+statement ok
+SELECT fabricator_exec('db', 'DECLARE @n nvarchar(600), @s nvarchar(max);
+  DECLARE c CURSOR LOCAL FOR SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + N''.'' + QUOTENAME(name) FROM sys.tables WHERE name LIKE ''tmpw[_]%'' AND temporal_type = 2;
+  OPEN c; FETCH NEXT FROM c INTO @n;
+  WHILE @@FETCH_STATUS = 0 BEGIN SET @s = N''ALTER TABLE '' + @n + N'' SET (SYSTEM_VERSIONING = OFF)''; EXEC (@s); FETCH NEXT FROM c INTO @n; END;
+  CLOSE c; DEALLOCATE c;
+  DECLARE d CURSOR LOCAL FOR SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + N''.'' + QUOTENAME(name) FROM sys.tables WHERE name LIKE ''tmpw[_]%'';
+  OPEN d; FETCH NEXT FROM d INTO @n;
+  WHILE @@FETCH_STATUS = 0 BEGIN SET @s = N''DROP TABLE '' + @n; EXEC (@s); FETCH NEXT FROM d INTO @n; END;
+  CLOSE d; DEALLOCATE d;')
+
+# ---- 1. the defaults: history <table>_history, kept forever, rowstore (as SQL Server creates it), period columns
+#         valid_from / valid_to, hidden
+statement ok
+CREATE TABLE db.dbo.tmpw_t1 (id INTEGER PRIMARY KEY, v VARCHAR) WITH (system_versioning = true);
+
+query TITTI
+SELECT * FROM fabricator_query('db', 'SELECT t.name, t.temporal_type, h.name AS hist, t.history_retention_period_unit_desc AS unit,
+  (SELECT count(*) FROM sys.periods p WHERE p.object_id = t.object_id) AS periods
+  FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id WHERE t.name = ''tmpw_t1''');
+----
+tmpw_t1	2	tmpw_t1_history	INFINITE	1
+
+query TT
+SELECT * FROM fabricator_query('db', 'SELECT i.name, i.type_desc FROM sys.indexes i WHERE i.object_id = OBJECT_ID(''dbo.tmpw_t1_history'') AND i.index_id = 1');
+----
+ix_tmpw_t1_history	CLUSTERED
+
+query TTI
+SELECT * FROM fabricator_query('db', 'SELECT c.name, c.generated_always_type_desc, CAST(c.is_hidden AS int) AS hidden FROM sys.columns c
+  WHERE c.object_id = OBJECT_ID(''dbo.tmpw_t1'') AND c.generated_always_type <> 0 ORDER BY c.column_id');
+----
+valid_from	AS_ROW_START	1
+valid_to	AS_ROW_END	1
+
+# DuckDB sees the declared columns only
+query TT
+SELECT column_name, column_type FROM (DESCRIBE db.dbo.tmpw_t1);
+----
+id	INTEGER
+v	VARCHAR
+
+# ---- 2. DML writes the history, AT (TIMESTAMP => ...) reads it
+statement ok
+INSERT INTO db.dbo.tmpw_t1 VALUES (1, 'a'), (2, 'b');
+
+statement ok
+INSERT INTO db.dbo.tmpw_t1 SELECT 10 + i, 'bulk' FROM range(3) t(i);
+
+statement ok
+SET VARIABLE t1 = (SELECT ts FROM fabricator_query('db', 'SELECT SYSUTCDATETIME() AS ts'));
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 30);
+
+statement ok
+UPDATE db.dbo.tmpw_t1 SET v = 'a2' WHERE id = 1;
+
+statement ok
+DELETE FROM db.dbo.tmpw_t1 WHERE id = 10;
+
+statement ok
+MERGE INTO db.dbo.tmpw_t1 t USING (VALUES (2, 'b2'), (20, 'new')) s(id, v) ON t.id = s.id
+  WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);
+
+query IT
+SELECT * FROM db.dbo.tmpw_t1 ORDER BY id;
+----
+1	a2
+2	b2
+11	bulk
+12	bulk
+20	new
+
+# one history row per changed or deleted row
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM dbo.tmpw_t1_history');
+----
+3
+
+# the table as it was before the changes
+query IT
+SELECT * FROM db.dbo.tmpw_t1 AT (TIMESTAMP => getvariable('t1')) ORDER BY id;
+----
+1	a
+2	b
+10	bulk
+11	bulk
+12	bulk
+
+# ---- 3. every option: a named history in another schema, a columnstore history, a retention period, named period
+#         columns
+statement ok
+SELECT fabricator_exec('db', 'IF SCHEMA_ID(''tmpw_hist'') IS NULL EXEC(''CREATE SCHEMA tmpw_hist'')');
+
+statement ok
+CREATE TABLE db.dbo.tmpw_t2 (k VARCHAR PRIMARY KEY, n BIGINT)
+  WITH (system_versioning = 'on', history_table = 'tmpw_hist.tmpw_t2_versions',
+        history_table_type = 'clustered columnstore', history_retention = '6 months',
+        period_columns = '[sys_start], sys_end');
+
+query TTIT
+SELECT * FROM fabricator_query('db', 'SELECT SCHEMA_NAME(h.schema_id) AS hs, h.name AS hist, t.history_retention_period AS ret,
+  t.history_retention_period_unit_desc AS unit FROM sys.tables t JOIN sys.tables h ON h.object_id = t.history_table_id WHERE t.name = ''tmpw_t2''');
+----
+tmpw_hist	tmpw_t2_versions	6	MONTH
+
+query T
+SELECT * FROM fabricator_query('db', 'SELECT i.type_desc FROM sys.indexes i WHERE i.object_id = OBJECT_ID(''tmpw_hist.tmpw_t2_versions'') AND i.index_id = 1');
+----
+CLUSTERED COLUMNSTORE
+
+query T
+SELECT * FROM fabricator_query('db', 'SELECT c.name FROM sys.columns c WHERE c.object_id = OBJECT_ID(''dbo.tmpw_t2'') AND c.is_hidden = 1 ORDER BY c.column_id');
+----
+sys_start
+sys_end
+
+statement ok
+INSERT INTO db.dbo.tmpw_t2 VALUES ('x', 1), ('y', 2);
+
+statement ok
+UPDATE db.dbo.tmpw_t2 SET n = n + 10;
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM tmpw_hist.tmpw_t2_versions');
+----
+2
+
+# ---- 4. a columnstore table gets a columnstore history by default, and history_table_type = 'rowstore' opts out
+statement ok
+CREATE TABLE db.dbo.tmpw_t3 (id INTEGER PRIMARY KEY, v DOUBLE)
+  WITH (table_type = 'clustered columnstore', system_versioning = true);
+
+statement ok
+CREATE TABLE db.dbo.tmpw_t4 (id INTEGER PRIMARY KEY, v DOUBLE)
+  WITH (table_type = 'clustered columnstore', system_versioning = true, history_table_type = 'rowstore');
+
+query TTT
+SELECT * FROM fabricator_query('db', 'SELECT OBJECT_NAME(i.object_id) AS t, i.type_desc, (SELECT type_desc FROM sys.indexes x WHERE x.object_id = OBJECT_ID(''dbo.'' + REPLACE(OBJECT_NAME(i.object_id), ''_history'', '''')) AND x.index_id = 1) AS current_table
+  FROM sys.indexes i WHERE i.object_id IN (OBJECT_ID(''dbo.tmpw_t3_history''), OBJECT_ID(''dbo.tmpw_t4_history'')) AND i.index_id = 1 ORDER BY 1');
+----
+tmpw_t3_history	CLUSTERED COLUMNSTORE	CLUSTERED COLUMNSTORE
+tmpw_t4_history	CLUSTERED	CLUSTERED COLUMNSTORE
+
+# a rowstore table with no history_table_type keeps SQL Server's rowstore history (section 1); the session default
+# for the table's storage form is followed too
+statement ok
+SET mssql_default_table_type = 'clustered columnstore';
+
+statement ok
+CREATE TABLE db.dbo.tmpw_t5 (id INTEGER PRIMARY KEY) WITH (system_versioning = true);
+
+statement ok
+RESET mssql_default_table_type;
+
+query T
+SELECT * FROM fabricator_query('db', 'SELECT i.type_desc FROM sys.indexes i WHERE i.object_id = OBJECT_ID(''dbo.tmpw_t5_history'') AND i.index_id = 1');
+----
+CLUSTERED COLUMNSTORE
+
+# ---- 5. a key column of a text or binary type gets a bounded length, not MAX (which SQL Server refuses as a key);
+#         an explicit length is kept, and a column outside the key stays MAX
+statement ok
+CREATE TABLE db.dbo.tmpw_k1 (a VARCHAR, b VARCHAR, c BLOB, d VARCHAR, PRIMARY KEY (a, b), UNIQUE (c));
+
+statement ok
+CREATE TABLE db.dbo.tmpw_k2 (a VARCHAR PRIMARY KEY, d VARCHAR) WITH (varchar_length = 100);
+
+query TTTI
+SELECT * FROM fabricator_query('db', 'SELECT OBJECT_NAME(c.object_id) AS t, c.name, ty.name AS type, c.max_length FROM sys.columns c
+  JOIN sys.types ty ON ty.user_type_id = c.user_type_id WHERE c.object_id IN (OBJECT_ID(''dbo.tmpw_k1''), OBJECT_ID(''dbo.tmpw_k2'')) ORDER BY 1, c.column_id');
+----
+tmpw_k1	a	nvarchar	900
+tmpw_k1	b	nvarchar	900
+tmpw_k1	c	varbinary	900
+tmpw_k1	d	nvarchar	-1
+tmpw_k2	a	nvarchar	200
+tmpw_k2	d	nvarchar	200
+
+statement ok
+INSERT INTO db.dbo.tmpw_k1 VALUES ('x', 'y', '\xAA'::BLOB, repeat('z', 5000));
+
+query IIII
+SELECT length(a), length(b), octet_length(c), length(d) FROM db.dbo.tmpw_k1;
+----
+1	1	1	5000
+
+# a longer key value fails, it is never cut
+statement error
+INSERT INTO db.dbo.tmpw_k1 VALUES (repeat('x', 451), 'y', '\xBB'::BLOB, 'd');
+----
+cannot be converted to type nvarchar for Column 0 [a]
+
+# ---- 6. DROP TABLE removes the table and its history; in a transaction a ROLLBACK keeps both
+statement ok
+BEGIN;
+
+statement ok
+DROP TABLE db.dbo.tmpw_t2;
+
+statement ok
+ROLLBACK;
+
+query TI
+SELECT * FROM fabricator_query('db', 'SELECT name, temporal_type FROM sys.tables WHERE name IN (''tmpw_t2'', ''tmpw_t2_versions'') ORDER BY name');
+----
+tmpw_t2	2
+tmpw_t2_versions	1
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM tmpw_hist.tmpw_t2_versions');
+----
+2
+
+statement ok
+DROP TABLE db.dbo.tmpw_t2;
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM sys.tables WHERE name IN (''tmpw_t2'', ''tmpw_t2_versions'')');
+----
+0
+
+statement ok
+DROP TABLE IF EXISTS db.dbo.tmpw_t2;
+
+# a plain table still drops as before
+statement ok
+DROP TABLE db.dbo.tmpw_k2;
+
+# CREATE OR REPLACE over a system-versioned table: a new table with a new, empty history
+statement ok
+CREATE OR REPLACE TABLE db.dbo.tmpw_t1 (id INTEGER PRIMARY KEY, v VARCHAR, w INTEGER) WITH (system_versioning = true);
+
+query TI
+SELECT * FROM fabricator_query('db', 'SELECT t.name, (SELECT count(*) FROM dbo.tmpw_t1_history) AS hist_rows FROM sys.tables t WHERE t.name = ''tmpw_t1'' AND t.temporal_type = 2');
+----
+tmpw_t1	0
+
+query I
+SELECT count(*) FROM db.dbo.tmpw_t1;
+----
+0
+
+# a CTAS replace over a system-versioned table works too (the replace drops it first)
+statement ok
+CREATE OR REPLACE TABLE db.dbo.tmpw_t3 AS SELECT 1 AS id;
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM sys.tables WHERE name IN (''tmpw_t3'', ''tmpw_t3_history'') AND temporal_type <> 0');
+----
+0
+
+# ---- 7. a CREATE in a transaction that rolls back leaves neither the table nor its history
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE db.dbo.tmpw_t6 (id INTEGER PRIMARY KEY) WITH (system_versioning = true, history_table_type = 'cci');
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM sys.tables WHERE name IN (''tmpw_t6'', ''tmpw_t6_history'')');
+----
+0
+
+# and IF NOT EXISTS over an existing table does nothing
+statement ok
+CREATE TABLE IF NOT EXISTS db.dbo.tmpw_t4 (id INTEGER PRIMARY KEY, v DOUBLE) WITH (system_versioning = true);
+
+# ---- 8. refusals, each before any statement reaches SQL Server
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER, v VARCHAR) WITH (system_versioning = true);
+----
+needs a PRIMARY KEY
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad WITH (system_versioning = true) AS SELECT 1 AS id;
+----
+CREATE TABLE ... AS cannot declare one
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY, valid_from TIMESTAMP) WITH (system_versioning = true);
+----
+name the period columns with period_columns
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (history_table_type = 'cci');
+----
+add system_versioning = true
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (system_versioning = true, history_retention = 'forever');
+----
+expected 'INFINITE' or
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (system_versioning = true, history_table_type = 'heap');
+----
+CLUSTERED COLUMNSTORE or ROWSTORE
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (system_versioning = true, history_table = 'dbo.tmpw_bad');
+----
+cannot be the table itself
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (system_versioning = true, period_columns = 'a');
+----
+two distinct names
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (system_versioning = 'maybe');
+----
+expected true or false
+
+statement error
+CREATE TABLE db.dbo.tmpw_bad (id INTEGER PRIMARY KEY) WITH (history_retention_days = 3);
+----
+system_versioning with history_table, history_table_type, history_retention, period_columns
+
+# none of them created anything
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM sys.tables WHERE name = ''tmpw_bad''');
+----
+0
+
+# system_versioning = false is an ordinary table
+statement ok
+CREATE TABLE db.dbo.tmpw_t7 (id INTEGER) WITH (system_versioning = false);
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT temporal_type FROM sys.tables WHERE name = ''tmpw_t7''');
+----
+0
+
+# ---- 9. cleanup through the code under test (every system-versioned table goes with its history)
+statement ok
+DROP TABLE db.dbo.tmpw_t1;
+
+statement ok
+DROP TABLE db.dbo.tmpw_t3;
+
+statement ok
+DROP TABLE db.dbo.tmpw_t4;
+
+statement ok
+DROP TABLE db.dbo.tmpw_t5;
+
+statement ok
+DROP TABLE db.dbo.tmpw_t7;
+
+statement ok
+DROP TABLE db.dbo.tmpw_k1;
+
+query I
+SELECT * FROM fabricator_query('db', 'SELECT count(*) FROM sys.tables WHERE name LIKE ''tmpw[_]%''');
+----
+0
+
+statement ok
+SELECT fabricator_exec('db', 'IF SCHEMA_ID(''tmpw_hist'') IS NOT NULL EXEC(''DROP SCHEMA tmpw_hist'')');

@@ -524,6 +524,19 @@ the word costs one extra round trip. Gate: `verify_isolation_pool_mssql` (servic
 statement reuses one physical connection), fails on 0.2.21 at its first check after a SET; one mutant per half of
 the fix, all caught.
 
+### ~~1.40~~ FIXED 2026-12-17 — DROP TABLE of a SQL Server system-versioned table failed
+
+SQL Server refuses `DROP TABLE` on a system-versioned (temporal) table (13552), and the provider issued a plain DROP,
+so `DROP TABLE`, `CREATE OR REPLACE TABLE` (either form) and a dbt full refresh of such a table failed with
+13552 (measured on 0.2.21; no data changed). Now the table is switched to an ordinary one and dropped together with
+its history table, in one transaction of its own unless the caller's is open (a ROLLBACK keeps both). Gate:
+`verify_mssql_temporal_create` §6, which came with `CREATE TABLE … WITH (system_versioning = true, …)`
+([create-table-with-options.md](create-table-with-options.md), §System-versioned tables).
+
+Found on the way, NOT fixed: a table created in a schema that the ATTACH's `schema_filter` excludes cannot be found
+right after its CREATE (`Table with name x does not exist!` on the next statement; the table exists on the server).
+Measured on 0.2.21 and on the fixed build alike; an existing table in such a schema is reached by name.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

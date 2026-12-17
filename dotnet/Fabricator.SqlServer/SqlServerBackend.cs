@@ -2549,6 +2549,15 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         {
             _externalInfo.TryRemove(ExternalKey(schemaName, tableName), out _); // re-probe after re-create
         }
+        if (createTable)
+        {
+            // Refused before any statement: a CTAS declares no PRIMARY KEY, which system versioning needs.
+            ResolveTemporal(withOpts, schemaName, tableName, data.Schema, hasPrimaryKey: false, isCtas: true);
+        }
+        else if (withOpts?.Temporal is not null)
+        {
+            throw new NotSupportedException("WITH options apply to CREATE TABLE [AS], not to an append.");
+        }
         // partitionColumns is a Delta/lakehouse concept; SQL Server table partitioning is out of scope here — ignored.
         // sortColumns (native SORTED BY) becomes a Fabric Warehouse WITH (CLUSTER BY (cols)) on the created table.
         // schemaMode (COPY SCHEMA_MODE merge/overwrite) is a Delta concept — ignored here (SQL Server REPLACE already
@@ -2570,7 +2579,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             {
                 using var drop = connection.CreateCommand();
                 drop.Transaction = transaction;
-                drop.CommandText = $"IF OBJECT_ID({objectLiteral}, 'U') IS NOT NULL DROP TABLE {qualified}";
+                drop.CommandText = DropTableBatch(schemaName, tableName, ifExists: true);
                 drop.ExecuteNonQuery();
             }
             if (createTable)
@@ -4863,7 +4872,17 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         ExternalCreateSpec? External = null,
         string? TableType = null,      // regular-table storage form (per-table mssql_default_table_type)
         long? VarcharLength = null,    // per-table mssql_default_varchar_length
-        string? TextType = null);      // per-table mssql_ctas_text_type
+        string? TextType = null,       // per-table mssql_ctas_text_type
+        TemporalSpec? Temporal = null); // WITH (system_versioning = true, ...)
+
+    /// <summary>A system-versioned (temporal) table as <c>WITH (system_versioning = true, ...)</c> asks for it.
+    /// The period columns are always added by us and HIDDEN, so the table looks to DuckDB exactly like its
+    /// declared columns: a visible GENERATED ALWAYS column would make every INSERT that names all columns fail.
+    /// <paramref name="HistoryColumnstore"/> null = follow the table's own storage form (a clustered
+    /// columnstore table gets a clustered columnstore history, any other the rowstore history SQL Server
+    /// creates itself).</summary>
+    private sealed record TemporalSpec(string? HistorySchema, string? HistoryTable, bool? HistoryColumnstore,
+                                       string? Retention, string PeriodStart, string PeriodEnd);
 
     /// <summary>The EXTERNAL values of <c>table_type</c>. Anything else falls to the regular branch, so a typo
     /// surfaces as "not a valid storage form" rather than being silently treated as external.</summary>
@@ -4883,6 +4902,8 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         string? location = null, tableType = null, dataSource = null, fileFormat = null;
         string? textType = null;
         long? varcharLength = null;
+        string? systemVersioning = null, historyTable = null, historyTableType = null, historyRetention = null,
+                periodColumns = null;
         using (var doc = System.Text.Json.JsonDocument.Parse(optionsJson))
         {
             foreach (var p in doc.RootElement.EnumerateObject())
@@ -4922,6 +4943,21 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                     case "text_type":
                         textType = value.Trim();
                         break;
+                    case "system_versioning":
+                        systemVersioning = value.Trim();
+                        break;
+                    case "history_table":
+                        historyTable = value.Trim();
+                        break;
+                    case "history_table_type":
+                        historyTableType = value.Trim().ToUpperInvariant().Replace('_', ' ');
+                        break;
+                    case "history_retention":
+                        historyRetention = value.Trim();
+                        break;
+                    case "period_columns":
+                        periodColumns = value.Trim();
+                        break;
                     case "secret":
                         throw new NotSupportedException(
                             "WITH secret: credential auto-provisioning is not supported yet — pre-provision "
@@ -4930,11 +4966,14 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                     default:
                         throw new NotSupportedException(
                             $"unknown CREATE TABLE WITH option '{p.Name}' for the SQL Server provider "
-                            + "(supported: table_type, varchar_length, text_type, and for an external "
-                            + "table location, data_source, file_format).");
+                            + "(supported: table_type, varchar_length, text_type, system_versioning with "
+                            + "history_table, history_table_type, history_retention, period_columns, and for "
+                            + "an external table location, data_source, file_format).");
                 }
             }
         }
+        var temporal = ParseTemporalOptions(systemVersioning, historyTable, historyTableType, historyRetention,
+                                            periodColumns);
         // WHICH SHAPE IS THIS? The table_type VALUE decides, and `location` corroborates. Note an ordinary
         // table needs no table_type at all — `WITH (varchar_length=200)` alone is valid — which is why
         // "location is present" also forces the external branch rather than table_type alone.
@@ -4969,6 +5008,12 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                     "WITH varchar_length / text_type apply to an ordinary CREATE TABLE, not to an external "
                     + "table (its column types follow the storage files).");
             }
+            if (temporal is not null)
+            {
+                throw new NotSupportedException(
+                    "WITH system_versioning applies to an ordinary CREATE TABLE, not to an external table "
+                    + "(SQL Server keeps no history of files in storage).");
+            }
             return new SqlServerWithOptions(
                 External: new ExternalCreateSpec(location, tableType!, dataSource!, fileFormat));
         }
@@ -4987,7 +5032,116 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                 + "table_type='DELTA' (or 'PARQUET') with them.");
         }
         return new SqlServerWithOptions(TableType: tableType, VarcharLength: varcharLength,
-                                        TextType: textType);
+                                        TextType: textType, Temporal: temporal);
+    }
+
+    /// <summary>The <c>system_versioning</c> keys of a <c>WITH</c>. The history keys alone (without
+    /// <c>system_versioning = true</c>) are refused rather than ignored: a history option that does nothing is
+    /// the silent failure this surface refuses everywhere else.</summary>
+    private static TemporalSpec? ParseTemporalOptions(string? systemVersioning, string? historyTable,
+                                                      string? historyTableType, string? historyRetention,
+                                                      string? periodColumns)
+    {
+        bool on = false;
+        if (systemVersioning is not null)
+        {
+            on = systemVersioning.ToLowerInvariant() switch
+            {
+                "true" or "on" or "1" or "yes" => true,
+                "false" or "off" or "0" or "no" => false,
+                _ => throw new NotSupportedException(
+                    $"WITH system_versioning: expected true or false, got '{systemVersioning}'."),
+            };
+        }
+        if (!on)
+        {
+            if (historyTable is not null || historyTableType is not null || historyRetention is not null
+                || periodColumns is not null)
+            {
+                throw new NotSupportedException(
+                    "WITH history_table / history_table_type / history_retention / period_columns describe a "
+                    + "system-versioned table — add system_versioning = true.");
+            }
+            return null;
+        }
+
+        string? historySchema = null, historyName = null;
+        if (historyTable is not null)
+        {
+            var parts = SplitOptionNames(historyTable, '.');
+            if (parts.Count is < 1 or > 2)
+            {
+                throw new NotSupportedException(
+                    $"WITH history_table: expected 'table' or 'schema.table', got '{historyTable}'.");
+            }
+            historySchema = parts.Count == 2 ? parts[0] : null;
+            historyName = parts[^1];
+        }
+
+        bool? columnstore = null;
+        if (historyTableType is not null)
+        {
+            columnstore = historyTableType switch
+            {
+                "CLUSTERED COLUMNSTORE" or "COLUMNSTORE" or "CCI" => true,
+                "ROWSTORE" => false,
+                _ => throw new NotSupportedException(
+                    $"WITH history_table_type: '{historyTableType}' is not supported (CLUSTERED COLUMNSTORE "
+                    + "or ROWSTORE)."),
+            };
+        }
+
+        string? retention = null;
+        if (historyRetention is not null)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(
+                historyRetention, @"^\s*(?:(infinite)|(\d+)\s*(day|days|week|weeks|month|months|year|years))\s*$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!m.Success)
+            {
+                throw new NotSupportedException(
+                    $"WITH history_retention: expected 'INFINITE' or '<n> DAYS|WEEKS|MONTHS|YEARS', got "
+                    + $"'{historyRetention}'.");
+            }
+            retention = m.Groups[1].Success
+                ? "INFINITE"
+                : m.Groups[2].Value + " " + m.Groups[3].Value.ToUpperInvariant();
+        }
+
+        string start = "valid_from", end = "valid_to";
+        if (periodColumns is not null)
+        {
+            var names = SplitOptionNames(periodColumns, ',');
+            if (names.Count != 2 || string.Equals(names[0], names[1], StringComparison.OrdinalIgnoreCase))
+            {
+                throw new NotSupportedException(
+                    $"WITH period_columns: expected two distinct names 'start, end', got '{periodColumns}'.");
+            }
+            start = names[0];
+            end = names[1];
+        }
+        return new TemporalSpec(historySchema, historyName, columnstore, retention, start, end);
+    }
+
+    /// <summary>Names in an option value, split on <paramref name="separator"/>, trimmed and unbracketed
+    /// (<c>[a]</c> / <c>"a"</c>). Empty parts are kept so a malformed value fails the caller's count.</summary>
+    private static List<string> SplitOptionNames(string value, char separator)
+    {
+        var list = new List<string>();
+        foreach (var part in value.Split(separator))
+        {
+            var t = part.Trim();
+            if (t.Length >= 2 && ((t[0] == '[' && t[^1] == ']') || (t[0] == '"' && t[^1] == '"')))
+            {
+                t = t.Substring(1, t.Length - 2);
+            }
+            if (t.Length == 0)
+            {
+                throw new NotSupportedException($"WITH: an empty name in '{value}'.");
+            }
+            list.Add(t);
+        }
+        return list;
     }
 
     // Splits the SQL-visible location (s3://<host>/<bucket>/<path>) into the CLIENT-side URI
@@ -5095,6 +5249,10 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             return;
         }
         _externalInfo.TryRemove(ExternalKey(schemaName, tableName), out _); // re-probe after re-create
+        // A system-versioned table is checked before any statement is issued (a warehouse engine must never see
+        // one it refuses: a failed statement aborts the transaction there).
+        var pkColumns = ParseIndexGroup(primaryKey);
+        var temporal = ResolveTemporal(withOpts, schemaName, tableName, columns, pkColumns.Count > 0, isCtas: false);
         // partitionColumns is a Delta/lakehouse concept; not applied to SQL Server DDL here (ignored).
         // sortColumns (native SORTED BY) becomes a Fabric Warehouse WITH (CLUSTER BY (cols)) layout — see BuildCreateTable.
         // identityColumns (DuckDB GENERATED-column marker) become IDENTITY columns — see BuildCreateTable.
@@ -5105,7 +5263,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         try
         {
             string qualified = Quote(schemaName) + "." + Quote(tableName);
-            var pk = ParseIndexGroup(primaryKey);
+            var pk = pkColumns;
             var uniqueGroups = ParseIndexGroups(uniques);
 
             // Fabric Warehouse / Synapse reject PRIMARY KEY/UNIQUE declared INLINE in CREATE TABLE (error
@@ -5141,12 +5299,14 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
 
             string create = BuildCreateTable(qualified, columns, Profile, primaryKey, uniques, defaults, sortColumns,
                                               identityColumns, ResolveAddIdentity(), withOpts,
-                                              _hiddenRowId && pk.Count == 0 && uniqueGroups.Count == 0);
+                                              _hiddenRowId && pk.Count == 0 && uniqueGroups.Count == 0, temporal);
             using var cmd0 = connection.CreateCommand();
             cmd0.Transaction = transaction;
-            cmd0.CommandText = ifNotExists
-                ? $"IF OBJECT_ID({ObjectLiteral(schemaName, tableName)}, 'U') IS NULL {create}"
-                : create;
+            cmd0.CommandText = temporal is not null
+                ? TemporalCreateBatch(ifNotExists ? ObjectLiteral(schemaName, tableName) : null, create, temporal)
+                : ifNotExists
+                    ? $"IF OBJECT_ID({ObjectLiteral(schemaName, tableName)}, 'U') IS NULL {create}"
+                    : create;
             Log.LogDebug("ddl create [txn={Txn} own={Own}] {Table}: {Sql}",
                         AmbientTransaction.Current, owns, qualified, Trunc(cmd0.CommandText));
             cmd0.ExecuteNonQuery();
@@ -5194,7 +5354,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         }
         else
         {
-            ExecuteNonQuery((ifExists ? "DROP TABLE IF EXISTS " : "DROP TABLE ") + qualified);
+            ExecuteNonQuery(DropTableBatch(schemaName, tableName, ifExists));
         }
         _externalInfo.TryRemove(ExternalKey(schemaName, tableName), out _);
     }
@@ -6153,9 +6313,18 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                                            string? uniques, string? defaults,
                                            IReadOnlyList<string>? clusterColumns = null,
                                            IReadOnlyList<string>? identityColumns = null, bool addIdentity = false,
-                                           SqlServerWithOptions? with = null, bool hiddenRowId = false)
+                                           SqlServerWithOptions? with = null, bool hiddenRowId = false,
+                                           ResolvedTemporal? temporal = null)
     {
         var defaultMap = ParseDefaults(defaults);
+        // Columns in a PRIMARY KEY / UNIQUE constraint. A text or binary column there cannot be MAX (1919: "of a
+        // type that is invalid for use as a key column"), and MAX is what VARCHAR / BLOB map to unless a length
+        // is in force, so such a column gets a bounded type instead (KeyColumnSqlType).
+        var keyColumns = new HashSet<int>(ParseIndexGroup(primaryKey));
+        foreach (var group in ParseIndexGroups(uniques))
+        {
+            keyColumns.UnionWith(group);
+        }
         // Columns marked IDENTITY (a DuckDB GENERATED-column marker), matched by name (case-insensitive).
         var identitySet = identityColumns is { Count: > 0 }
             ? new HashSet<string>(identityColumns, StringComparer.OrdinalIgnoreCase)
@@ -6186,7 +6355,9 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                 continue;
             }
             sb.Append(Quote(field.Name)).Append(' ')
-              .Append(MapArrowFieldToSqlType(field, profile, with?.TextType, with?.VarcharLength))
+              .Append(keyColumns.Contains(i)
+                  ? KeyColumnSqlType(field, profile, with)
+                  : MapArrowFieldToSqlType(field, profile, with?.TextType, with?.VarcharLength))
               .Append(field.IsNullable ? " NULL" : " NOT NULL");
             if (defaultMap.TryGetValue(i, out var defaultValue))
             {
@@ -6203,6 +6374,18 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         {
             sb.Append(", ").Append(Quote(HiddenRowIdColumn)).Append(IdentityClause(profile));
         }
+        // System versioning: the two period columns, HIDDEN so DuckDB sees the declared columns only (SELECT *
+        // leaves them out, and an INSERT naming every column does not name them). datetime2(7) is SQL Server's
+        // own precision for them.
+        if (temporal is not null)
+        {
+            sb.Append(", ").Append(Quote(temporal.PeriodStart))
+              .Append(" DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL")
+              .Append(", ").Append(Quote(temporal.PeriodEnd))
+              .Append(" DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL")
+              .Append(", PERIOD FOR SYSTEM_TIME (").Append(Quote(temporal.PeriodStart)).Append(", ")
+              .Append(Quote(temporal.PeriodEnd)).Append(')');
+        }
         // Clustered columnstore (mssql_default_table_type='clustered columnstore'). Box / Azure SQL only:
         // emit an inline INDEX … CLUSTERED COLUMNSTORE so the table is columnstore. Fabric/Synapse tables
         // are columnstore implicitly and reject an inline INDEX, so it is a no-op there (IsWarehouse gate).
@@ -6210,10 +6393,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         // The per-table WITH (table_type=...) outranks the session default. An explicit HEAP/ROWSTORE is
         // therefore a real OPT-OUT, not merely "unset" — which is the whole point of having it per table when
         // the session default is columnstore.
-        bool cci = !profile.IsWarehouse &&
-                   IsClusteredColumnstore(with?.TableType
-                       ?? ProviderSettingsStore.Instance.GetString(SqlServerBackend.ProviderName,
-                                                                   "mssql_default_table_type"));
+        bool cci = TableIsColumnstore(profile, with);
         if (cci)
         {
             sb.Append(", INDEX ").Append(Quote(ColumnstoreIndexName(qualified))).Append(" CLUSTERED COLUMNSTORE");
@@ -6239,6 +6419,15 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             sb.Append(", UNIQUE").Append(keyKind).Append(" (").Append(ColumnList(schema, group)).Append(')');
         }
         sb.Append(')');
+        if (temporal is not null)
+        {
+            sb.Append(" WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = ").Append(temporal.HistoryQualified);
+            if (temporal.Retention is not null)
+            {
+                sb.Append(", HISTORY_RETENTION_PERIOD = ").Append(temporal.Retention);
+            }
+            sb.Append("))");
+        }
 
         // Fabric Warehouse / Synapse data-layout clustering: CREATE TABLE x (...) WITH (CLUSTER BY (c1, c2)).
         // Columns come from a native SORTED BY clause (clusterColumns), else the mssql_cluster_by setting.
@@ -6258,6 +6447,165 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             sb.Append("))");
         }
         return sb.ToString();
+    }
+
+    /// <summary>Whether a table created with <paramref name="with"/> is a clustered columnstore table: the
+    /// per-table <c>table_type</c>, else <c>mssql_default_table_type</c>. Never on a warehouse engine (its tables
+    /// are columnstore implicitly and take no index clause).</summary>
+    private static bool TableIsColumnstore(ServerProfile profile, SqlServerWithOptions? with)
+        => !profile.IsWarehouse
+           && IsClusteredColumnstore(with?.TableType
+                  ?? ProviderSettingsStore.Instance.GetString(SqlServerBackend.ProviderName,
+                                                              "mssql_default_table_type"));
+
+    /// <summary>The longest text a key column gets when no length is in force: 450 characters, i.e. 900 bytes
+    /// as NVARCHAR, SQL Server's limit for a clustered index key.</summary>
+    private const int KeyTextLength = 450;
+
+    /// <summary>The SQL type of a column in a PRIMARY KEY / UNIQUE constraint: the ordinary mapping, except that
+    /// a text or binary column whose mapping would be MAX gets a bounded length, because SQL Server refuses a MAX
+    /// column as an index key (1919). An explicit length (<c>varchar_length</c>, the session default) or an
+    /// explicit text type is kept as it is: the caller chose it. A longer value then fails at the insert (SQL
+    /// Server never truncates silently).</summary>
+    private static string KeyColumnSqlType(Field field, ServerProfile profile, SqlServerWithOptions? with)
+    {
+        string mapped = MapArrowFieldToSqlType(field, profile, with?.TextType, with?.VarcharLength);
+        bool explicitTextType = !string.IsNullOrWhiteSpace(
+            with?.TextType ?? ProviderSettingsStore.Instance.GetString(SqlServerBackend.ProviderName,
+                                                                       "mssql_ctas_text_type"));
+        if (!mapped.EndsWith("(MAX)", StringComparison.OrdinalIgnoreCase)
+            || (explicitTextType && field.DataType.TypeId != ArrowTypeId.Binary))
+        {
+            return mapped;
+        }
+        int bound = field.DataType.TypeId == ArrowTypeId.Binary ? 2 * KeyTextLength : KeyTextLength;
+        return mapped.Substring(0, mapped.Length - "(MAX)".Length) + "(" + bound + ")";
+    }
+
+    /// <summary>A system-versioned table as it will be created: the history table resolved and quoted, its
+    /// storage form decided.</summary>
+    private sealed record ResolvedTemporal(string HistoryQualified, string HistoryLiteral, string HistoryName,
+                                           bool HistoryColumnstore, string? Retention, string PeriodStart,
+                                           string PeriodEnd);
+
+    /// <summary>Checks a <c>WITH (system_versioning = true)</c> against the table it is for, before any statement
+    /// is issued, and resolves the history table: <c>&lt;schema&gt;.&lt;table&gt;_history</c> unless
+    /// <c>history_table</c> names one. A table of that name that already exists becomes the history if its columns
+    /// fit (SQL Server's own rule, checked by SQL Server).</summary>
+    private ResolvedTemporal? ResolveTemporal(SqlServerWithOptions? with, string schemaName, string tableName,
+                                              Schema columns, bool hasPrimaryKey, bool isCtas)
+    {
+        if (with?.Temporal is not { } spec)
+        {
+            return null;
+        }
+        if (Profile.IsWarehouse)
+        {
+            throw new NotSupportedException(
+                "WITH system_versioning: a warehouse engine (Fabric Warehouse, Synapse) has no system-versioned "
+                + "tables; it keeps time travel itself (FROM t AT (TIMESTAMP => ...)).");
+        }
+        if (isCtas)
+        {
+            throw new NotSupportedException(
+                "WITH system_versioning: SQL Server needs a PRIMARY KEY on a system-versioned table, and CREATE "
+                + "TABLE ... AS cannot declare one. Declare the table with its key, CREATE TABLE t (..., PRIMARY "
+                + "KEY (...)) WITH (system_versioning = true), then INSERT INTO t SELECT ....");
+        }
+        if (!hasPrimaryKey)
+        {
+            throw new NotSupportedException(
+                "WITH system_versioning: SQL Server needs a PRIMARY KEY on a system-versioned table; declare one.");
+        }
+        foreach (var name in new[] { spec.PeriodStart, spec.PeriodEnd })
+        {
+            if (columns.FieldsList.Any(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new NotSupportedException(
+                    $"WITH system_versioning: the table already has a column '{name}', which is the name of a "
+                    + "period column; name the period columns with period_columns = 'start, end'.");
+            }
+        }
+        string historySchema = spec.HistorySchema ?? schemaName;
+        string historyName = spec.HistoryTable ?? tableName + "_history";
+        if (string.Equals(historySchema, schemaName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(historyName, tableName, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new NotSupportedException("WITH history_table: the history table cannot be the table itself.");
+        }
+        string historyQualified = Quote(historySchema) + "." + Quote(historyName);
+        return new ResolvedTemporal(historyQualified, QuotedObjectLiteral(historySchema, historyName), historyName,
+                                    spec.HistoryColumnstore ?? TableIsColumnstore(Profile, with), spec.Retention,
+                                    spec.PeriodStart, spec.PeriodEnd);
+    }
+
+    /// <summary><c>N'[schema].[table]'</c>: an object name for OBJECT_ID that survives dots and quotes in the
+    /// names (<see cref="ObjectLiteral"/> joins the bare names).</summary>
+    private static string QuotedObjectLiteral(string schemaName, string tableName)
+        => "N'" + (Quote(schemaName) + "." + Quote(tableName)).Replace("'", "''") + "'";
+
+    /// <summary>The batch that creates a system-versioned table: the CREATE, then (for a columnstore history)
+    /// the history's clustered index made a clustered columnstore index. SQL Server always creates the history
+    /// table with a clustered ROWSTORE index, also for a columnstore table (measured), and converting it while it
+    /// is empty costs nothing. One transaction of its own unless the caller's is open (<c>@@TRANCOUNT</c>), so a
+    /// failed conversion leaves no table behind. <paramref name="ifNotExistsLiteral"/> non-null = CREATE TABLE IF
+    /// NOT EXISTS.</summary>
+    private static string TemporalCreateBatch(string? ifNotExistsLiteral, string create, ResolvedTemporal t)
+    {
+        var sb = new StringBuilder();
+        if (ifNotExistsLiteral is not null)
+        {
+            sb.Append("IF OBJECT_ID(").Append(ifNotExistsLiteral).Append(", 'U') IS NULL ");
+        }
+        sb.Append("BEGIN DECLARE @fx_own bit = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END; ")
+          .Append("IF @fx_own = 1 BEGIN TRANSACTION; BEGIN TRY ")
+          .Append(create).Append("; ");
+        if (t.HistoryColumnstore)
+        {
+            // Inside an N'' literal the quoted names need their quotes doubled.
+            string hist = t.HistoryQualified.Replace("'", "''");
+            string newIndex = Quote("ix_" + t.HistoryName).Replace("'", "''");
+            sb.Append("DECLARE @fx_h int = OBJECT_ID(").Append(t.HistoryLiteral).Append(", 'U'); ")
+              .Append("DECLARE @fx_ix sysname = (SELECT name FROM sys.indexes WHERE object_id = @fx_h AND index_id = 1); ")
+              .Append("DECLARE @fx_sql nvarchar(max) = CASE ")
+              .Append("WHEN @fx_ix IS NULL THEN N'CREATE CLUSTERED COLUMNSTORE INDEX ").Append(newIndex)
+              .Append(" ON ").Append(hist).Append("' ")
+              .Append("WHEN EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = @fx_h AND index_id = 1 AND type = 5) THEN NULL ")
+              .Append("ELSE N'CREATE CLUSTERED COLUMNSTORE INDEX ' + QUOTENAME(@fx_ix) + N' ON ").Append(hist)
+              .Append(" WITH (DROP_EXISTING = ON)' END; ")
+              .Append("IF @fx_sql IS NOT NULL EXEC (@fx_sql); ");
+        }
+        sb.Append("IF @fx_own = 1 COMMIT TRANSACTION; END TRY BEGIN CATCH ")
+          .Append("IF @fx_own = 1 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH END");
+        return sb.ToString();
+    }
+
+    /// <summary>The DROP for a table. SQL Server refuses DROP TABLE on a system-versioned table (13552), so such a
+    /// table is first switched to an ordinary one and its history table dropped with it: a DROP TABLE removes the
+    /// table, and its history belongs to it (a history table left behind would also be taken up again as the
+    /// history of the next table created under that history name). One transaction of its own unless the
+    /// caller's is open. On a warehouse engine the plain DROP, unchanged (it has no temporal tables, and a probe
+    /// it refuses would abort the transaction).</summary>
+    private string DropTableBatch(string schemaName, string tableName, bool ifExists)
+    {
+        string qualified = Quote(schemaName) + "." + Quote(tableName);
+        string plain = (ifExists ? "DROP TABLE IF EXISTS " : "DROP TABLE ") + qualified;
+        if (Profile.IsWarehouse)
+        {
+            return plain;
+        }
+        return "DECLARE @fx_t int = OBJECT_ID(" + QuotedObjectLiteral(schemaName, tableName) + ", 'U'); "
+             + "IF @fx_t IS NOT NULL AND OBJECTPROPERTY(@fx_t, 'TableTemporalType') = 2 BEGIN "
+             + "DECLARE @fx_hist nvarchar(600) = (SELECT QUOTENAME(SCHEMA_NAME(h.schema_id)) + N'.' + QUOTENAME(h.name) "
+             + "FROM sys.tables c JOIN sys.tables h ON h.object_id = c.history_table_id WHERE c.object_id = @fx_t); "
+             + "DECLARE @fx_own bit = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END; "
+             + "IF @fx_own = 1 BEGIN TRANSACTION; BEGIN TRY "
+             + "ALTER TABLE " + qualified + " SET (SYSTEM_VERSIONING = OFF); "
+             + "DROP TABLE " + qualified + "; "
+             + "DECLARE @fx_sql nvarchar(max) = N'DROP TABLE ' + @fx_hist; EXEC (@fx_sql); "
+             + "IF @fx_own = 1 COMMIT TRANSACTION; END TRY BEGIN CATCH "
+             + "IF @fx_own = 1 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH END "
+             + "ELSE " + plain + ";";
     }
 
     // The effective CLUSTER BY columns: a native SORTED BY clause wins; otherwise the mssql_cluster_by session

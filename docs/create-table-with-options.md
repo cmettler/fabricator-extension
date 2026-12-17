@@ -519,6 +519,47 @@ SQL-Server-keyed UPDATE refused, ROLLBACK undoing it, and OPENROWSET agreeing af
 the after-write refusal dies at its row. `verify_mssql_external_delete` (43 → 45) and `verify_mssql_s3_polybase`
 (267 → 268) assert a ROLLBACK where they pinned the old refusal.
 
+## System-versioned tables — BUILT 2026-12-17 (C#-only, no ABI)
+
+`CREATE TABLE … WITH (system_versioning = true [, history_table = '[schema.]name'] [, history_table_type =
+'clustered columnstore' | 'rowstore'] [, history_retention = 'infinite' | '<n> days|weeks|months|years']
+[, period_columns = 'start, end'])` on the SQL Server provider creates a system-versioned (temporal) table.
+Suggested by the user while building the IVM dbt flow (a model whose SQL Server target is read by another model
+must deliver its own changes, and a temporal target does).
+
+What was measured before building (SQL Server 2025, `docker/` rig):
+- SQL Server creates the history table with a clustered ROWSTORE index (`ix_<history>`, on the period columns),
+  also when the current table is a clustered columnstore table. `CREATE CLUSTERED COLUMNSTORE INDEX ix_<history>
+  … WITH (DROP_EXISTING = ON)` converts it, also inside a transaction, and a ROLLBACK removes table and history.
+- HIDDEN period columns are invisible to `SELECT *` and to our column discovery (DuckDB sees the declared columns);
+  INSERT, the bulk INSERT, UPDATE, DELETE and MERGE through DuckDB work and write the history.
+- `DROP TABLE` of a system-versioned table fails (13552) — so did ours (known-limitations 1.40).
+- A history table name already in use by another temporal table: SQL Server refuses with 13514.
+
+As built:
+- The period columns are always ours and always HIDDEN (`DATETIME2 GENERATED ALWAYS AS ROW START/END HIDDEN`): a
+  visible GENERATED ALWAYS column would make every INSERT that names all columns fail. Names `valid_from` /
+  `valid_to` unless `period_columns`; a declared column of that name is refused.
+- History storage: `history_table_type`, else the table's own storage form (`table_type`, else
+  `mssql_default_table_type`): a columnstore table gets a columnstore history, any other SQL Server's rowstore one.
+  The conversion runs in the same batch as the CREATE, in a transaction of its own unless the caller's is open
+  (`@@TRANCOUNT`), so a failed conversion leaves nothing behind (not gated: no way found to make the conversion
+  fail after the CREATE succeeded).
+- History name `<schema>.<table>_history` unless `history_table`; an existing table of that name becomes the history
+  if its columns fit (SQL Server's rule). Retention emits `HISTORY_RETENTION_PERIOD` only when given.
+- Refused before any statement: no PRIMARY KEY (SQL Server's rule), a `CREATE TABLE … AS` (it cannot declare one —
+  declare the table, then INSERT … SELECT), a warehouse engine (no system-versioned tables; a probe it refuses would
+  abort the transaction), the history keys without `system_versioning = true`, an external table.
+- `DROP TABLE` (and the drop of every `CREATE OR REPLACE`): a system-versioned table is switched off and dropped
+  with its history table, in one transaction of its own unless the caller's is open. Never on a warehouse engine.
+- With it, the old gap "length-aware VARCHAR mapping" closed for keys: a PRIMARY KEY / UNIQUE column whose type would
+  be `MAX` gets `NVARCHAR(450)` / `VARCHAR(450)` / `VARBINARY(900)` (SQL Server refuses a MAX key column, 1919; 900
+  bytes is the clustered key limit). An explicit length (`varchar_length`, `mssql_default_varchar_length`) or text
+  type is kept; a longer value fails at the insert.
+
+Gate: `verify_mssql_temporal_create` (service, 148). Six mutants, each caught: no columnstore conversion, no default
+from the table's storage, the plain DROP, no key bound, visible period columns, no retention clause.
+
 ## Appendix — records moved verbatim from CLAUDE.md (2026-11-16)
 
 These were open-thread or reference records in CLAUDE.md. They are closed, so they moved here word for word in the 2026-11-16 cleanup; links inside them are written relative to the repo root, as they were in CLAUDE.md.

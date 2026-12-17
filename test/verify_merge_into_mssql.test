@@ -161,9 +161,9 @@ SELECT fabricator_exec('db', 'DROP TABLE dbo.fabricator_mnorow');
 #    ReferenceKeyColumns destructures into its key vectors — so this is the one row-identity shape the
 #    Delta suite structurally CANNOT cover (a Delta table's rowid is always a single virtual BIGINT).
 #    Both the UPDATE and the DELETE action have to resolve their keys through that struct.
-#    NOTE both key columns are INTEGER on purpose: our VARCHAR maps to nvarchar(max), which SQL Server
-#    refuses as an index key column (error 1919) — the documented length-aware-VARCHAR gap, unrelated
-#    to merges.
+#    NOTE both key columns are INTEGER. (Until 2026-12-17 a VARCHAR key was impossible here: VARCHAR mapped to
+#    nvarchar(max), which SQL Server refuses as an index key column, 1919. A key column now gets NVARCHAR(450),
+#    verify_mssql_temporal_create §5.)
 # ==============================================================================================
 
 statement ok

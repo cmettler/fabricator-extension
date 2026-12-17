@@ -1079,8 +1079,10 @@ The write mapping is **profile-adaptive** — it follows the connected engine's 
 
 - **Text type** is driven by the **collation** (a `_UTF8` collation → `VARCHAR`, else `NVARCHAR`), not the
   edition. Length `n` comes from `mssql_default_varchar_length` (unset ⇒ `MAX`); `mssql_ctas_text_type` is a
-  whole-type override (e.g. `'VARCHAR(64)'`). `MAX` columns can't be a `PRIMARY KEY`/`UNIQUE` key, so set a
-  length for indexable string keys.
+  whole-type override (e.g. `'VARCHAR(64)'`). SQL Server refuses a `MAX` column as a `PRIMARY KEY`/`UNIQUE`
+  key, so a key column of a text or binary type that would be `MAX` gets `NVARCHAR(450)` / `VARCHAR(450)` /
+  `VARBINARY(900)` instead (900 bytes, the clustered key limit); an explicit length or text type is kept, and a
+  longer value fails at the insert, it is never cut.
 - **`datetime2`/`time` scale** is the engine max (7 on box, 6 on Fabric).
 
 On **reads**, SQL Server types map to DuckDB via SqlClient + Arrow:
@@ -4322,7 +4324,7 @@ use: a transaction's pinned connection keeps the MARS mode it was opened with fo
 | `mssql_result_set_caching` | **Active** | Fabric Warehouse / Lakehouse SQL endpoint only: **default `true`** lets Fabric answer a repeated scan from its result set cache (on by default on a warehouse). `false` adds `OPTION (USE HINT ('DISABLE_RESULT_SET_CACHE'))` to every query the provider generates, so each statement is executed again — for timing comparisons. A session cannot switch Fabric's cache itself (`SET RESULT_SET_CACHING` is refused there). Queries you write yourself (`fabricator_query`) are not touched. No effect on box SQL Server. Overrides the per-catalog `result_set_caching` ATTACH option |
 | `mssql_session_context` | **Active** | A JSON object of keys and values, e.g. `'{"dbt_run_id": "…"}'`, set with `sp_set_session_context` on **every** connection the provider opens — pooled, pinned or bulk — so the server reads them with `SESSION_CONTEXT(N'key')` and Fabric query insights can attribute the work. Values: string, number, boolean or null; key ≤ 128 characters, value ≤ 4000. A `SET` inside a transaction reaches its pinned connection at the next write. Unset = nothing sent; `'{}'` sends nothing even over an ATTACH tag. Overrides the per-catalog `session_context` ATTACH option. See [Session context](#session-context-set-mssql_session_context-sql-server--fabric) |
 | `mssql_command_timeout` | **Active** | `SqlCommand.CommandTimeout` (seconds) for scans / DML / bulk; **default `0` = infinite**. Server-enforced per round-trip; overrides the per-catalog `command_timeout` ATTACH option |
-| `mssql_default_varchar_length` | **Active** | Length `n` for created text columns (`NVARCHAR(n)`/`VARCHAR(n)`); unset ⇒ `MAX`. Needed for indexable string keys |
+| `mssql_default_varchar_length` | **Active** | Length `n` for created text columns (`NVARCHAR(n)`/`VARCHAR(n)`); unset ⇒ `MAX` (a `PRIMARY KEY`/`UNIQUE` column then gets 450) |
 | `mssql_default_table_type` | **Active** | Created-table storage: `''` (rowstore) \| `clustered columnstore` (CCI, box/Azure; no-op on Fabric — columnstore already) |
 | `mssql_cluster_by` | **Active** | Comma-separated columns → Fabric Warehouse/Synapse `WITH (CLUSTER BY (cols))` on created tables (fallback for a native `SORTED BY` clause; no-op on box) |
 | `mssql_add_identity` | **Active** | Auto-add a `BIGINT IDENTITY` surrogate key (`<table>_id`) to created tables (CREATE + CTAS); overrides the per-catalog `add_identity` ATTACH option (`SET false` to skip for fact tables) |
@@ -4439,6 +4441,36 @@ CREATE TABLE db.dbo.t (id INTEGER) WITH (table_type='HEAP');                    
 `HEAP` / `ROWSTORE` describe an ordinary table's storage, while `DELTA` / `PARQUET` describe an S3 external
 table and require `location` (see the data-virtualization section). `varchar_length` / `text_type` are
 refused on an external table — its column types come from the storage files.
+
+#### System-versioned (temporal) tables
+
+`WITH (system_versioning = true)` creates a SQL Server system-versioned table: every UPDATE and DELETE keeps
+the old row in a history table, and `FROM t AT (TIMESTAMP => ...)` reads the table as it was.
+
+```sql
+CREATE TABLE db.dbo.prices (sku VARCHAR PRIMARY KEY, price DECIMAL(18,2))
+  WITH (system_versioning = true,
+        history_table_type = 'clustered columnstore',  -- or 'rowstore'
+        history_retention = '6 months',                -- or 'infinite' (the default)
+        history_table = 'dbo.prices_history',          -- the default: <schema>.<table>_history
+        period_columns = 'valid_from, valid_to');      -- the default names
+UPDATE db.dbo.prices SET price = price * 1.1;
+SELECT * FROM db.dbo.prices AT (TIMESTAMP => TIMESTAMP '2026-12-17 08:00:00');  -- UTC
+```
+
+- The two period columns are added for you and are **hidden**: DuckDB sees only the declared columns, and an
+  INSERT never has to name them. Read them with `fabricator_query` if you need them.
+- The history table is a clustered columnstore table if `history_table_type` says so, else it is stored like
+  the table itself: a `table_type = 'clustered columnstore'` table (or `mssql_default_table_type`) gets a
+  columnstore history, any other the rowstore history SQL Server creates. Columnstore suits an append-only
+  history that is read by time ranges, and its retention cleanup drops whole row groups.
+- A **PRIMARY KEY is required** (SQL Server's rule), so a `CREATE TABLE ... AS` cannot be system-versioned:
+  declare the table with its key, then `INSERT INTO ... SELECT`.
+- `DROP TABLE` removes the table **and its history** (SQL Server refuses a plain DROP of a system-versioned
+  table); in a transaction, `ROLLBACK` keeps both. `CREATE OR REPLACE` therefore starts with a new, empty
+  history. A table of the `history_table` name that already exists becomes the history if its columns fit
+  (SQL Server checks that).
+- Not on Fabric Warehouse / Synapse, which have no system-versioned tables (they keep time travel themselves).
 
 ### Parquet write options (Delta)
 
