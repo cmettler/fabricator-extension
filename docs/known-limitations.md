@@ -598,6 +598,18 @@ crossing (no context) still takes the last-loaded instance, and so does the forw
 caught: the host ignoring the context, a pinned query taking the context's instance, the bridge passing the context
 only for an inherited session.
 
+⚠ The first form of this fix (`4d0f1e3`, never released) made the host READ the context pointer the bridge passed, and
+the bridge can pass one whose context is gone: a task started during a call inherits the pointer and can run after the
+call ended. A Delta native read's per-file pump did exactly that after its host connection had closed, and the process
+died (MEASURED: 0xC0000005 in `HostFs.Query` from `DeltaNativeReader.ProbeFileNodes`, with `delta.diff` under
+`fabricator_host_query`, about one call in eight; before the fix such a query carried no context, so it never showed).
+So the host never dereferences such a pointer now: it records each context's instance when it hands the context to the
+bridge (a weak reference, erased when the context is destroyed) and only looks the pointer up; a pointer it does not
+know any more gets the last-loaded instance, as before, and its session is not inherited. MEASURED with `delta.diff`
+(the next change on this line): the same call 100 times in a row, where it crashed at the 8th before; no released
+function triggers it reliably (120 early-ended Delta reads under `fabricator_host_query` did not), so its suite gate
+comes with `delta.diff`. The recording half is gated by check [1b]: mutant "never record" fails all five checks.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

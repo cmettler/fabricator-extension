@@ -24,6 +24,8 @@
 #include "duckdb/function/replacement_scan.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp" // HostContextState (the context registry)
+#include "duckdb/common/unordered_map.hpp"
 #include "duckdb/planner/expression/bound_parameter_data.hpp" // named parameter binding for host_query
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/config.hpp"
@@ -1143,14 +1145,51 @@ static shared_ptr<DatabaseInstance> HostDb() {
 	return g_host_db.lock();
 }
 
+// Every client context the host has handed to managed code, with the instance it belongs to (ABI v105).
+// ⚠⚠ NEVER DEREFERENCE A CONTEXT POINTER THAT CAME BACK FROM MANAGED CODE. Managed code keeps it in an AsyncLocal,
+// and a task started during a call inherits it and can still run after the call, and the context, are gone: a Delta
+// native read's per-file pump outlived the host connection that started it, and its next host_query read the freed
+// context (MEASURED: 0xC0000005 in HostFs.Query <- DeltaNativeReader.ProbeFileNodes, delta.diff under
+// fabricator_host_query, about 1 run in 8; before v105 such a call carried no context, so it never showed). So the
+// pointer is only a KEY: SetActiveOpener records it while its context is live (RememberHostContext), a state on the
+// context erases it when the context is destroyed, and a key that is not recorded (or no longer) gets HostDb(), the
+// answer before v105.
+class HostContextState : public ClientContextState {
+public:
+	explicit HostContextState(FabricatorHandle key) : key_(key) {
+	}
+	~HostContextState() override;
+
+private:
+	FabricatorHandle key_;
+};
+
+static mutex g_host_contexts_lock;
+static unordered_map<FabricatorHandle, weak_ptr<DatabaseInstance>> g_host_contexts;
+
+HostContextState::~HostContextState() {
+	lock_guard<mutex> guard(g_host_contexts_lock);
+	g_host_contexts.erase(key_);
+}
+
 // The instance a host_query / host_connection_open runs on: the CALLER'S (ABI v105). ⚠ Before v105 it was
 // always HostDb(), the instance that loaded fabricator LAST in the process, so with two DuckDB instances in
 // one process a host query of the first ran on the second (its catalogs, secrets, settings), and once that
 // one closed every host query of the first failed with "host database not available" (MEASURED on 0.2.23;
-// docs/known-limitations.md 1.43). A call outside any crossing passes no context and keeps the old answer.
-static shared_ptr<DatabaseInstance> CallerDb(FabricatorHandle client_context) {
+// docs/known-limitations.md 1.43). A call outside any crossing passes no context and keeps the old answer, and so
+// does a context that is gone (see g_host_contexts). `live` reports whether the context was recorded and alive at
+// the lookup, the only case in which the caller may read its session.
+static shared_ptr<DatabaseInstance> CallerDb(FabricatorHandle client_context, bool &live) {
+	live = false;
 	if (client_context) {
-		return reinterpret_cast<ClientContext *>(client_context)->db;
+		lock_guard<mutex> guard(g_host_contexts_lock);
+		auto it = g_host_contexts.find(client_context);
+		if (it != g_host_contexts.end()) {
+			if (auto db = it->second.lock()) {
+				live = true;
+				return db;
+			}
+		}
 	}
 	return HostDb();
 }
@@ -1175,8 +1214,9 @@ int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHo
 	try {
 		// A PINNED connection already belongs to an instance (the one it was opened on); a fresh one is opened on
 		// the caller's (CallerDb).
+		bool live = false;
 		auto db = connection ? (*reinterpret_cast<shared_ptr<HostConnection> *>(connection))->conn->context->db
-		                     : CallerDb(client_context);
+		                     : CallerDb(client_context, live);
 		if (!db) {
 			throw IOException("fabricator host_query: host database not available");
 		}
@@ -1186,14 +1226,15 @@ int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHo
 				in.push_back({string(inputs->names[i]), inputs->streams[i]});
 			}
 		}
-		// ⚠ The caller's session, when it gave us one (ABI v83). Captured HERE, on the caller's LIVE
-		// context — the handle is valid only for the duration of this synchronous call — and applied to
+		// ⚠ The caller's session, when it gave us one (ABI v83) and the context is recorded as live (CallerDb; a
+		// pinned connection does not look it up, and its session was applied when it was opened). Captured HERE, on
+		// the caller's LIVE context — the handle is valid only for the duration of this synchronous call — and applied to
 		// the fresh connection by MakeHostQueryStream, which is the same pair the SQL surface uses, so
 		// `fabricator_host_query` and a plugin's Host.Query cannot resolve names or times differently. A 0
 		// handle means a clean session, which is what every caller got before v83.
 		HostQuerySession session;
 		const HostQuerySession *session_ptr = nullptr;
-		if (client_context && inherit_session) {
+		if (client_context && inherit_session && live) {
 			session = CaptureSession(*reinterpret_cast<ClientContext *>(client_context));
 			session_ptr = &session;
 		}
@@ -1231,7 +1272,8 @@ int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHo
 int32_t HostConnectionOpenService(FabricatorHandle client_context, int32_t inherit_session,
                                   FabricatorHandle *out_connection, char **err) {
 	try {
-		auto db = CallerDb(client_context);
+		bool live = false;
+		auto db = CallerDb(client_context, live);
 		if (!db) {
 			throw IOException("fabricator host_connection_open: host database not available");
 		}
@@ -1240,7 +1282,7 @@ int32_t HostConnectionOpenService(FabricatorHandle client_context, int32_t inher
 		}
 		auto pin = make_shared_ptr<HostConnection>();
 		pin->conn = shared_ptr<Connection>(new Connection(*db));
-		if (client_context && inherit_session) {
+		if (client_context && inherit_session && live) {
 			auto session = CaptureSession(*reinterpret_cast<ClientContext *>(client_context));
 			ApplyHostQuerySession(*pin->conn, &session);
 		} else {
@@ -1423,3 +1465,20 @@ void RegisterHostQuery(ExtensionLoader &loader) {
 }
 
 } // namespace duckdb
+
+namespace fabricator {
+
+// See g_host_contexts. `client_context` is LIVE here: SetActiveOpener hands it to managed code right after.
+void RememberHostContext(FabricatorHandle client_context) {
+	auto &context = *reinterpret_cast<duckdb::ClientContext *>(client_context);
+	if (!context.registered_state) {
+		return; // nothing could erase the record, so none is made: a host_query then falls back to HostDb()
+	}
+	// The state FIRST, so a recorded key always has the state that erases it. GetOrCreate is keyed and locked:
+	// one state per context, however often the context crosses.
+	context.registered_state->GetOrCreate<duckdb::HostContextState>("fabricator_host_context", client_context);
+	duckdb::lock_guard<duckdb::mutex> guard(duckdb::g_host_contexts_lock);
+	duckdb::g_host_contexts[client_context] = context.db;
+}
+
+} // namespace fabricator

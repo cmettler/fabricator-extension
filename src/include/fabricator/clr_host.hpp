@@ -98,6 +98,11 @@ std::string FsSpike(FabricatorHandle opener, const std::string &path);
 // are exactly the ones that would otherwise resolve a write against a connection that has set nothing.
 void SetActiveOpener(FabricatorHandle opener, int64_t session);
 
+// Records a LIVE ClientContext that is about to be handed to managed code, with the instance it belongs to, so a
+// host_query that hands the pointer back later finds its instance WITHOUT dereferencing it (the context may be gone
+// by then). Called by SetActiveOpener; defined in fabricator_host_query.cpp. See CallerDb there.
+void RememberHostContext(FabricatorHandle client_context);
+
 // The SESSION KEY for provider settings: the address of a DuckDB ClientContext, i.e. ONE KEY PER DuckDB
 // CONNECTION (a Connection owns its context for its whole life, so the key is stable across that
 // connection's statements and unique while it lives). 0 means "no session" and resolves to the GLOBAL layer.

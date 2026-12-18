@@ -28,6 +28,13 @@ the first failed with "host database not available" (MEASURED on 0.2.23: a Delta
 distribution smoke's check [1b] (`test/distribution/smoke_distribution.py`), which no sqllogictest can be (the runner
 holds one database instance at a time).
 
+⚠ The host must NEVER dereference a `client_context` the bridge hands back: the bridge keeps it in an AsyncLocal, and a
+task started during a call inherits it and can call `host_query` after the call and its context are gone (MEASURED: a
+Delta native read's per-file pump, 0xC0000005, [known-limitations.md](known-limitations.md) 1.43). So the pointer is a
+KEY: `SetActiveOpener` records each context's instance (a weak reference) while the context is live, a
+`ClientContextState` erases the record when the context is destroyed, and the service only looks the pointer up; an
+unknown pointer gets the last-loaded instance and no session. No signature changed for that, so it stays v105.
+
 ## v104 (2026-12-16) — `create_table`'s `if_not_exists` becomes `on_conflict`: the bridge decides a REPLACE
 
 Same slot and C type (`int32_t`); the values are now 0 = error, 1 = IF NOT EXISTS, 2 = REPLACE. The host used to

@@ -1943,6 +1943,11 @@ void SetActiveOpener(FabricatorHandle opener, int64_t session) {
 	if (!vt.set_active_opener) {
 		return; // older/partial bridge: host-FS opener routing simply not active
 	}
+	if (opener) {
+		// Every context pointer managed code holds came through here, while it was live: record its instance now,
+		// because managed code may hand the pointer back after the context is gone (RememberHostContext).
+		RememberHostContext(opener);
+	}
 	char *err = nullptr;
 	int32_t rc = vt.set_active_opener(opener, session, &err);
 	if (rc != FABRICATOR_OK && err) {
