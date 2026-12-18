@@ -33,10 +33,19 @@ namespace Fabricator.Ivm;
 /// that a later run deletes once it is older than the committed one.</para>
 /// <para><b>Rows.</b> <c>_ivm_op</c> 'U' = the key's whole new row (insert or update), 'D' = the key is gone (the
 /// row carries its last values). One marker row closes the result: 'C' = apply the rows, 'R' = replace the target
-/// with the rows (no committed state matched, so the result is the whole view). Its <c>_ivm_run</c> is the run to
-/// store, <c>_ivm_base</c> the committed run it was computed from (the compare-and-set's expected value), its
+/// with the rows (no committed state matched, so the result is the whole view), 'N' = no source moved since the
+/// committed run: there are no rows, no new run was made, and the caller writes NOTHING (on a Delta target a marker
+/// write would commit an empty version). Its <c>_ivm_run</c> is the run to
+/// store (for 'N' the committed run itself), <c>_ivm_base</c> the committed run it was computed from (the
+/// compare-and-set's expected value), its
 /// <c>_ivm_cursor</c> the source versions the view is at and, with <c>target</c>, how to write the marker. Re-applying a result is harmless: every row
 /// states its key's whole row.</para>
+/// <para><b>'N' needs every cursor unchanged</b>, which a Delta or Iceberg source without a new commit has, and a
+/// CDC source when the capture found nothing in the whole database (its cursor is the database-wide watermark). A
+/// temporal source's cursor is a time, so such a view practically always makes a run. Cursors that moved make a run
+/// even when the view did not change ('C' with no rows): a cursor kept back to save that commit would fall behind
+/// the source's retention (CDC cleanup, Delta log cleanup, temporal history retention) while the source is idle,
+/// and the next run would have to reset.</para>
 /// </remarks>
 internal sealed class IvmDeltaFunction : ITableFunction
 {
@@ -395,6 +404,30 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
         program.Step();
         var output = Consolidate(program);
+
+        // No source moved and nothing came out: the committed run stands. No snapshot, no new run id; the caller
+        // writes nothing ('N'). The step above changed only this process's copy of the restored state, which is
+        // dropped with it. Both conditions are checked, not only the cursors: a run that produced rows is never
+        // swallowed, whatever its cursors say.
+        if (restored is not null && output.Upserts.Length == 0 && output.Deletes.Length == 0
+            && _sources.All(s => string.Equals(cursors[s.Alias], restored[s.Alias], StringComparison.Ordinal)))
+        {
+            store.DeleteOlderThan(committedRun);
+            var unchangedJson = JsonSerializer.Serialize(new
+            {
+                run = committedRun,
+                @base = committedRun,
+                reset = (string?)null,
+                unchanged = true,
+                marker = _marker?.Describe(),
+                sources = _sources.ToDictionary(s => s.Alias, s => SourceJson(s, cursors[s.Alias], notes[s.Alias])),
+                state = store.Traffic,
+            });
+            return new List<RecordBatch>
+            {
+                WithRunColumns(output.Marker, "N", committedRun!.Value, committedRun, unchangedJson),
+            };
+        }
 
         // The new run's snapshot is written before any row is handed over: by the time a caller can store the new
         // run id with its target, the state it names exists.

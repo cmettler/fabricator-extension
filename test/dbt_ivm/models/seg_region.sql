@@ -5,6 +5,8 @@
           pre_hook=(["select count(*) from fabricator_wait(1, " ~ env_var('IVM_DBT_BARRIER_MS') ~ ")"]
                     if env_var('IVM_DBT_BARRIER_MS', '') else []),
           state=env_var('IVM_DBT_WORK') ~ '/state/seg_region') }}
-SELECT cu.segment, o.region, COUNT(*) AS n, SUM(o.amount) AS total
+-- region_total_double (driver steps 14-17): the same column names with another type for total
+SELECT cu.segment, o.region, COUNT(*) AS n,
+       {% if var('region_total_double', false) %}CAST(SUM(o.amount) AS DOUBLE){% else %}SUM(o.amount){% endif %} AS total
 FROM {{ fabricator_ivm.ivm_source('lake', 'orders') }} o JOIN {{ fabricator_ivm.ivm_source('lake', 'customers') }} cu ON o.cust = cu.cust
 GROUP BY cu.segment, o.region

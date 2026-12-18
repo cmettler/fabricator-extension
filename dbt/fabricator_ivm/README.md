@@ -36,11 +36,20 @@ GROUP BY cu.segment, o.region
   A model reading a SQL Server system-versioned table reads what was committed more than a second before its run
   (its cursor is sealed at min(now, oldest open transaction) - 1 s), so in one `dbt run` it can be one change behind
   the model before it; the next run reads that change.
+- A target is created again when its column names or types differ from the view's (a type is compared as the
+  target reads it back: a SQL Server target reads TIMESTAMP back as TIMESTAMP_NS, a Delta target HUGEINT as
+  DECIMAL(38,0); docs/ivm/09 §11.10). A type change of a Delta target needs a fabricator with the replace fix
+  (known-limitations 1.42).
 - `--full-refresh` starts from nothing; a Delta target and a system-versioned SQL Server target keep their table (its
   rows are replaced in one transaction), so a model reading it stays incremental.
+- When no source moved since the last run (Delta or Iceberg sources without a new commit), the run writes nothing:
+  it logs `computed N`, and the target gets no rows, no marker and, for a Delta target, no new version. A model with a
+  SQL Server temporal source always makes a run (its cursor is a time).
 - Two runs of one model at the same time (two dbt processes, one target, one state): exactly one commits. The other
   fails, and leaves nothing on the target. Its error depends on the target:
-  - a row in `ivm_state`: "the committed run of ... moved while this run was computed";
+  - a row in `ivm_state`: "the committed run of ... moved while this run was computed"; on a SQL Server target also
+    a primary-key violation (2627) when both runs insert the same new key (the loser read the target before the
+    winner committed);
   - a Delta target: "delta transaction conflict" when both changed rows, "transaction version conflict" when neither
     did.
 

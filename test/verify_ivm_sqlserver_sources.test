@@ -780,7 +780,8 @@ SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
 
 # rows arrive in the empty table and the other table changes, neither captured yet (the job is stopped and nobody
 # called capture_now): the run sees neither, the view stays the view of both tables at the watermark (no bonus row
-# there yet: empty). This is the run that used to join the new rows with the other table's older state
+# there yet: empty). This is the run that used to join the new rows with the other table's older state. Nothing was
+# captured, so the watermark and every cursor stand: 'N', the committed run stays the run
 statement ok
 SELECT fabricator_exec('db', 'INSERT INTO dbo.ivc_bonus VALUES (1, 1, 100), (2, 3, 30), (3, 3, 3), (4, 8, 80);
   UPDATE dbo.ivc_pay SET cust = 3 WHERE id = 1;');
@@ -791,13 +792,14 @@ DROP TABLE db_;
 statement ok
 CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
 
-query TI
-SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')) FROM db_ WHERE _ivm_op IN ('C', 'R');
+query TII
+SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')), _ivm_run = getvariable('run_b')
+FROM db_ WHERE _ivm_op IN ('C', 'R', 'N');
 ----
-C	0
+N	0	true
 
 statement ok
-SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R', 'N'));
 
 # captured: both tables' changes come in together, the view is the truth
 statement ok
@@ -836,7 +838,8 @@ SELECT * FROM mv_b ORDER BY cust;
 ----
 3	6	99.00
 
-# nothing changed since: nothing to do
+# nothing changed since: nothing to do. 'N' when the capture found nothing at all in the database, 'C' with no rows
+# when the database-wide watermark moved anyway (it is not this table's position)
 statement ok
 SELECT * FROM db.cdc.capture_now();
 
@@ -846,13 +849,13 @@ DROP TABLE db_;
 statement ok
 CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(getvariable('run_b'));
 
-query TI
-SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')) FROM db_ WHERE _ivm_op IN ('C', 'R');
+query II
+SELECT _ivm_op IN ('C', 'N'), (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')) FROM db_ WHERE _ivm_op IN ('C', 'R', 'N');
 ----
-C	0
+true	0
 
 statement ok
-SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));
+SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R', 'N'));
 
 # emptied again: the deletes retract everything
 statement ok

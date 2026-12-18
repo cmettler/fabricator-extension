@@ -28,6 +28,7 @@ MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
   WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
 UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
 COMMIT;
+-- 'N' (no source moved): no rows and no new run; write nothing (§11.9)
 ```
 
 **Bind** (reads nothing that changes, writes nothing: `EXPLAIN` and `PREPARE` bind too):
@@ -57,8 +58,9 @@ transaction of the view. Large changes could be pushed in chunks with a step eac
 telescope and summing them per row before the per-key rule gives the same result (INFERRED, not built).
 
 **Output rows:** `_ivm_op` `U` = the key's whole new row, `D` = the key is gone (the row carries its last values).
-The marker row (view columns NULL): `C` = apply, `R` = replace the target with the rows. Its `_ivm_run` is the run
-to store with the target; `_ivm_cursor` is JSON: the run, its base, why it reset, and every source's pinned
+The marker row (view columns NULL): `C` = apply, `R` = replace the target with the rows, `N` = no source moved
+since the committed run, so there are no rows, no new run, and nothing to write (§11.9). Its `_ivm_run` is the run
+to store with the target (for `N` the committed run itself); `_ivm_cursor` is JSON: the run, its base, why it reset, and every source's pinned
 cursor. Full rows, never increments, so applying a result twice changes nothing.
 
 ## 2. The commit protocol: the caller owns it
@@ -736,6 +738,11 @@ off.
 
 Drivers: SQL Server 132 -> 155 checks, Delta 100 -> 139. Mutant: the marker UPDATE without `AND run = base` lets both runs commit (exits [0, 0] in both SQL Server rounds). The target still equalled its view there, because both runs applied the same change as absolute values. What the compare-and-set prevents is a run computed from a superseded state committing over a newer one, with its marker and its state.
 
+**2026-12-18, a third way to lose (SQL Server driver, step 8b):** both runs inserted the same NEW key. The loser
+read the target before the winner committed, took the key as not matched, and the target's primary key refused its
+insert (2627). As with the other two reasons, the loser's whole transaction fails, its marker write included, and
+exactly one run commits. The driver accepts it now.
+
 ### 11.7 A CDC table empty at its reset (2026-12-17)
 
 A CDC source starts with a snapshot (`cdc.changes(include := 'snapshot+changes', exactly_once := true)`), and its
@@ -807,3 +814,76 @@ TestDB, with snapshot isolation, CDC and SQL Server Agent. Mutants on the Zurich
 Not gated: the daylight-saving change itself (the clock of a container cannot be moved). The new form rests on the
 measured `AT TIME ZONE` values above. Before SQL Server 2022, a transaction open across the autumn change is still
 read an hour late.
+
+### 11.9 A run without change writes nothing: 'N' (2026-12-18)
+
+Every run used to make a new run id and snapshot, and a caller then wrote the marker. On a Delta target that write
+is a commit carrying only the `txn` action, so a model refreshed on a schedule over idle sources added one empty
+Delta version per refresh (§8).
+
+Now, when every source's cursor equals the committed run's and the step produced no row, `ivm_delta` returns one
+marker row `N`: `_ivm_run` = `_ivm_base` = the committed run, `$.unchanged` true in the cursor JSON, no snapshot
+written (older runs are still pruned, as by a new run). The caller writes nothing; the dbt materialization runs its
+hooks and a `main` statement that reads nothing, and commits no change.
+
+Which views get `N`, by source kind:
+- Delta and Iceberg: whenever no source has a new commit (cursor = version / snapshot id).
+- CDC: when the capture found nothing in the whole database (the cursor is the database-wide watermark).
+- Temporal: practically never (the cursor is a time).
+
+A run whose cursors moved but whose view did not change still makes a run (`C` with no rows) and still writes the
+marker. Keeping a cursor back to save that commit would let it fall behind the source's retention (CDC cleanup,
+Delta log cleanup, temporal history retention) while the source is idle; the next run would then have to reset. With
+`N` the cursors are the committed run's, so nothing falls behind that was not behind before.
+
+Both conditions are checked, not only the cursors: a run that produced rows is never turned into `N`.
+
+Gates:
+- `verify_ivm_delta` §3, `verify_ivm_delta_commit` A5 (`N`; then a value-preserving UPDATE gives `C` with no rows from
+  the same base), `verify_ivm_iceberg` §4, `verify_ivm_delta_remote_state` §5 (`N` prunes: only the committed run is
+  left) and §6, `verify_ivm_sqlserver_sources` §2.6 (CDC with nothing captured).
+- The Delta dbt driver: steps 3, 11, 13 and seg_region in 12d take `N`; step 3 checks that the Delta target gets no
+  new version. The no-change race 12c now runs after a value-preserving UPDATE, so both runs compute `C` with no rows
+  and the marker's compare-and-set still refuses the second. The SQL Server driver is unchanged: its views read
+  temporal tables.
+
+### 11.10 The target's column types (2026-12-18)
+
+The materialization created a target again only when its column NAMES differed from the view's. A view whose names
+stayed and whose types changed (a cast in the SQL, a source column widened) kept the old table: the reset that
+followed (`ivm_delta` resets on a changed definition) merged its rows into the old types, so a DOUBLE landed in a
+DECIMAL(18,2) column, rounded, with no error.
+
+Now the types are compared too. A target does not always read back the type it was created with, so each view type
+is first turned into the type it reads back as on that kind of target. MEASURED on fabricator 0.2.22 (create a table
+per type, DESCRIBE it):
+
+| declared | DuckDB | Delta | SQL Server |
+|---|---|---|---|
+| TINYINT | = | = | SMALLINT |
+| HUGEINT | = | DECIMAL(38,0) | DECIMAL(38,0) |
+| USMALLINT / UINTEGER / UBIGINT | = | refused | INTEGER / BIGINT / DECIMAL(20,0) |
+| TIME | = | refused | TIME_NS |
+| TIMESTAMP | = | = | TIMESTAMP_NS |
+| TIMESTAMP_MS | = | TIMESTAMP | TIMESTAMP_NS |
+| INTERVAL | = | refused | VARCHAR |
+| UUID, JSON | = | VARCHAR | VARCHAR |
+| BIT | = | BLOB | BLOB |
+| LIST / STRUCT / MAP | = | = | VARCHAR |
+
+BOOLEAN, SMALLINT, INTEGER, BIGINT, FLOAT, DOUBLE, DECIMAL(p,s), VARCHAR, BLOB, DATE and TIMESTAMP WITH TIME ZONE read
+back as declared everywhere. Delta's substitutions are applied word by word, so they reach inside nested types too.
+Catalogs of other kinds (DuckLake, plugin providers) are not compared: their read-back is not measured, and a wrong
+entry would make every run start from nothing. That is also what a type missing from the table does on Delta or SQL
+Server (the log says `column types changed ... created again` and `computed R` on every run); extend the table then.
+
+**Found on the way, a fabricator defect (docs/known-limitations.md 1.42, fixed on `fix/delta-replace-retype`):** the
+recreated Delta target still read the OLD type. `CREATE OR REPLACE` that kept the column names and changed a type
+kept the old schema on a column-mapped table with the native engine and wrote the data files with the new type, so
+the table read cast values or could not be read at all. Every release had it for the `AS SELECT` form, 0.2.22 also
+for the column-list form the materialization uses. Until a release carries the fix, a type change of a Delta target
+recreates it every run and its values keep the old type.
+
+Gates: the Delta driver's steps 14-17 (total as DOUBLE: both targets created again with DOUBLE, both views from
+nothing; the next run `N`; back to DECIMAL; a change after that), needing the Delta fix. The SQL Server driver is the
+control against false recreation: a wrong read-back entry for one of its types would turn its `C` runs into `R`.

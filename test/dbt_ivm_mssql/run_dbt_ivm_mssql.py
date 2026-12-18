@@ -99,7 +99,7 @@ def run(label, *args, expect, threads=1):
         print(mask(out[-4000:]))
     check(f"{label}: dbt exit 0", rc == 0, f"exit {rc}")
     runs = {}
-    for m in re.finditer(r"ivm (\S+)\.(\w+)\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})", out):
+    for m in re.finditer(r"ivm (\S+)\.(\w+)\.(\w+): ([CRN]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})", out):
         runs[m.group(3)] = {"op": m.group(4), "run": int(m.group(5)),
                             "base": None if m.group(6) == "None" else int(m.group(6)), "changed": int(m.group(7)),
                             "cursor": json.loads(m.group(8))}
@@ -155,8 +155,12 @@ def verify(label, runs, totals_current=False):
 
 
 # Why a loser of a two-runs-at-once round may fail: its compare-and-set on the marker row found another run there (the
-# materialization's check), or SQL Server chose it as a deadlock victim while both merged the same rows.
-LOSER_REASONS = (r"the committed run of \S+ moved while this run was computed", r"(?i)deadlock")
+# materialization's check), SQL Server chose it as a deadlock victim while both merged the same rows, or (seen
+# 2026-12-18 in 8b) both inserted the same NEW key: the loser read the target before the winner committed, took the
+# key as not matched, and the target's primary key refused its insert. Each fails the loser's whole transaction, its
+# marker write included.
+LOSER_REASONS = (r"the committed run of \S+ moved while this run was computed", r"(?i)deadlock",
+                 r"2627: Violation of PRIMARY KEY constraint")
 
 
 def race(label, model, barrier_ms=8000):
@@ -177,7 +181,7 @@ def race(label, model, barrier_ms=8000):
         outs.append(p.communicate()[0])
         rcs.append(p.returncode)
         secs.append(time.time() - started)
-    computed = [re.search(rf"ivm \S+\.\w+\.{model}: computed ([CR]) run (\d+) base (\S+)", o) for o in outs]
+    computed = [re.search(rf"ivm \S+\.\w+\.{model}: computed ([CRN]) run (\d+) base (\S+)", o) for o in outs]
     print(f"  (exits {rcs}, {secs[0]:.1f} s and {secs[1]:.1f} s; computed from base "
           f"{[c.group(3) if c else None for c in computed]})")
     check(f"{label}: both runs computed their change", all(computed))
@@ -193,7 +197,7 @@ def race(label, model, barrier_ms=8000):
     print(f"  (the loser: {reason or mask(outs[loser][-1500:])})")
     check(f"{label}: the loser failed for a reason of the protocol", reason is not None)
     runs = {}
-    for m in re.finditer(r"ivm (\S+)\.(\w+)\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
+    for m in re.finditer(r"ivm (\S+)\.(\w+)\.(\w+): ([CRN]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
                          outs[winner]):
         runs[m.group(3)] = {"op": m.group(4), "run": int(m.group(5)), "changed": int(m.group(7)),
                             "cursor": json.loads(m.group(8))}

@@ -191,10 +191,11 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())
 ----
 0	0
 
-# ---- 3. no change: only the marker, same versions, a new run; the snapshot of the run before the committed one
-# is deleted, so two restorable snapshots remain: the committed run's and the new one's. (Counted by their
-# current.txt: on Windows dbsp-net's process-wide block cache can keep the deleted run's data files open, so the
-# directory itself may stay until a later run; docs/ivm/09-table-function.md.) ----
+# ---- 3. no change: no source moved, so 'N' and nothing to write. No rows, no new run (_ivm_run = _ivm_base = the
+# committed run), no new snapshot; the snapshot of the run before the committed one is deleted, so the committed
+# run's is the only restorable one. (Counted by their current.txt: on Windows dbsp-net's process-wide block cache
+# can keep the deleted run's data files open, so the directory itself may stay until a later run;
+# docs/ivm/09-table-function.md.) ----
 
 statement ok
 DROP TABLE d;
@@ -205,26 +206,20 @@ SET VARIABLE run = (SELECT run FROM mv_state);
 statement ok
 CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
 
-query TII
+query TIIIII
 SELECT _ivm_op,
        json_extract(_ivm_cursor, '$.sources.orders.version')::BIGINT = getvariable('vo'),
-       json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT = getvariable('vc')
+       json_extract(_ivm_cursor, '$.sources.customers.version')::BIGINT = getvariable('vc'),
+       _ivm_run = getvariable('run'), _ivm_base = getvariable('run'),
+       json_extract(_ivm_cursor, '$.unchanged')::BOOLEAN
 FROM d;
 ----
-C	true	true
-
-query I
-SELECT _ivm_run > (SELECT run FROM mv_state) FROM d;
-----
-true
+N	true	true	true	true	true
 
 query I
 SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/ivmstate/run-*/current.txt');
 ----
-2
-
-statement ok
-UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
+1
 
 # ---- 4. a run whose merge rolls back is ignored: the next run starts from the committed run again and carries
 # both changes ----

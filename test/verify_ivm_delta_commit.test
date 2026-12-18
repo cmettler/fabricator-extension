@@ -389,8 +389,9 @@ SELECT (SELECT count(*) FROM (SELECT * FROM lake.main.mv EXCEPT ALL SELECT * FRO
 ----
 0	0
 
-# ---- A5. a run without change: only the marker row; committing the marker alone writes a Delta version that
-# carries no data change ----
+# ---- A5. a run without change: 'N', and nothing to write. No source moved, so there are no rows and no new run
+# (_ivm_run = _ivm_base = the committed run, $.unchanged true); the caller writes nothing, so the target gets no
+# Delta version that carries no data change (a marker write here used to commit one per refresh) ----
 
 statement ok
 DROP TABLE d;
@@ -398,34 +399,32 @@ DROP TABLE d;
 statement ok
 CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
 
-query T
-SELECT _ivm_op FROM d;
+query TIII
+SELECT _ivm_op, _ivm_run = _ivm_base,
+       _ivm_run = (SELECT version FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm')),
+       json_extract(_ivm_cursor, '$.unchanged')::BOOLEAN
+FROM d;
 ----
-C
+N	true	true	true
+
+# a commit that changes no value of the view still moves the cursor: 'C' with no rows and a new run, from the same
+# committed run
 
 statement ok
-SET VARIABLE mvversion = (SELECT max(version) FROM lake.delta.snapshots('main.mv'));
+UPDATE lake.main.orders SET amount = amount;
 
 statement ok
-SET VARIABLE new = (SELECT _ivm_run FROM d WHERE _ivm_op = 'C');
+DROP TABLE d;
 
 statement ok
-SET VARIABLE base = (SELECT _ivm_base FROM d WHERE _ivm_op = 'C');
+CREATE TEMP TABLE d AS SELECT * FROM sales_lake();
 
-statement ok
-BEGIN;
-
-statement ok
-SELECT * FROM lake.delta.set_transaction_version('main.mv', 'fabricator.ivm', getvariable('new'), expected := getvariable('base'));
-
-statement ok
-COMMIT;
-
-query II
-SELECT (SELECT max(version) FROM lake.delta.snapshots('main.mv')) - getvariable('mvversion'),
-       (SELECT version FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm')) = (SELECT _ivm_run FROM d);
+query TIII
+SELECT _ivm_op, _ivm_base = (SELECT version FROM lake.delta.get_transaction_version('main.mv', 'fabricator.ivm')),
+       _ivm_run > _ivm_base, (SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D'))
+FROM d WHERE _ivm_op IN ('C', 'R', 'N');
 ----
-1	true
+C	true	true	0
 
 # ==== B. a DuckDB table: the marker is a row of a marker table in the target's catalog ====
 

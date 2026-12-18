@@ -22,7 +22,8 @@
   A run: ivm_delta into a temporary table, outside any transaction (it reads committed state and writes a snapshot);
   then, in ONE transaction, the target's rows (replace on 'R', merge per key) and the committed run id (the marker):
   a Delta target of the fabricator provider keeps it as Delta's own application transaction, any other target as a
-  row of <catalog>.<schema>.ivm_state. A model whose target is the source of another ivm model must deliver changes
+  row of <catalog>.<schema>.ivm_state. When no source moved since the committed run ('N': Delta or Iceberg sources
+  without a new commit), the run writes nothing: no rows, no marker, so a Delta target gets no empty version. A model whose target is the source of another ivm model must deliver changes
   itself: a Delta target with change data feed (or a temporal / CDC SQL Server table).
 -#}
 
@@ -110,8 +111,46 @@
   {%- set existing = adapter.get_relation(database=this.database, schema=this.schema, identifier=this.identifier) -%}
   {%- set columns_changed = false -%}
   {%- if existing is not none -%}
-    {%- set existing_columns = run_query("describe " ~ target_relation).columns[0].values() | map('lower') | list -%}
+    {%- set existing_described = run_query("describe " ~ target_relation) -%}
+    {%- set existing_columns = existing_described.columns[0].values() | map('lower') | list -%}
     {%- set columns_changed = existing_columns != (columns | map(attribute='name') | map('lower') | list) -%}
+    {#- Same names, other types (a source column widened, a cast in the SQL): created again too, or the rows of the
+        reset would be cast into the old types. A target does not always read back the type it was created with, so
+        each view type is first turned into the type it reads back as on this kind of target (MEASURED on fabricator
+        0.2.22, docs/ivm/09 §11.10). A DuckDB table reads back what it was given. Other catalogs (DuckLake, plugin
+        providers, ...) are not compared: their read-back is not measured, and a wrong guess would make every run
+        start from nothing. A type missing from these lists that reads back differently has the same effect: the
+        log then says 'computed R' on every run; add the type here. -#}
+    {%- set db_type = run_query("select type from duckdb_databases() where database_name = " ~ fabricator_ivm.ivm_quote(this.database)).columns[0].values()[0] -%}
+    {%- set kind = 'delta' if is_delta else ('sqlserver' if is_sqlserver else ('duckdb' if db_type == 'duckdb' else none)) -%}
+    {%- if kind is not none and not columns_changed -%}
+      {%- set wanted = [] -%}
+      {%- for c in columns -%}
+        {%- set ty = c.type | upper -%}
+        {%- if kind == 'delta' -%}
+          {#- word by word, inside nested types too (Jinja: a set inside an inner loop would not survive it) -#}
+          {%- set ty = modules.re.sub('\\bHUGEINT\\b', 'DECIMAL(38,0)', ty) -%}
+          {%- set ty = modules.re.sub('\\bUUID\\b', 'VARCHAR', ty) -%}
+          {%- set ty = modules.re.sub('\\bJSON\\b', 'VARCHAR', ty) -%}
+          {%- set ty = modules.re.sub('\\bTIMESTAMP_MS\\b', 'TIMESTAMP', ty) -%}
+          {%- set ty = modules.re.sub('\\bBIT\\b', 'BLOB', ty) -%}
+        {%- elif kind == 'sqlserver' -%}
+          {%- if '[' in ty or ty.startswith('STRUCT') or ty.startswith('MAP') or ty.startswith('UNION') -%}
+            {%- set ty = 'VARCHAR' -%}
+          {%- else -%}
+            {%- set ty = {'TINYINT': 'SMALLINT', 'HUGEINT': 'DECIMAL(38,0)', 'USMALLINT': 'INTEGER', 'UINTEGER': 'BIGINT',
+                          'UBIGINT': 'DECIMAL(20,0)', 'TIME': 'TIME_NS', 'TIMESTAMP': 'TIMESTAMP_NS', 'TIMESTAMP_MS': 'TIMESTAMP_NS',
+                          'INTERVAL': 'VARCHAR', 'UUID': 'VARCHAR', 'JSON': 'VARCHAR', 'BIT': 'BLOB'}.get(ty, ty) -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- do wanted.append(ty) -%}
+      {%- endfor -%}
+      {%- set existing_types = existing_described.columns[1].values() | map('upper') | list -%}
+      {%- if existing_types != wanted -%}
+        {{ log("ivm " ~ target_name ~ ": column types changed " ~ existing_types ~ " -> " ~ wanted ~ ", created again", info=True) }}
+        {%- set columns_changed = true -%}
+      {%- endif -%}
+    {%- endif -%}
   {%- endif -%}
   {%- set recreate = existing is none or columns_changed or (should_full_refresh() and not keeps_changes) -%}
   {%- set reset = recreate or should_full_refresh() -%}
@@ -146,7 +185,7 @@
       {%- if reset %} committed_run := NULL{% else %} target := {{ fabricator_ivm.ivm_quote(target_name) }}{% endif %})
   {%- endcall %}
   {%- set info = run_query("select _ivm_op, _ivm_run, _ivm_base, _ivm_cursor, (select count(*) from " ~ temp_name
-        ~ " where _ivm_op in ('U', 'D')) from " ~ temp_name ~ " where _ivm_op in ('C', 'R')").rows[0] -%}
+        ~ " where _ivm_op in ('U', 'D')) from " ~ temp_name ~ " where _ivm_op in ('C', 'R', 'N')").rows[0] -%}
   {%- set op, run, base, cursor, changed = info[0], info[1], info[2], info[3], info[4] -%}
   {%- set expected = recorded if reset else base -%}
   {#- Before the transaction: a run that then loses to another run of the same model (its compare-and-set fails)
@@ -155,6 +194,8 @@
 
   {{ run_hooks(pre_hooks, inside_transaction=True) }}
 
+  {#- 'N': no source moved, the committed run stands; only the hooks run. -#}
+  {%- if op != 'N' -%}
   {%- if op == 'R' -%}
     {% call statement('ivm_replace') -%}
       delete from {{ target_relation }}
@@ -190,6 +231,12 @@
       {%- endif %}
       select case when (select run from {{ marker_table }} where target = {{ fabricator_ivm.ivm_quote(target_name) }}) is distinct from {{ run }}
         then error('ivm: the committed run of {{ target_name }} moved while this run was computed') end;
+    {%- endcall %}
+  {%- endif -%}
+  {%- else -%}
+    {#- dbt wants a 'main' statement for every model; this one reads nothing and writes nothing -#}
+    {% call statement('main') -%}
+      select 'no source moved since run {{ run }}' as ivm
     {%- endcall %}
   {%- endif -%}
 

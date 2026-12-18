@@ -301,7 +301,8 @@ SELECT (SELECT count(*) FROM (SELECT * FROM mv EXCEPT ALL SELECT * FROM truth())
 ----
 0	0
 
-# ---- 4. no change ----
+# ---- 4. no change: no source has a new snapshot, so 'N' and nothing to write (no rows, the committed run stays the
+# run) ----
 
 statement ok
 DROP TABLE IF EXISTS d;
@@ -312,35 +313,17 @@ SET VARIABLE run = (SELECT run FROM mv_state);
 statement ok
 CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('run'));
 
-query TI
-SELECT _ivm_op, count(*) FROM d GROUP BY ALL ORDER BY 1;
+query TIII
+SELECT _ivm_op, count(*), bool_and(_ivm_run = getvariable('run')), bool_and(_ivm_base = getvariable('run'))
+FROM d GROUP BY ALL ORDER BY 1;
 ----
-C	1
+N	1	true	true
 
 statement ok
-BEGIN;
+SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R', 'N'));
 
 statement ok
-DELETE FROM mv WHERE EXISTS (SELECT 1 FROM d WHERE _ivm_op = 'R');
-
-statement ok
-MERGE INTO mv t USING (SELECT * FROM d WHERE _ivm_op IN ('U', 'D')) s
-  ON t.segment IS NOT DISTINCT FROM s.segment AND t.region IS NOT DISTINCT FROM s.region
-  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
-  WHEN MATCHED THEN UPDATE SET n = s.n, total = s.total
-  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.segment, s.region, s.n, s.total);
-
-statement ok
-UPDATE mv_state SET run = (SELECT _ivm_run FROM d WHERE _ivm_op IN ('C', 'R'));
-
-statement ok
-COMMIT;
-
-statement ok
-SET VARIABLE so = (SELECT json_extract(_ivm_cursor, '$.sources.orders.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
-
-statement ok
-SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R'));
+SET VARIABLE sc = (SELECT json_extract(_ivm_cursor, '$.sources.customers.snapshot')::BIGINT FROM d WHERE _ivm_op IN ('C', 'R', 'N'));
 
 # the cursor is each source's current snapshot (nothing was written since the run)
 query II

@@ -75,7 +75,7 @@ def run(label, *args, expect, threads=1, vars_=None):
         print(out[-4000:])
     check(f"{label}: dbt exit 0", rc == 0, f"exit {rc}")
     runs = {}
-    for m in re.finditer(r"ivm (\S+)\.main\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})", out):
+    for m in re.finditer(r"ivm (\S+)\.main\.(\w+): ([CRN]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})", out):
         runs[m.group(2)] = {"op": m.group(3), "run": int(m.group(4)),
                             "base": None if m.group(5) == "None" else int(m.group(5)), "changed": int(m.group(6)),
                             "cursor": json.loads(m.group(7))}
@@ -86,6 +86,24 @@ def run(label, *args, expect, threads=1, vars_=None):
             check(f"{label}: {model} changed rows {'> 0' if changed else '= 0'}",
                   (got["changed"] > 0) == changed, f"got {got['changed']}")
     return runs
+
+
+def delta_version(table):
+    con = connect()
+    try:
+        return con.execute(f"SELECT max(version) FROM lake.delta.snapshots('{table}')").fetchone()[0]
+    finally:
+        con.close()
+
+
+def column_types(column):
+    """The type of `column` in seg_region's and seg_totals' targets."""
+    con = connect()
+    try:
+        return [con.execute(f"SELECT column_type FROM (DESCRIBE {t}) WHERE column_name = '{column}'").fetchone()[0]
+                for t in ("lake.main.seg_region", "ivm.main.seg_totals")]
+    finally:
+        con.close()
 
 
 def verify(label, runs, totals_v2=False, models=("seg_region", "seg_totals")):
@@ -145,7 +163,7 @@ def race(label, model, barrier_ms=8000, reasons=LOSER_REASONS):
         outs.append(p.communicate()[0])
         rcs.append(p.returncode)
         secs.append(time.time() - started)
-    computed = [re.search(rf"ivm \S+\.main\.{model}: computed ([CR]) run (\d+) base (\S+)", o) for o in outs]
+    computed = [re.search(rf"ivm \S+\.main\.{model}: computed ([CRN]) run (\d+) base (\S+)", o) for o in outs]
     print(f"  (exits {rcs}, {secs[0]:.1f} s and {secs[1]:.1f} s; computed from base "
           f"{[c.group(3) if c else None for c in computed]})")
     check(f"{label}: both runs computed their change", all(computed))
@@ -161,7 +179,7 @@ def race(label, model, barrier_ms=8000, reasons=LOSER_REASONS):
     print(f"  (the loser: {reason or outs[loser][-1500:]})")
     check(f"{label}: the loser failed for a reason of the protocol", reason is not None)
     runs = {}
-    for m in re.finditer(r"ivm (\S+)\.main\.(\w+): ([CR]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
+    for m in re.finditer(r"ivm (\S+)\.main\.(\w+): ([CRN]) run (\d+) base (\S+) changed (\d+) cursor (\{.*\})",
                          outs[winner]):
         runs[m.group(2)] = {"op": m.group(3), "run": int(m.group(4)), "changed": int(m.group(6)),
                             "cursor": json.loads(m.group(7))}
@@ -200,8 +218,12 @@ def main():
     verify("2", runs)
     check("2: seg_region's run is based on run 1's", runs.get("seg_region", {}).get("base") is not None)
 
-    runs = run("3 no change", expect={"seg_region": ("C", False), "seg_totals": ("C", False)})
+    # no source moved: 'N', and nothing is written (no empty Delta version on the target)
+    before = delta_version("main.seg_region")
+    runs = run("3 no change", expect={"seg_region": ("N", False), "seg_totals": ("N", False)})
     verify("3", runs)
+    check("3: no new version on seg_region's Delta target", delta_version("main.seg_region") == before,
+          f"{before} -> {delta_version('main.seg_region')}")
 
     # the first model alone from nothing: its target is replaced, and the second model reads that as changes
     change("INSERT INTO lake.main.orders VALUES (15, 4, 'us', 9.00)")
@@ -243,7 +265,7 @@ def main():
     check("10: seg_totals says why it started from nothing", "seg_region" in reason
           and ("created again" in reason or "has no version" in reason), reason)
 
-    runs = run("11 after that", expect={"seg_region": ("C", False), "seg_totals": ("C", False)})
+    runs = run("11 after that", expect={"seg_region": ("N", False), "seg_totals": ("N", False)})
     verify("11", runs)
 
     # two runs of seg_region at once, after a change: one commits, the other is refused at COMMIT and leaves no
@@ -254,14 +276,34 @@ def main():
     change("INSERT INTO lake.main.orders VALUES (18, 3, 'apac', 2.75)", "DELETE FROM lake.main.orders WHERE id = 16")
     runs = race("12b two runs at once (an insert and a delete)", "seg_region")
     verify("12b", runs, models=("seg_region",))
-    # without a change neither commit touches a data file, so Delta's own check lets both through, and the
-    # compare-and-set of the marker (expected := the base run) is what refuses the second
-    runs = race("12c two runs at once (no change)", "seg_region", reasons=LOSER_REASONS[:1])
+    # a commit that changes no value of the view: the cursor moves, both compute 'C' with no rows, neither commit
+    # touches a data file, so Delta's own check lets both through, and the compare-and-set of the marker
+    # (expected := the base run) is what refuses the second. (Without any source commit both would take 'N' and
+    # write nothing.)
+    change("UPDATE lake.main.orders SET amount = amount")
+    runs = race("12c two runs at once (no change to the view)", "seg_region", reasons=LOSER_REASONS[:1])
     verify("12c", runs, models=("seg_region",))
-    runs = run("12d after them", expect={"seg_region": ("C", False), "seg_totals": ("C", True)})
+    runs = run("12d after them", expect={"seg_region": ("N", False), "seg_totals": ("C", True)})
     verify("12d", runs)
-    runs = run("13 no change", expect={"seg_region": ("C", False), "seg_totals": ("C", False)})
+    runs = run("13 no change", expect={"seg_region": ("N", False), "seg_totals": ("N", False)})
     verify("13", runs)
+
+    # the same column names with another type: both targets are created again (the Delta one keeps its log) and both
+    # views start from nothing; a run after that recreates nothing (the types now read back as the view's)
+    dbl = {"region_total_double": True}
+    runs = run("14 total as DOUBLE", expect={"seg_region": ("R", True), "seg_totals": ("R", True)}, vars_=dbl)
+    verify("14", runs)
+    check("14: the targets' total columns are DOUBLE", column_types("total") == ["DOUBLE", "DOUBLE"],
+          f"{column_types('total')}")
+    runs = run("15 no change, still DOUBLE", expect={"seg_region": ("N", False), "seg_totals": ("N", False)}, vars_=dbl)
+    verify("15", runs)
+    runs = run("16 total as DECIMAL again", expect={"seg_region": ("R", True), "seg_totals": ("R", True)})
+    verify("16", runs)
+    check("16: the targets' total columns are DECIMAL(18,2) again", column_types("total") == ["DECIMAL(18,2)", "DECIMAL(18,2)"],
+          f"{column_types('total')}")
+    change("INSERT INTO lake.main.orders VALUES (19, 1, 'eu', 0.50)")
+    runs = run("17 a change after that", expect={"seg_region": ("C", True), "seg_totals": ("C", True)})
+    verify("17", runs)
 
     print()
     if FAILURES:

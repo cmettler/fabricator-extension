@@ -356,7 +356,8 @@ SELECT n FROM remote_runs();
 ----
 3
 
-# ---- 5. the next run deletes both older runs, the uncommitted one too ----
+# ---- 5. the next run deletes both older runs, the uncommitted one too. No source moved: 'N', so it makes no run of
+# its own and only the committed run remains ----
 
 statement ok
 DROP TABLE d;
@@ -364,10 +365,11 @@ DROP TABLE d;
 statement ok
 CREATE TEMP TABLE d AS SELECT * FROM sales(getvariable('st'), '__TEST_DIR__/c3', getvariable('run'));
 
-query TT
-SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched') FROM d WHERE _ivm_op IN ('C', 'R');
+query TTI
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched'), _ivm_run = getvariable('run')
+FROM d WHERE _ivm_op IN ('C', 'R', 'N');
 ----
-C	cache
+N	cache	true
 
 query I
 SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D');
@@ -377,7 +379,7 @@ SELECT count(*) FROM d WHERE _ivm_op IN ('U', 'D');
 query I
 SELECT n FROM remote_runs();
 ----
-2
+1
 
 # ---- 6. a remote run without its pointer (reset), and one with a damaged pointer (refused) ----
 # (a fixed root, since COPY takes a constant path; the last run of this section deletes what it wrote)
@@ -415,10 +417,11 @@ DROP TABLE d;
 statement ok
 CREATE TEMP TABLE d AS SELECT * FROM sales('s3://fabricator/ivmstate_fixed/partial', '__TEST_DIR__/c4', getvariable('partial'));
 
+# no source moved since that run: 'N', which prunes as a new run does
 query TT
-SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched') FROM d WHERE _ivm_op IN ('C', 'R');
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.state.fetched') FROM d WHERE _ivm_op IN ('C', 'R', 'N');
 ----
-C	cache
+N	cache
 
 # everything older than that run is gone: the two broken runs and the runs earlier executions of this file left
 query I
