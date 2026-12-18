@@ -5420,7 +5420,9 @@ Two more write options (also via `delta_write_options`):
   provider; a plain `INSERT` of wider data is rejected by DuckDB's binder first). A `SCHEMA_MODE` COPY option:
   `merge` = append + **union** the new source columns (old rows read NULL); `overwrite` = replace data + **adopt**
   the incoming source schema (drop/add columns). And **`CREATE OR REPLACE` is a true replace** — the table adopts
-  exactly the new SELECT's schema (a dropped column is gone, a new one appears), like DuckDB's drop+create.
+  exactly the new SELECT's schema (a dropped column is gone, a new one appears, a column gets its new type), like
+  DuckDB's drop+create. (Up to 0.2.22 a replace that kept the column names and changed a type kept the OLD type
+  on a column-mapped table, and could leave it unreadable; docs/known-limitations.md 1.42.)
   Both forms, `… AS SELECT` and `CREATE OR REPLACE TABLE t (columns)`, **continue the table**: a new version in the
   same log (older versions stay readable with `AT (VERSION => …)`, the change data feed records the replaced rows as
   deletes), and the declaration — properties, partitioning — carries forward. Inside a transaction the replace is

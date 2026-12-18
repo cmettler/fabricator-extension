@@ -554,6 +554,29 @@ feature keys used to be refused on an existing table and now enable the feature;
 is refused. Gate: `verify_delta_tblproperties` §10 (both engines); mutants (the old configuration-only commit,
 constraints not routed, an unset requiring the key) caught.
 
+### ~~1.42~~ FIXED 2026-12-18 — a Delta replace that kept the column names and changed a type kept the OLD type
+
+`CREATE OR REPLACE TABLE t AS SELECT …` whose columns had the old names but another type (INTEGER -> BIGINT,
+VARCHAR -> INTEGER, DECIMAL -> DOUBLE, a struct member or list element widened) left the table's schema at the old
+types on a column-mapped table (the ATTACH default) with the native engine, while the data files were written with
+the new types. The table then read values cast to the old type (42 came back as the text '42'), or could not be read
+at all: measured on 0.2.21 and 0.2.22, `CREATE OR REPLACE TABLE t AS SELECT 1::INTEGER AS v` followed by
+`… AS SELECT 3000000000::BIGINT AS v` gave a table whose every read failed with *failed to cast column … from type
+BIGINT to INTEGER*. Every release had it for the `AS SELECT` form; 0.2.22 also for the column-list form, which now
+replaces in place (1.36) and so took the same path (before 0.2.22 that form started a new log with the new types).
+A replace that also added or dropped a column was not affected (names differ, the schema was adopted), nor the
+codec engine (measured: §11's retyping cases pass on 0.2.22 there) or column mapping `none` (read in the code: both
+always adopt the incoming schema). Found by the IVM dbt materialization,
+whose type comparison recreated a target and saw the old type come back.
+
+Cause: the streaming write compared the old and new columns by NAME only before adopting the new schema on a
+column-mapped table (`SameLogicalColumns`), to avoid giving an unchanged schema new field ids. Now it compares names
+and Delta types, nested members included; nullability still does not count, so a replace that only drops a NOT NULL
+keeps the field ids on the native engine (the codec engine adopts every difference, NOT NULL included, and gives
+such a replace new ids, as before). A retyping replace gives the columns new physical names, so `delta.changes`
+across it is refused as in 1.37. Gate: `verify_delta_create_or_replace` §11 (both engines), fails on 0.2.22 at its
+first check; a mutant that ignores nested types fails at the struct/list case.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

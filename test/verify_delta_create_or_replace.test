@@ -579,3 +579,108 @@ SELECT id, v, _change_type FROM cr.delta.changes('main.c10e', starting_version :
 1	a	insert
 1	a	delete
 7	q	insert
+
+# ============================================================================
+# 11. A replace that keeps the column NAMES and changes a TYPE (known-limitations 1.42). On a column-mapped table
+#     (the default) the native engine compared names only, skipped the schema change and wrote files of the NEW
+#     type under the OLD schema: the table read values cast to the old type, or not at all ("failed to cast column
+#     ... from type BIGINT to INTEGER"). Every release had it for the AS SELECT form, 0.2.22 for the column-list
+#     form too. Now the table adopts the new types; a replace that keeps names and types keeps the field ids
+#     (section 10, c10e). Nullability does not count on the native engine (a dropped NOT NULL keeps the ids); the
+#     codec engine adopts every difference, NOT NULL included, so there such a replace gets new ids too.
+# ============================================================================
+
+# INTEGER -> BIGINT with a value an INTEGER cannot hold (was: the table could not be read)
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11a AS SELECT 1::INTEGER AS v;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11a AS SELECT 3000000000::BIGINT AS v;
+
+query TI
+SELECT column_type, (SELECT v FROM cr.main.r11a) FROM (DESCRIBE cr.main.r11a);
+----
+BIGINT	3000000000
+
+# VARCHAR -> INTEGER (was: the number came back as text)
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11b AS SELECT 'abc' AS s;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11b AS SELECT 42 AS s;
+
+query IT
+SELECT s, typeof(s) FROM cr.main.r11b;
+----
+42	INTEGER
+
+# DECIMAL -> DOUBLE: the value keeps its digits
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11c AS SELECT 1.50::DECIMAL(18,2) AS d;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11c AS SELECT 1.23456::DOUBLE AS d;
+
+query RT
+SELECT d, typeof(d) FROM cr.main.r11c;
+----
+1.23456	DOUBLE
+
+# the column-list form, same log: the declared type is the new one, and a new row keeps its digits
+statement ok
+CREATE TABLE cr.main.r11d (id INTEGER, v DECIMAL(18,2));
+
+statement ok
+INSERT INTO cr.main.r11d VALUES (1, 1.50);
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11d (id INTEGER, v DOUBLE);
+
+statement ok
+INSERT INTO cr.main.r11d VALUES (2, 1.23456);
+
+query TRI
+SELECT (SELECT column_type FROM (DESCRIBE cr.main.r11d) WHERE column_name = 'v'), v,
+       (SELECT count(*) FROM cr.delta.snapshots('main.r11d')) > 2
+FROM cr.main.r11d;
+----
+DOUBLE	1.23456	true
+
+# nested: a struct member and a list element widened
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11e AS SELECT {'a': 1::INTEGER} AS s, [1::INTEGER] AS l;
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11e AS SELECT {'a': 3000000000::BIGINT} AS s, [4000000000::BIGINT] AS l;
+
+query IITT
+SELECT s.a, l[1], typeof(s), typeof(l) FROM cr.main.r11e;
+----
+3000000000	4000000000	STRUCT(a BIGINT)	BIGINT[]
+
+# the change data feed across a retyping replace of a column-mapped table: the replace gives the columns new
+# physical names, so the range is refused as in section 10, and the range before it still reads
+statement ok
+CREATE TABLE cr.main.r11f (id INTEGER, v INTEGER) WITH (change_data_feed = true, column_mapping = 'name');
+
+statement ok
+INSERT INTO cr.main.r11f VALUES (1, 10);
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.r11f AS SELECT 2 AS id, 3000000000::BIGINT AS v;
+
+statement error
+SELECT * FROM cr.delta.changes('main.r11f', starting_version := 0);
+----
+another physical name
+
+query IIT
+SELECT id, v, _change_type FROM cr.delta.changes('main.r11f', starting_version := 0, ending_version := 1);
+----
+1	10	insert
+
+query I
+SELECT v FROM cr.main.r11f;
+----
+3000000000
+

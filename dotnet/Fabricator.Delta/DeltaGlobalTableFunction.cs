@@ -1394,7 +1394,7 @@ internal static class DeltaWriter
                 && EngineeredWood.DeltaLake.Schema.ColumnMapping.GetMode(
                        table.CurrentSnapshot.Metadata.Configuration)
                    != EngineeredWood.DeltaLake.Schema.ColumnMappingMode.None
-                && !SameLogicalColumns(table.ArrowSchema, data.Schema))
+                && !SameLogicalColumns(table.CurrentSnapshot.Schema, ewSchema))
             {
                 await table.SetSchemaAsync(ewSchema, default).ConfigureAwait(false);
             }
@@ -1728,18 +1728,51 @@ internal static class DeltaWriter
 
     /// <summary>True when the two schemas declare the same column names in the same order (logical shape; types
     /// not compared — a same-name different-type replace falls back via the streamed COPY's own bind).</summary>
-    private static bool SameLogicalColumns(Schema a, Schema b)
+    /// <summary>Whether a replace keeps the table's columns: the same names in the same order AND the same Delta
+    /// types, nested members included. Nullability and column-mapping metadata do not count, so a replace that only
+    /// drops a NOT NULL keeps the field ids (and a change data feed across it stays readable). Compared as DELTA
+    /// types, since Arrow types compare by reference and list children are named differently by different
+    /// producers. ⚠ It compared names only until 2026-12-18: a replace that kept the names and changed a type
+    /// (INTEGER -> BIGINT, VARCHAR -> INTEGER, DECIMAL -> DOUBLE) skipped the schema change and streamed files of
+    /// the NEW type under the OLD schema, so the table read values cast to the old type or became unreadable
+    /// ("failed to cast column ... from type BIGINT to INTEGER"). docs/known-limitations.md 1.42.</summary>
+    private static bool SameLogicalColumns(
+        EngineeredWood.DeltaLake.Schema.StructType current, Schema incoming)
     {
-        if (a.FieldsList.Count != b.FieldsList.Count) { return false; }
-        for (int i = 0; i < a.FieldsList.Count; i++)
+        var next = EngineeredWood.DeltaLake.Schema.SchemaConverter.FromArrowSchema(incoming);
+        return SameDeltaFields(current.Fields, next.Fields);
+    }
+
+    private static bool SameDeltaFields(
+        IReadOnlyList<EngineeredWood.DeltaLake.Schema.StructField> a,
+        IReadOnlyList<EngineeredWood.DeltaLake.Schema.StructField> b)
+    {
+        if (a.Count != b.Count) { return false; }
+        for (int i = 0; i < a.Count; i++)
         {
-            if (!string.Equals(a.FieldsList[i].Name, b.FieldsList[i].Name, System.StringComparison.Ordinal))
+            if (!string.Equals(a[i].Name, b[i].Name, System.StringComparison.Ordinal)
+                || !SameDeltaType(a[i].Type, b[i].Type))
             {
                 return false;
             }
         }
         return true;
     }
+
+    private static bool SameDeltaType(
+        EngineeredWood.DeltaLake.Schema.DeltaDataType a, EngineeredWood.DeltaLake.Schema.DeltaDataType b) =>
+        (a, b) switch
+        {
+            (EngineeredWood.DeltaLake.Schema.PrimitiveType x, EngineeredWood.DeltaLake.Schema.PrimitiveType y) =>
+                string.Equals(x.TypeName, y.TypeName, System.StringComparison.OrdinalIgnoreCase),
+            (EngineeredWood.DeltaLake.Schema.StructType x, EngineeredWood.DeltaLake.Schema.StructType y) =>
+                SameDeltaFields(x.Fields, y.Fields),
+            (EngineeredWood.DeltaLake.Schema.ArrayType x, EngineeredWood.DeltaLake.Schema.ArrayType y) =>
+                SameDeltaType(x.ElementType, y.ElementType),
+            (EngineeredWood.DeltaLake.Schema.MapType x, EngineeredWood.DeltaLake.Schema.MapType y) =>
+                SameDeltaType(x.KeyType, y.KeyType) && SameDeltaType(x.ValueType, y.ValueType),
+            _ => false,
+        };
 
     /// <summary>Evolves the table schema for merge_schema: for each field in <paramref name="incoming"/> whose
     /// name is absent from the table's current schema, adds it as a NULLABLE column (engineered-wood
