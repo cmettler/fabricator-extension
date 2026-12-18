@@ -610,6 +610,17 @@ know any more gets the last-loaded instance, as before, and its session is not i
 function triggers it reliably (120 early-ended Delta reads under `fabricator_host_query` did not), so its suite gate
 comes with `delta.diff`. The recording half is gated by check [1b]: mutant "never record" fails all five checks.
 
+### 1.44 NOT FIXED — the Standard build loads in only one extension directory per process
+
+The single-file distribution extracts its core into the DuckDB extension directory, and the core starts .NET once
+per process. With the framework-dependent (Standard) build, a second DuckDB instance in the same process that uses
+ANOTHER extension directory loads another copy of the core, whose start of .NET is refused: *Hosting components are
+already initialized. Re-initialization for an app is not allowed* (MEASURED on linux_amd64 Standard, 0.2.24: the
+distribution smoke test's first run ran its two-instance check in the process where the fresh-install check had
+started .NET from another directory). Instances that share one extension directory (the default
+`~/.duckdb/extensions`) are not affected, and the self-contained (Standalone) builds passed the same sequence on
+Windows, Linux and macOS. The check [1b] now runs in a process of its own.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

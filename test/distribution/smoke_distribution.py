@@ -229,11 +229,24 @@ def main() -> int:
     for variable in ("FABRICATOR_MANAGED_DIR", "FABRICATOR_DOTNET_ROOT"):
         os.environ.pop(variable, None)
 
+    if "--two-instances" in sys.argv[2:]:
+        # The child of the call below: [1b] alone, in a process where nothing has started .NET yet.
+        test_two_instances(duckdb, artifact)
+        return 1 if FAILURES else 0
+
     print(f"artifact : {artifact} ({os.path.getsize(artifact):,} bytes)")
     print(f"duckdb   : {duckdb.__version__}")
 
     test_fresh_install(duckdb, artifact)
-    test_two_instances(duckdb, artifact)
+    # [1b] runs in a process of its own. Here [1] has already started .NET from ITS extension directory, and [1b]'s
+    # instances use another one, i.e. another copy of the core: the framework-dependent (Standard) build cannot start
+    # .NET a second time in one process for another app path ("Hosting components are already initialized. Re-
+    # initialization for an app is not allowed", MEASURED on linux_amd64 Standard; docs/known-limitations.md 1.44).
+    # That is not what [1b] is about, and two instances sharing one extension directory, as [1b]'s do, never meet it.
+    sys.stdout.flush()
+    child = subprocess.run([sys.executable, os.path.abspath(__file__), artifact, "--two-instances"], check=False)
+    check(child.returncode == 0, "[1b] two DuckDB instances in one process (run in a process of its own)",
+          f"exit code {child.returncode}")
 
     # Optional negatives, built by `pack-distribution.ps1 -WithNegatives` as SIBLINGS of the real
     # artifact: they must be per-platform, because DuckDB checks the footer's platform field before
