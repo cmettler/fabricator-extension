@@ -6,3 +6,4 @@ sources:
     tables:
       - name: orders
       - name: customers
+      - name: Kunden      # mixed-case columns and one with a space (steps 18-20)

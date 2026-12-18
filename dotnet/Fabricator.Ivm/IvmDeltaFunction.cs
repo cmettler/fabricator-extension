@@ -119,15 +119,17 @@ internal sealed class IvmDeltaFunction : ITableFunction
                 + $"({string.Join(", ", view.Schema.Columns.Select(c => c.Name))}).");
         }).ToArray();
 
-        var fields = ArrowSchemaBridge.ToArrow(view.Schema).FieldsList
-            .Select(f => new Field(f.Name, f.DataType, nullable: true))
+        var arrowView = ArrowSchemaBridge.ToArrow(view.Schema).FieldsList;
+        var spelled = IvmNames.Spelled(arrowView.Select(f => f.Name), sql, sources);
+        var fields = arrowView
+            .Select((f, i) => new Field(spelled[i], f.DataType, nullable: true))
             .Append(new Field("_ivm_op", StringType.Default, nullable: false))
             .Append(new Field("_ivm_run", Int64Type.Default, nullable: false))
             .Append(new Field("_ivm_base", Int64Type.Default, nullable: true))
             .Append(new Field("_ivm_cursor", StringType.Default, nullable: true));
         var outputSchema = new Schema(fields, metadata: null);
 
-        var definition = Fingerprint(sql, key, sources);
+        var definition = Fingerprint(sql, key, sources, IvmNames.Changes(sql, sources));
         return new IvmDeltaBinding(statements, sources, keyIndexes, state, stateCache, committed, marker, definition,
                                    outputSchema);
     }
@@ -149,15 +151,22 @@ internal sealed class IvmDeltaFunction : ITableFunction
     private static List<string> Statements(string sql, IReadOnlyList<IvmSource> sources)
     {
         var statements = sources.Select(s => s.DbspDdl()).ToList();
-        statements.Add($"CREATE VIEW {ViewName} AS {sql}");
+        statements.Add($"CREATE VIEW {ViewName} AS {IvmNames.FoldQuoted(sql)}");
         return statements;
     }
 
-    private static string Fingerprint(string sql, IReadOnlyList<string> key, IReadOnlyList<IvmSource> sources)
+    private static string Fingerprint(string sql, IReadOnlyList<string> key, IReadOnlyList<IvmSource> sources,
+                                      bool foldedNames)
     {
         var text = new StringBuilder()
             .Append("sql=").Append(sql).Append('\n')
             .Append("key=").Append(string.Join(",", key)).Append('\n');
+        if (foldedNames)
+        {
+            // the compiled program of such a view changed when names began to be folded (IvmNames)
+            text.Append("names=folded\n");
+        }
+
         foreach (var s in sources.OrderBy(s => s.Alias, StringComparer.Ordinal))
         {
             text.Append(s.Signature()).Append('\n');
@@ -378,7 +387,7 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
             cursors[source.Alias] = read.Cursor;
             notes[source.Alias] = read.Note ?? pins.NoteFor(source);
-            var input = program.Table(source.Alias);
+            var input = program.Table(source.DbspName);
             for (var i = 0; i < read.Chunks.Count; i++)
             {
                 var chunk = read.Chunks[i];

@@ -91,10 +91,11 @@ def dbt(*args, threads=1):
     return p.returncode, p.stdout + p.stderr
 
 
-def run(label, *args, expect, threads=1):
+def run(label, *args, expect, threads=1, vars_=None):
     """One dbt run; `expect` maps model name -> (op, changed > 0, or None for not checked)."""
     print(f"--- {label}: dbt run {' '.join(args)}")
-    rc, out = dbt("run", *args, threads=threads)
+    extra = ["--vars", json.dumps(vars_)] if vars_ else []
+    rc, out = dbt("run", *args, *extra, threads=threads)
     if rc != 0:
         print(mask(out[-4000:]))
     check(f"{label}: dbt exit 0", rc == 0, f"exit {rc}")
@@ -150,6 +151,28 @@ def verify(label, runs, totals_current=False):
             check(f"{label}: seg_totals' marker row holds its run", v == runs["seg_totals"]["run"], f"{v}")
     except duckdb.Error as e:
         check(f"{label}: targets readable", False, str(e).splitlines()[0])
+    finally:
+        con.close()
+
+
+def verify_cases(label, runs, columns=False):
+    """Steps 10-12: the target equals the view recomputed by DuckDB, its marker row holds its run, and (columns=True)
+    its columns are spelled as DuckDB spells the view's."""
+    truth = ("SELECT \"Kunden Name\", SUM(\"UMSATZ\") AS \"Total\", COUNT(*) AS N, MAX(\"KundenId\") AS Last_Id "
+             "FROM sql.dbo.\"Kunden\" WHERE \"Region\" <> 'say \"EU\"' GROUP BY ALL")
+    con = connect()
+    try:
+        same(con, f"{label}: case_names equals its view", "sql.dbo.case_names", truth)
+        check(f"{label}: the view has rows", scalar(con, f"SELECT count(*) FROM ({truth})") >= 2)
+        if columns:
+            names = [r[0] for r in con.execute("DESCRIBE sql.dbo.case_names").fetchall()]
+            check(f"{label}: case_names' columns spelled as DuckDB spells them",
+                  names == ["Kunden Name", "Total", "N", "Last_Id"], f"{names}")
+        if "case_names" in runs:
+            v = scalar(con, "SELECT run FROM sql.dbo.ivm_state WHERE target = 'sql.dbo.case_names'")
+            check(f"{label}: case_names' marker row holds its run", v == runs["case_names"]["run"], f"{v}")
+    except duckdb.Error as e:
+        check(f"{label}: case_names readable", False, str(e).splitlines()[0])
     finally:
         con.close()
 
@@ -389,6 +412,24 @@ def main():
 
     runs = run("9 no change", expect={"sql_seg": ("C", False), "seg_totals": ("C", False)})
     verify("9", runs, totals_current=True)
+
+    # names as DuckDB reads them (§11.11): a temporal source whose columns are mixed case and one has a space, reached
+    # in other spellings, quoted and not; a SQL Server target spelled as DuckDB spells the view's columns, its primary
+    # key named in another case. The string literal with double quotes stays as written
+    change("CREATE TABLE sql.dbo.\"Kunden\" (\"KundenId\" INTEGER PRIMARY KEY, \"Kunden Name\" VARCHAR, "
+           "\"UMSATZ\" DECIMAL(18,2), \"Region\" VARCHAR) WITH (system_versioning = true, varchar_length = 50)",
+           "INSERT INTO sql.dbo.kunden VALUES (1, 'Ann', 5.50, 'eu'), (2, 'Bob', 7.25, 'say \"EU\"'), "
+           "(3, 'Ann', 1.00, 'us'), (4, 'Cleo', 2.00, 'eu')")
+    sel = ["-s", "case_names"]
+    on = {"case_names": True}
+    runs = run("10 mixed-case names, first run", *sel, vars_=on, expect={"case_names": ("R", True)})
+    verify_cases("10", runs, columns=True)
+    change("INSERT INTO sql.dbo.kunden VALUES (5, 'Bob', 3.00, 'eu')",
+           "UPDATE sql.dbo.KUNDEN SET umsatz = 10.00 WHERE kundenid = 1")
+    runs = run("11 mixed-case names, a change", *sel, vars_=on, expect={"case_names": ("C", True)})
+    verify_cases("11", runs)
+    runs = run("12 mixed-case names, no change", *sel, vars_=on, expect={"case_names": ("C", False)})
+    verify_cases("12", runs)
 
     print()
     keep = os.environ.get("IVM_DBT_KEEP") == "1"

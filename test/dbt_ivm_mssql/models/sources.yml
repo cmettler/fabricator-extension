@@ -6,3 +6,4 @@ sources:
     tables:
       - name: orders      # system-versioned (temporal), created with WITH (system_versioning = true)
       - name: customers   # captured by CDC
+      - name: Kunden      # system-versioned, mixed-case columns and one with a space (steps 10-12)

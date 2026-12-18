@@ -38,8 +38,11 @@ GROUP BY cu.segment, o.region
   the model before it; the next run reads that change.
 - A target is created again when its column names or types differ from the view's (a type is compared as the
   target reads it back: a SQL Server target reads TIMESTAMP back as TIMESTAMP_NS, a Delta target HUGEINT as
-  DECIMAL(38,0); docs/ivm/09 §11.10). A type change of a Delta target needs a fabricator with the replace fix
+  DECIMAL(38,0); docs/ivm/09 §11.10). A type change of a Delta target needs fabricator 0.2.23 or later
   (known-limitations 1.42).
+- Names in the model's SQL are matched as DuckDB matches them: a source column or source in any spelling, quoted or
+  not (`orderid`, `OrderId` and `"ORDERID"` all reach `"OrderId"`). The target's columns are spelled as DuckDB
+  spells the view's: a name after AS as written, a column as its table spells it (docs/ivm/09 §11.11).
 - `--full-refresh` starts from nothing; a Delta target and a system-versioned SQL Server target keep their table (its
   rows are replaced in one transaction), so a model reading it stays incremental.
 - When no source moved since the last run (Delta or Iceberg sources without a new commit), the run writes nothing:

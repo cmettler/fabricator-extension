@@ -397,13 +397,14 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
   before the snapshot is its cursor now).
 - ~~The temporal bound on a server that does not run in UTC~~ **MEASURED + FIXED 2026-12-17**, §11.8 (each
   transaction's begin is converted with the server's time zone at that time).
-- Concurrent writers during a CDC run (exactness rests on the pinned watermark and `cdc.changes`' own window, as in
-  `verify_mssql_cdc`, not on a test here).
+- ~~Concurrent writers during a CDC run~~ **MEASURED 2026-12-18**, §11.12: every incremental run is a consistent cut;
+  the reset run of a view over several CDC tables is not (the next bullet, now measured).
 - A temporal source and the truth check share fabricator's `AT (TIMESTAMP)`, which reads at READ COMMITTED: with
   concurrent writers that read can see a version in both the table and its history (INFERRED from the same race
   `TemporalSource` avoids with snapshot isolation; not measured for `AT`).
 - After a reset, the sources of one view can sit at different positions (each CDC table has its own handoff); from the
-  next run on, all tables of a database are read to one pinned watermark / bound.
+  next run on, all tables of a database are read to one pinned watermark / bound. MEASURED under concurrent writers
+  (§11.12): the reset run was off in 3 of 4 executions, the first `C` run after it exact again.
 
 ## 10. Step 4 as built (2026-12-16): state on S3 / OneLake
 
@@ -647,8 +648,9 @@ hold the version only and are not checked. Cost: one `delta.snapshots` query per
   ~~Not seen: SYSTEM_VERSIONING switched off and on over the same history table~~ **BUILT 2026-12-17**, §11.6 (the
   history table's `modify_date` is part of the identity).
 - ~~Two dbt runs of one model at the same time~~ **MEASURED 2026-12-17**, §11.6: exactly one commits.
-- Column names are compared and keyed case-insensitively, but quoted mixed-case names are not tested; types of an
-  existing target are not compared (a type change without a name change keeps the table).
+- ~~Column names are compared and keyed case-insensitively, but quoted mixed-case names are not tested~~ **BUILT
+  2026-12-18**, §11.11 (a view reaches a name in any spelling, as in DuckDB). ~~Types of an existing target are not
+  compared~~ **BUILT 2026-12-18**, §11.10.
 - Hooks run at the usual points; grants, docs persistence and contracts are not handled.
 - The driver is in no CI tier (it needs a dbt-duckdb environment).
 
@@ -881,9 +883,87 @@ Server (the log says `column types changed ... created again` and `computed R` o
 recreated Delta target still read the OLD type. `CREATE OR REPLACE` that kept the column names and changed a type
 kept the old schema on a column-mapped table with the native engine and wrote the data files with the new type, so
 the table read cast values or could not be read at all. Every release had it for the `AS SELECT` form, 0.2.22 also
-for the column-list form the materialization uses. Until a release carries the fix, a type change of a Delta target
-recreates it every run and its values keep the old type.
+for the column-list form the materialization uses. Fixed in fabricator 0.2.23 (`1450ffb`); before it, a type change
+of a Delta target recreates it every run and its values keep the old type.
 
 Gates: the Delta driver's steps 14-17 (total as DOUBLE: both targets created again with DOUBLE, both views from
 nothing; the next run `N`; back to DECIMAL; a change after that), needing the Delta fix. The SQL Server driver is the
 control against false recreation: a wrong read-back entry for one of its types would turn its `C` runs into `R`.
+
+### 11.11 Names as DuckDB reads them (2026-12-18)
+
+DuckDB compares every name case-insensitively, quoted or not. dbsp-net folds an unquoted name to lower case and
+compares a quoted one exactly (`Lexer.cs:245`, `Schema.cs:81`). `ivm_delta` registered each source column quoted in
+its own spelling, so a column that is not all lower case was reachable only in exactly that spelling, quoted.
+MEASURED on a Delta source with the columns `"OrderId"`, `"Customer Name"` and `"AMOUNT"`: `OrderId`, `orderid` and
+`"orderid"` were all "unknown column 'orderid'"; a source registered as `'Orders'` was "unknown table 'orders'" for
+`FROM Orders`. The failures were loud (at bind), never a wrong answer. SQL Server tables, whose columns are usually
+PascalCase, hit it first.
+
+Now (`Fabricator.Ivm/IvmNames.cs`):
+- every source and column is registered with dbsp-net under its lower-case name;
+- every quoted name in the view is folded the same way before dbsp-net compiles it. The view is tokenized by
+  dbsp-net's own lexer (`Lexer.Tokenize`, which marks a quoted name), so a double quote inside a string literal is
+  left alone;
+- the output columns are spelled as DuckDB spells them (MEASURED in DuckDB 2.0.1): a name after AS as written, quoted
+  or not (`AS OrderKey` -> `OrderKey`, before: `orderkey`), a column as its table spells it (`orderid` ->
+  `OrderId`); any other output keeps dbsp-net's name;
+- a source whose columns differ only in case is refused (the view could not tell them apart; DuckDB cannot create
+  such a table, a SQL Server database with a case-sensitive collation could);
+- a view whose program changed with this (a source with a name that is not all lower case, or a quoted name in the
+  view that is not) resets once: its definition fingerprint gains `names=folded`, so no snapshot taken before is
+  restored into the new program. Other views keep their fingerprint.
+
+The materialization needed no change: it quotes every column it names and compares names case-insensitively.
+
+Gates:
+- `verify_ivm_delta` §7d (176 -> 230): a Delta source `"KundenId"`, `"Kunden Name"`, `"UMSATZ"`, `"Region"` under
+  the alias `'Kunden'`, a view naming them `KUNDENID`, `Umsatz`, `"kunden name"`, `k."Kunden Name"`, `"REGION"`,
+  `FROM Kunden k`, and a literal `'say "EU"'` (the row of that region must stay out). The result's columns are
+  `Kunden Name, Total, N, Last_Id`; merged into a DuckDB table it equals the same view run by DuckDB, after the first
+  run and after an incremental one. Mutants caught: quoted names not folded, output names not restored, a naive
+  folding of every `"..."` (it folds the literal: the excluded row comes in), the dbsp-net table looked up by the
+  unfolded alias.
+- the Delta driver's steps 18-20 (210 checks): the same view as two models with a DuckDB and a Delta target (key
+  `Kunden Name` / `kunden name`): R, C, N, each target equal to the view and spelled `Kunden Name, Total, N, Last_Id`.
+- the SQL Server driver's steps 10-12: the same over a system-versioned SQL Server source with a SQL Server target
+  (primary key named in another case than the column).
+
+Not measured: a SQL Server database with a case-sensitive collation (a target's primary key is named as the config
+spells the key, so there it must be spelled as the column).
+
+### 11.12 Concurrent writers during CDC runs (2026-12-18)
+
+MEASURED with `test/repro/ivm_cdc_race.py` (payload `ivm14`, the docker SQL Server 2025 with the capture job
+running): two CDC tables `a` and `b` of one database, two writers committing about 250 transactions a second, each a
+transfer between two accounts (two updates in ONE transaction, within a table or across the two), some also inserting
+an empty account or closing one (its balance moved, the row deleted). The total over both tables never changes. The
+view keeps the total and the row count per table; 15 `ivm_delta` runs, 0.3 s apart, are merged into a DuckDB target
+while the writers run; after they stop and the capture caught up, three more runs, then the target is compared with
+the same view over the live tables.
+
+Four executions, about 14,700 transactions, 60 runs during the writes:
+- every incremental run (`C`) was a consistent cut: the target's total equalled the invariant (0 runs off), and the
+  last run equalled the live tables exactly, both ways;
+- most runs were `N`: the capture job publishes its watermark in steps (its polling interval), and between steps the
+  pinned watermark does not move, so a run then has nothing to read;
+- the reset run (`R`) was NOT a consistent cut in 3 of 4 executions (off by 30 to 51 of 80,000): each table is
+  snapshotted at its own log end, so a transfer committed between the two snapshots is in one table only. The `N`
+  runs after it keep that state; the first `C` run (when the watermark moved, 1 to 4 runs or 1 to 2 s later) brings
+  both tables to the same watermark, and the target was exact from then on. A view over one table is exact at its
+  reset too.
+
+Found on the way:
+- **fabricator, not IVM:** a host query (`HostSql`, `Host.Query`) runs on the DuckDB instance that LOADED fabricator
+  LAST in the process, not on the caller's (`src/fabricator_host_query.cpp`, `g_host_db`). With the writers in DuckDB
+  instances of their own (`RACE_SEPARATE=1`, each loading fabricator), `ivm_delta`'s reads ran on a writer's instance
+  (right only because it attached the same catalog under the same name), and once those instances closed every
+  `ivm_delta` failed with "host database not available". Not fixed here.
+- the probe's first writer broke its own invariant: two writers closing the same account both read its balance under
+  READ COMMITTED and both credited it. It showed as a drift of the LIVE total, and made `C` runs look off; the read
+  now takes `UPDLOCK, HOLDLOCK`, and a run whose live total drifted reports itself VOID.
+
+Not built: a consistent reset over several CDC tables. It would bring every table to one position P = the largest
+handoff, reading each table's changes after its own handoff up to P, which needs the capture to have passed P; when no
+transaction commits after P the watermark (the last captured commit) never reaches it, so the wait needs another sign
+of the capture's progress (not measured).

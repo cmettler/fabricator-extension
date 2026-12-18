@@ -132,15 +132,28 @@ internal abstract class IvmSource
         return result;
     }
 
-    /// <summary>The CREATE TABLE for dbsp-net. Names are always quoted, so a column keeps DuckDB's spelling; a view
-    /// that names a column unquoted must use its lower-case form (dbsp-net folds unquoted names).</summary>
+    /// <summary>The source's name inside dbsp-net: folded, like every name the view's SQL hands it
+    /// (<see cref="IvmNames"/>).</summary>
+    public string DbspName => IvmNames.Fold(Alias);
+
+    /// <summary>The CREATE TABLE for dbsp-net. Every name is folded to lower case and quoted, so the view reaches a
+    /// column the way DuckDB does: unquoted or quoted, in any case (<see cref="IvmNames"/>). Columns whose names differ
+    /// only in case are refused: the view could not tell them apart.</summary>
     public string DbspDdl()
     {
         var sb = new StringBuilder();
-        sb.Append("CREATE TABLE ").Append(DbspIdent(Alias)).Append(" (");
+        sb.Append("CREATE TABLE ").Append(DbspIdent(DbspName)).Append(" (");
+        var seen = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < Columns.FieldsList.Count; i++)
         {
             var f = Columns.FieldsList[i];
+            if (!seen.TryAdd(IvmNames.Fold(f.Name), f.Name))
+            {
+                throw new NotSupportedException(
+                    $"ivm_delta: source '{Alias}' = '{Given}': columns '{seen[IvmNames.Fold(f.Name)]}' and '{f.Name}' "
+                    + "differ only in case; the view matches names case-insensitively, as DuckDB does.");
+            }
+
             DbspNet.Sql.TypeSystem.SqlType type;
             try
             {
@@ -157,7 +170,7 @@ internal abstract class IvmSource
                 sb.Append(", ");
             }
 
-            sb.Append(DbspIdent(f.Name)).Append(' ').Append(type.Name);
+            sb.Append(DbspIdent(IvmNames.Fold(f.Name))).Append(' ').Append(type.Name);
         }
 
         return sb.Append(')').ToString();

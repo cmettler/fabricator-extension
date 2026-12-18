@@ -518,6 +518,135 @@ SELECT k, n FROM q3 WHERE _ivm_op = 'U' ORDER BY k;
 ----
 d	1
 
+# ---- 7d. names as DuckDB reads them (docs/ivm/09-table-function.md §11.11). dbsp-net compares a quoted name
+# exactly and folds an unquoted one, so a source column "KundenId" used to be reachable only as "KundenId". Now any
+# spelling reaches it, quoted or not, a mixed-case source name too, and the output columns are spelled as DuckDB
+# spells them: a name after AS as written, a column as its table spells it. The string literal with double quotes
+# must stay as written: folded, it would let the row of 'say "EU"' through ----
+
+statement ok
+CREATE TABLE lake.main.kunden AS SELECT * FROM (VALUES
+  (1, 'Ann', 5.50::DECIMAL(18,2), 'eu'), (2, 'Bob', 7.25::DECIMAL(18,2), 'say "EU"'),
+  (3, 'Ann', 1.00::DECIMAL(18,2), 'us'), (4, 'Cleo', 2.00::DECIMAL(18,2), 'eu'))
+  v("KundenId", "Kunden Name", "UMSATZ", "Region");
+
+statement ok
+CREATE TABLE case_mv ("Kunden Name" VARCHAR, "Total" DECIMAL(38,2), n BIGINT, last_id INTEGER);
+
+statement ok
+CREATE MACRO kunden_ivm(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT k."kunden name" AS "Kunden Name", SUM(Umsatz) AS "Total", COUNT(*) AS N, MAX(KUNDENID) AS Last_Id
+     FROM Kunden k WHERE "REGION" <> ''say "EU"'' GROUP BY k."Kunden Name"',
+  sources := {'Kunden': 'lake.main.kunden'}, key := 'kunden name',
+  state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate_case', committed_run := committed);
+
+statement ok
+SET VARIABLE vk = 0;
+
+statement ok
+CREATE MACRO kunden_truth() AS TABLE
+  SELECT "Kunden Name", SUM("UMSATZ") AS "Total", COUNT(*) AS n, MAX("KundenId") AS last_id
+  FROM (SELECT * FROM lake.main.kunden AT (VERSION => getvariable('vk'))) WHERE "Region" <> 'say "EU"' GROUP BY ALL;
+
+statement ok
+CREATE TEMP TABLE dk AS SELECT * FROM kunden_ivm(NULL);
+
+query T
+SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () AS rowid FROM (DESCRIBE dk));
+----
+[Kunden Name, Total, N, Last_Id, _ivm_op, _ivm_run, _ivm_base, _ivm_cursor]
+
+query II
+SELECT _ivm_op, count(*) FROM dk GROUP BY ALL ORDER BY 1;
+----
+R	1
+U	2
+
+# apply (the merge names the columns in yet other spellings: DuckDB does not care either)
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM case_mv WHERE EXISTS (SELECT 1 FROM dk WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO case_mv t USING (SELECT * FROM dk WHERE _ivm_op IN ('U', 'D')) s
+  ON t."Kunden Name" IS NOT DISTINCT FROM s."KUNDEN NAME"
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET "Total" = s.total, n = s.n, last_id = s.last_id
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s."Kunden Name", s."Total", s.N, s.Last_Id);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE ck = (SELECT _ivm_run FROM dk WHERE _ivm_op IN ('C', 'R'));
+
+statement ok
+SET VARIABLE vk = (SELECT json_extract(_ivm_cursor, '$.sources.Kunden.version')::BIGINT FROM dk WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM case_mv EXCEPT ALL SELECT * FROM kunden_truth())),
+       (SELECT count(*) FROM (SELECT * FROM kunden_truth() EXCEPT ALL SELECT * FROM case_mv));
+----
+0	0
+
+query TRII
+SELECT * FROM case_mv ORDER BY 1;
+----
+Ann	6.50	2	3
+Cleo	2.00	1	4
+
+# a change, read incrementally: Bob gets a second row outside the excluded region, Ann's first row changes
+statement ok
+INSERT INTO lake.main.kunden VALUES (5, 'Bob', 3.00, 'eu');
+
+statement ok
+UPDATE lake.main.kunden SET "UMSATZ" = 10.00 WHERE "KundenId" = 1;
+
+statement ok
+DROP TABLE dk;
+
+statement ok
+CREATE TEMP TABLE dk AS SELECT * FROM kunden_ivm(getvariable('ck'));
+
+query TTRII
+SELECT _ivm_op, "Kunden Name", "Total", N, Last_Id FROM dk WHERE _ivm_op IN ('C', 'U', 'D') ORDER BY ALL;
+----
+C	NULL	NULL	NULL	NULL
+U	Ann	11.00	2	3
+U	Bob	3.00	1	5
+
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM case_mv WHERE EXISTS (SELECT 1 FROM dk WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO case_mv t USING (SELECT * FROM dk WHERE _ivm_op IN ('U', 'D')) s
+  ON t."Kunden Name" IS NOT DISTINCT FROM s."KUNDEN NAME"
+  WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE
+  WHEN MATCHED THEN UPDATE SET "Total" = s.total, n = s.n, last_id = s.last_id
+  WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s."Kunden Name", s."Total", s.N, s.Last_Id);
+
+statement ok
+COMMIT;
+
+statement ok
+SET VARIABLE vk = (SELECT json_extract(_ivm_cursor, '$.sources.Kunden.version')::BIGINT FROM dk WHERE _ivm_op IN ('C', 'R'));
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM case_mv EXCEPT ALL SELECT * FROM kunden_truth())),
+       (SELECT count(*) FROM (SELECT * FROM kunden_truth() EXCEPT ALL SELECT * FROM case_mv));
+----
+0	0
+
+query I
+SELECT count(*) FROM case_mv;
+----
+3
+
 # ---- 8. refusals ----
 
 # a key that does not identify a row of the view

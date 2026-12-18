@@ -139,6 +139,34 @@ def verify_(label, runs, totals_v2, models):
         con.close()
 
 
+def verify_cases(label, runs, targets, columns=False):
+    """Steps 18-20: each target equals the view recomputed by DuckDB (the same names in DuckDB's spellings), its
+    marker holds its run, and (columns=True) its columns are spelled as DuckDB spells the view's."""
+    truth = ("SELECT \"Kunden Name\", SUM(\"UMSATZ\") AS \"Total\", COUNT(*) AS N, MAX(\"KundenId\") AS Last_Id "
+             "FROM lake.main.\"Kunden\" WHERE \"Region\" <> 'say \"EU\"' GROUP BY ALL")
+    con = connect()
+    try:
+        for model, target in targets.items():
+            extra = con.execute(f"SELECT count(*) FROM (SELECT * FROM {target} EXCEPT ALL {truth})").fetchone()[0]
+            missing = con.execute(f"SELECT count(*) FROM ({truth} EXCEPT ALL SELECT * FROM {target})").fetchone()[0]
+            check(f"{label}: {model} equals its view", extra == 0 and missing == 0,
+                  f"{extra} rows too many, {missing} missing")
+            if columns:
+                names = [r[0] for r in con.execute(f"DESCRIBE {target}").fetchall()]
+                check(f"{label}: {model}'s columns spelled as DuckDB spells them",
+                      names == ["Kunden Name", "Total", "N", "Last_Id"], f"{names}")
+            if model in runs:
+                if target.startswith("lake."):
+                    v = con.execute(f"SELECT version FROM lake.delta.get_transaction_version('main.{model}', "
+                                    "'fabricator.ivm')").fetchone()[0]
+                else:
+                    v = con.execute(f"SELECT run FROM ivm.main.ivm_state WHERE target = '{target}'").fetchone()[0]
+                check(f"{label}: {model}'s marker holds its run", v == runs[model]["run"], f"{v}")
+        check(f"{label}: the view's rows", con.execute(f"SELECT count(*) FROM ({truth})").fetchone()[0] >= 2)
+    finally:
+        con.close()
+
+
 # Why a loser of a two-runs-at-once round may fail: the compare-and-set of the Delta marker (the app transaction's
 # expected version) found another run there, or Delta's own check found the table moved under a change that does not
 # commute with this one.
@@ -304,6 +332,27 @@ def main():
     change("INSERT INTO lake.main.orders VALUES (19, 1, 'eu', 0.50)")
     runs = run("17 a change after that", expect={"seg_region": ("C", True), "seg_totals": ("C", True)})
     verify("17", runs)
+
+    # names as DuckDB reads them (§11.11): a source whose columns are mixed case and one has a space, reached in other
+    # spellings, quoted and not; a DuckDB and a Delta target, both spelled as DuckDB spells the view's columns. The
+    # string literal with double quotes stays as written (folded, the row 'say "EU"' would get through)
+    change("CREATE TABLE lake.main.\"Kunden\" AS SELECT * FROM (VALUES (1, 'Ann', 5.50::DECIMAL(18,2), 'eu'), "
+           "(2, 'Bob', 7.25::DECIMAL(18,2), 'say \"EU\"'), (3, 'Ann', 1.00::DECIMAL(18,2), 'us'), "
+           "(4, 'Cleo', 2.00::DECIMAL(18,2), 'eu')) v(\"KundenId\", \"Kunden Name\", \"UMSATZ\", \"Region\")")
+    cases = {"case_names": "ivm.main.case_names", "case_names_lake": "lake.main.case_names_lake"}
+    sel = ["-s", "case_names", "case_names_lake"]
+    on = {"case_names": True}
+    runs = run("18 mixed-case names, first run", *sel, vars_=on,
+               expect={"case_names": ("R", True), "case_names_lake": ("R", True)})
+    verify_cases("18", runs, cases, columns=True)
+    change("INSERT INTO lake.main.kunden VALUES (5, 'Bob', 3.00, 'eu')",
+           "UPDATE lake.main.KUNDEN SET umsatz = 10.00 WHERE kundenid = 1")
+    runs = run("19 mixed-case names, a change", *sel, vars_=on,
+               expect={"case_names": ("C", True), "case_names_lake": ("C", True)})
+    verify_cases("19", runs, cases)
+    runs = run("20 mixed-case names, no change", *sel, vars_=on,
+               expect={"case_names": ("N", False), "case_names_lake": ("N", False)})
+    verify_cases("20", runs, cases)
 
     print()
     if FAILURES:
