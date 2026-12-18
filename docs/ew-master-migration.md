@@ -3219,6 +3219,51 @@ blind claims where one is true.
 Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransaction.IsBlindAppend` and #125's
 interop measurement.
 
+
+## THE 2026-12-18 BUMP — `90b849fc → 8da32a17`, 10 commits (3 merges), zero patches (a fast-forward)
+
+User: "there are some fixes in upstream ew". All ten commits are from 2026-12-17.
+
+What reaches us:
+- **#1212 (fix): span readers rooted.** EW's span-lifetime sweep found entry points that read an Arrow array through a
+  span without keeping the array alive (the arrow-dotnet #397 class: a collection mid-read can free the buffer under
+  the span). The ones on our paths: `ColumnChunkWriter.WriteColumn` (both overloads, until `Finish`) and
+  `EmitValuePage` in the Parquet writer, which our codec writes, checkpoints and change files go through, and
+  `StatsBounds`' `TryInt32` / `TryInt64` / `FindString` / `FindDecimal128` (Delta statistics). The Iceberg
+  equality-delete sets (`EqualityDeleteSet.Add` / `ClearDeleted`) were the reproducer, on net472. Not seen by us; our
+  GC-stress run of 2026-11-16 found nothing in the hermetic paths, but it had no positive control.
+- **#1208 (perf): a batch with few deleted rows is sliced or run-copied instead of gathered row by row** (scan,
+  `ReadRowsAsync`, the seam, the change feed; DML reads, compaction and `DeletionVectorFilter.Filter` run-copy only).
+  Its review fix (#1209) also keeps a failed gather off the source's memory and drops deleted rows before a
+  date-to-timestamp widening (which would fail on a deleted row) — both problems of #1208 itself, not of our pin.
+- **#1210 / #1211 (perf + fixes): a nested row group's views of one decode are charged to the scan budget once**,
+  with review fixes to the reservation bookkeeping (`OrderedScan`, `ScanMemoryBudget`, `SharedRunTail`,
+  `DroppedViews`).
+
+The sweep:
+- Option records we construct (`DeltaTableOptions`, `DeltaReadOptions`, `ParquetReadOptions`,
+  `ParquetWriteOptions`) and `IcebergConversionOptions`: unchanged.
+- `known-issues.md`: unchanged. The only doc change is `doc/arrow-span-lifetime.md` (the #1212 sweep and how to make
+  the hazard show deterministically: a poisoning allocator, a thread collecting young generations, each column built
+  in its own method).
+
+The default payload and the opt-in `Fabricator.Iceberg` compiled unchanged (only the six warnings that were there
+before).
+
+Measured on the bump (fx-v2-pick branch `ew-bump-8da32a17`, payloads `build/scratch/ew8da3d` default and
+`ew8da3` with `-IncludeIceberg`):
+- Bridge.Tests 526;
+- hermetic 109/109 - 14613, every suite at its previous count, and service 97/97 - 138525, both at the floors;
+- ewiceberg 231 / 777 / 377 / 452 / 638, `verify_ewiceberg_changes` 347, `verify_delta_uniform` 1040 on both
+  engines, all unchanged;
+- the UniForm S3 race (`test/repro/delta_uniform_s3_race.py`, 6 writers x 8 commits) V3 insert and V3 mixed both
+  OK: 48 Iceberg snapshots for 48 commits, rows and row ids equal.
+
+⚠ The first hermetic run, on the `-IncludeIceberg` payload, failed `verify_plugin_fluid` at its provider-list check
+("Registered providers: adbc, dax, engineeredwooddelta, sqlserver") because that payload also registers `ewiceberg`.
+A rig artifact: on the default payload the suite passes with its 1003 assertions. Run the hermetic tier on the
+DEFAULT payload, as CI does.
+
 ## THE 2026-12-17 BUMP — `5921d7f9 → 90b849fc`, 176 commits (34 merges), zero patches (a fast-forward)
 
 User: "bevor wir iceberg ivm starten, sollten wir ew upstream neu ziehen". Most of it is Iceberg table maintenance:
