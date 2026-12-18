@@ -1,4 +1,4 @@
-# ABI history — prior versions v16–v104
+# ABI history — prior versions v16–v105
 
 > Moved VERBATIM out of `CLAUDE.md` on 2026-07-29 (conservative split — see the commit message).
 > Append-only as-built history; the live summary + pointers stay in `CLAUDE.md`.
@@ -11,6 +11,22 @@
 > entries and the `table_*` session; v73: `table_info`/`table_stats` re-carried as ONE typed JSON doc each,
 > parsed with our own vcpkg yyjson, retiring the `ReadCapabilityFlag` string-find). v74 below is the
 > follow-on that finished the same job for ALTER.
+
+## v105 (2026-12-18) — `host_query` / `host_connection_open` run on the CALLER's DuckDB instance
+
+Both gain `int32_t inherit_session` after `client_context`, and `client_context` changes meaning. It used to be the
+session source only (0 = a clean session), and the service ran every statement on the instance that LOADED fabricator
+LAST in the process (a process-wide weak pointer captured at load). Now the bridge passes the caller's ClientContext
+whenever there is one, the statement runs on that context's `DatabaseInstance`, and `inherit_session` says whether
+its session is copied (`HostSession.Inherit` / `Neutral`, as before). A query on a pinned connection runs on the
+instance the connection was opened on. 0 (a call outside any crossing) keeps the old answer. Why: with two DuckDB
+instances in one process both loading fabricator (two Python connections to different files), a host query of the
+first ran on the second, against its catalogs, secrets and settings, and once the second closed every host query of
+the first failed with "host database not available" (MEASURED on 0.2.23: a Delta INSERT, a read with
+`fabricator_file_scan = false`, a Fluid template's `query()`, `ivm_delta`;
+[known-limitations.md](known-limitations.md) 1.43). The version moves because the parameter list changed. Gate: the
+distribution smoke's check [1b] (`test/distribution/smoke_distribution.py`), which no sqllogictest can be (the runner
+holds one database instance at a time).
 
 ## v104 (2026-12-16) — `create_table`'s `if_not_exists` becomes `on_conflict`: the bridge decides a REPLACE
 

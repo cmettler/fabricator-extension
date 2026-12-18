@@ -29,7 +29,7 @@ public static class Host
     /// <param name="batchRows">Rows per exported Arrow batch (ABI v85); 0 = one DuckDB chunk (2048). Only a
     /// READING caller may raise it: where a consumer writes one file per batch, a batch is a file.</param>
     public static IArrowArrayStream Query(string sql, HostSession session, long batchRows = 0) =>
-        HostFs.Query(sql, clientSession: SessionHandle(session), batchRows: batchRows);
+        HostFs.Query(sql, clientContext: AmbientOpener.Current, inheritSession: Inherits(session), batchRows: batchRows);
 
     /// <summary>
     /// Runs <paramref name="sql"/> binding a 1-row <paramref name="parameters"/> batch to the statement's
@@ -43,7 +43,7 @@ public static class Host
     /// SendQuery).
     /// </remarks>
     public static IArrowArrayStream Query(string sql, RecordBatch parameters, HostSession session) =>
-        HostFs.Query(sql, parameters, clientSession: SessionHandle(session));
+        HostFs.Query(sql, parameters, clientContext: AmbientOpener.Current, inheritSession: Inherits(session));
 
     /// <summary>
     /// Runs <paramref name="sql"/> on a fresh host connection with C#-provided named Arrow <paramref name="inputs"/>
@@ -53,7 +53,8 @@ public static class Host
     /// </summary>
     public static IArrowArrayStream Query(string sql, IReadOnlyList<(string Name, IArrowArrayStream Stream)> inputs,
                                           HostSession session, long batchRows = 0)
-        => HostFs.Query(sql, inputs: inputs, clientSession: SessionHandle(session), batchRows: batchRows);
+        => HostFs.Query(sql, inputs: inputs, clientContext: AmbientOpener.Current, inheritSession: Inherits(session),
+                        batchRows: batchRows);
 
     /// <summary>
     /// Runs <paramref name="sql"/> with both positional <paramref name="parameters"/> and named Arrow
@@ -80,17 +81,21 @@ public static class Host
     public static IArrowArrayStream Query(string sql, RecordBatch? parameters,
                                           IReadOnlyList<(string Name, IArrowArrayStream Stream)>? inputs,
                                           HostSession session, CancellationToken ct = default)
-        => HostFs.Query(sql, parameters, inputs, ct, clientSession: SessionHandle(session));
+        => HostFs.Query(sql, parameters, inputs, ct, clientContext: AmbientOpener.Current,
+                        inheritSession: Inherits(session));
 
     /// <summary>
-    /// The client-context handle the ABI takes for <paramref name="session"/>: the ambient one for
-    /// <see cref="HostSession.Inherit"/> (0 when there is none, which the host reads as neutral), 0 for
-    /// <see cref="HostSession.Neutral"/>.
+    /// Whether <paramref name="session"/> copies the caller's session. The caller's context itself is passed
+    /// either way (<see cref="AmbientOpener.Current"/>, 0 outside any crossing), because the statement runs on
+    /// its DuckDB instance (ABI v105). ⚠ Before v105 the context went across ONLY for
+    /// <see cref="HostSession.Inherit"/>, and the host otherwise took the instance that loaded fabricator last
+    /// in the process: with two DuckDB instances a host query of the first ran on the second, and failed with
+    /// "host database not available" once that one closed (docs/known-limitations.md 1.43).
     /// </summary>
-    private static nint SessionHandle(HostSession session) => session switch
+    private static bool Inherits(HostSession session) => session switch
     {
-        HostSession.Neutral => 0,
-        HostSession.Inherit => AmbientOpener.Current,
+        HostSession.Neutral => false,
+        HostSession.Inherit => true,
         _ => throw new ArgumentOutOfRangeException(nameof(session), session, null),
     };
 
@@ -157,7 +162,7 @@ public static class Host
     /// </para>
     /// </remarks>
     public static HostConnection OpenConnection(HostSession session) =>
-        new(HostFs.OpenConnection(SessionHandle(session)));
+        new(HostFs.OpenConnection(AmbientOpener.Current, Inherits(session)));
 
     /// <summary>
     /// A pinned host DuckDB connection (see <see cref="Host.OpenConnection"/>): several statements on ONE

@@ -10,8 +10,9 @@ STOCK DuckDB whose python wheel version matches the core the artifact was built 
 
 Covers: fresh install into an empty extension directory with no environment variables; the CLR
 booting from the extracted managed dir; a real Delta round trip through the extracted core; the
-second load taking the fast path; and the two failure modes that must not touch disk (a version
-mismatch, and an artifact carrying no payload).
+second load taking the fast path; two DuckDB instances in one process, each host query on its caller's
+instance; and the two failure modes that must not touch disk (a version mismatch, and an artifact carrying
+no payload).
 """
 from __future__ import annotations
 
@@ -138,6 +139,58 @@ def test_fresh_install(duckdb, artifact: str) -> None:
         shutil.rmtree(extension_directory, ignore_errors=True)
 
 
+def test_two_instances(duckdb, artifact: str) -> None:
+    print("\n[1b] two DuckDB instances in one process, both loading fabricator")
+    # A host query (a Delta write, a read with fabricator_file_scan = false, a plugin's Host.Query) runs on its
+    # CALLER's instance. /!\ Until ABI v105 it ran on the instance that loaded fabricator LAST in the process: a
+    # second instance took the first one's host queries over (its catalogs, secrets, settings), and once it
+    # closed every host query of the first failed with "host database not available" (MEASURED on 0.2.23;
+    # docs/known-limitations.md 1.43). A Python process with two duckdb.connect() files is all it takes, and
+    # neither CI test tier can see it: the sqllogictest runner holds one database instance at a time.
+    extension_directory = tempfile.mkdtemp(prefix="fabdist2_")
+    lake_a = tempfile.mkdtemp(prefix="fabdist2_a_").replace(os.sep, "/")
+    lake_b = tempfile.mkdtemp(prefix="fabdist2_b_").replace(os.sep, "/")
+    try:
+        first = connect(duckdb, extension_directory)
+        first.execute(f"LOAD '{artifact}'")
+        first.execute(f"ATTACH '{lake_a}' AS lake (TYPE fabricator, PROVIDER 'delta')")
+        first.execute("CREATE TABLE lake.main.t AS SELECT i FROM range(5) r(i)")
+        first.execute("CREATE TABLE only_in_first AS SELECT 42 AS x")
+
+        def attempt(sql):
+            try:
+                return first.execute(sql).fetchall(), ""
+            except duckdb.Error as e:
+                return None, str(e).splitlines()[0][:200]
+
+        # a Fluid template's query() opens a PINNED host connection (host_connection_open) and queries on it
+        fluid = ("SELECT fluid_render('{% assign rs = query(\"SELECT x FROM only_in_first\") %}{{ rs[0].x }}', "
+                 "{'k': 1})")
+        second = connect(duckdb, extension_directory)
+        second.execute(f"LOAD '{artifact}'")
+        second.execute(f"ATTACH '{lake_b}' AS lake (TYPE fabricator, PROVIDER 'delta')")
+        second.execute("CREATE TABLE lake.main.t AS SELECT i FROM range(100) r(i)")
+        rows, error = attempt(fluid)
+        check(rows == [("42",)], "a host query of the first instance reads the first instance while a second is open",
+              error or str(rows))
+        second.close()
+        rows, error = attempt(fluid)
+        check(rows == [("42",)], "... and after the second one closed", error or str(rows))
+
+        _, error = attempt("INSERT INTO lake.main.t SELECT 1000 + i FROM range(3) r(i)")
+        check(error == "", "the first instance writes Delta after a second one loaded fabricator and closed", error)
+        rows, error = attempt("SELECT count(*), sum(i) FROM lake.main.t")
+        check(rows == [(8, 3013)], "the first instance reads its own rows", error or str(rows))
+        first.execute("SET fabricator_file_scan = false")
+        rows, error = attempt("SELECT count(*), sum(i) FROM lake.main.t")
+        check(rows == [(8, 3013)], "a read through a host query (fabricator_file_scan = false) runs on the first instance",
+              error or str(rows))
+        first.close()
+    finally:
+        for directory in (extension_directory, lake_a, lake_b):
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 def test_rejects(duckdb, artifact: str, number: int, title: str, expected: str) -> None:
     print(f"\n[{number}] {title}")
     extension_directory = tempfile.mkdtemp(prefix="fabdist_")
@@ -180,6 +233,7 @@ def main() -> int:
     print(f"duckdb   : {duckdb.__version__}")
 
     test_fresh_install(duckdb, artifact)
+    test_two_instances(duckdb, artifact)
 
     # Optional negatives, built by `pack-distribution.ps1 -WithNegatives` as SIBLINGS of the real
     # artifact: they must be per-platform, because DuckDB checks the footer's platform field before

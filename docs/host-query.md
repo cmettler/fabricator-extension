@@ -854,6 +854,11 @@ comment says *"the host service has no per-call context, unlike the fs callbacks
 connection on `g_host_db`, the `DatabaseInstance` captured at extension load. There is no caller session
 on that path to copy from.
 
+> ⚠ **Superseded twice.** v83 added the caller's context as an optional session source, and **v105 (2026-12-18)
+> passes it with every call and runs the statement on that context's instance**: `g_host_db` (the instance that
+> loaded fabricator LAST) is only the fallback for a call outside any crossing. Before v105 a process with two DuckDB
+> instances ran one instance's host queries on the other (known-limitations 1.43).
+
 **Options, none chosen:**
 
 1. **Prepend `SET SESSION …;` to the SQL.** The existing in-tree precedent — `DeltaNativeReader.cs:519`

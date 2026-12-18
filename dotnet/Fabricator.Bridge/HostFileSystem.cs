@@ -364,10 +364,11 @@ internal static unsafe class HostFs
     /// one set of session settings, one transaction context. Close it with <see cref="CloseConnection"/>.
     /// </summary>
     /// <remarks>
-    /// ⚠ <paramref name="clientSession"/> is applied ONCE, here — not per query — so a <c>SET</c> performed
-    /// through the pin sticks for the connection's life.
+    /// ⚠ The connection is opened on <paramref name="clientContext"/>'s DuckDB instance (ABI v105; 0 = the instance
+    /// that loaded fabricator last). Its session, when <paramref name="inheritSession"/>, is applied ONCE, here —
+    /// not per query — so a <c>SET</c> performed through the pin sticks for the connection's life.
     /// </remarks>
-    public static nint OpenConnection(nint clientSession = 0)
+    public static nint OpenConnection(nint clientContext = 0, bool inheritSession = false)
     {
         // ⚠ A NULL GUARD, NOT A CAPABILITY PROBE — nothing branches on it to choose behaviour, and there
         // is deliberately no public property asking the question (user, 2026-09-03: "we don't need any
@@ -385,7 +386,7 @@ internal static unsafe class HostFs
         int rc;
         using (CallScope.Preserve())
         {
-            rc = _h.HostConnectionOpen(clientSession, &handle, &err);
+            rc = _h.HostConnectionOpen(clientContext, inheritSession ? 1 : 0, &handle, &err);
         }
         if (rc != 0)
         {
@@ -428,7 +429,8 @@ internal static unsafe class HostFs
                                           RecordBatch? parameters = null,
                                           IReadOnlyList<(string Name, IArrowArrayStream Stream)>? inputs = null,
                                           CancellationToken ct = default,
-                                          nint clientSession = 0,
+                                          nint clientContext = 0,
+                                          bool inheritSession = false,
                                           nint connection = 0,
                                           long batchRows = 0)
     {
@@ -492,7 +494,7 @@ internal static unsafe class HostFs
             int rc;
             using (CallScope.Preserve())
             {
-                rc = _h.HostQuery((byte*)sqlPtr, paramStream, hiPtr, clientSession, connection, batchRows,
+                rc = _h.HostQuery((byte*)sqlPtr, paramStream, hiPtr, clientContext, inheritSession ? 1 : 0, connection, batchRows,
                                   cstream, cancellable ? &interruptHandle : null, &err);
             }
             if (rc != 0)

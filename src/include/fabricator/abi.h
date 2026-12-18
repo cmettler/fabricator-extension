@@ -1356,18 +1356,28 @@ typedef struct FabricatorHostServices {
 	// fetch (the native_write rewrite's read_parquet JOIN, a big COPY) was uncancellable (ABI v66). See
 	// docs/host-query.md + docs/cancellation.md.
 	//
-	// ⚠⚠ `client_context` (ABI v83) is OPTIONAL and it is what lets a managed caller run "as my caller
-	// would". 0 = a clean session, which is what every caller got before v83; non-zero = the calling
-	// operator's ClientContext, whose TimeZone and catalog SEARCH PATH are copied onto the fresh
-	// connection. The search path covers current_catalog() and current_schema() too — all three read the
-	// same CatalogSearchPath object — so it is one thing to copy, not three. It goes through the SAME
+	// ⚠⚠ `client_context` (ABI v105, was v83's session source) is the CALLER'S ClientContext, passed whenever
+	// the call is made inside a crossing, and the statement runs on THAT context's DatabaseInstance. Until v105
+	// it was passed only to inherit a session, and the service otherwise took the instance that LOADED
+	// fabricator LAST in the process (a process-wide weak pointer): with two DuckDB instances in one process
+	// (two Python connections to different files, both loading fabricator) a host query of the first ran on
+	// the second, against its catalogs, secrets and settings, and once the second closed every host query of
+	// the first failed with "host database not available" (MEASURED on 0.2.23: a Delta INSERT, a read with
+	// fabricator_file_scan = false, ivm_delta; docs/known-limitations.md 1.43). 0 (a call outside any
+	// crossing) still falls back to that pointer.
+	//
+	// ⚠⚠ `inherit_session` (ABI v105) is what lets a managed caller run "as my caller would": non-zero = the
+	// caller's TimeZone and catalog SEARCH PATH are copied onto the fresh connection, 0 = a clean session,
+	// which is what every caller got before v83. The search path covers current_catalog() and
+	// current_schema() too — all three read the same CatalogSearchPath object — so it is one thing to copy,
+	// not three. It goes through the SAME
 	// CaptureSession/ApplyHostQuerySession pair the fabricator_host_query SQL surface has always used, so
 	// the two surfaces cannot drift.
 	//
 	// ⚠ A per-call ARGUMENT rather than an ambient the service reads for itself, because inheriting is a
 	// CHOICE: a template rendering the caller's statement wants it; a provider doing its own internal
 	// bookkeeping does not, and a clean session is the safer default for anything that must not depend on
-	// who called it. The managed Host.Query exposes it the same way (`clientSession`, default 0).
+	// who called it. The managed Host.Query exposes it the same way (HostSession.Inherit / Neutral).
 	//
 	// ⚠ It is NOT general inheritance: only those settings are copied, and "copy the session" has no
 	// principled boundary. What is copied is what has been needed; adding one is a deliberate act.
@@ -1396,8 +1406,8 @@ typedef struct FabricatorHostServices {
 	// because an environment variable is an operator's deliberate act and an experiment hook that code can
 	// silently outvote is not one. Unset => the caller's value decides.
 	int32_t (*host_query)(const char *sql, struct ArrowArrayStream *params, struct FabricatorHostInputs *inputs,
-	                      FabricatorHandle client_context, FabricatorHandle connection, int64_t batch_rows,
-	                      struct ArrowArrayStream *out, void **out_interrupt, char **err);
+	                      FabricatorHandle client_context, int32_t inherit_session, FabricatorHandle connection,
+	                      int64_t batch_rows, struct ArrowArrayStream *out, void **out_interrupt, char **err);
 
 	// -------------------------------------------------------------------------
 	// WRITE surface (foundation for a Delta WRITE-back through the host FileSystem; see docs/delta-catalog.md).
@@ -1496,8 +1506,9 @@ typedef struct FabricatorHostServices {
 	// ROLLBACK). A pinned connection makes such a pair a working scratch space that needs no name in the
 	// shared catalog and no cleanup, because closing the handle destroys the temporary catalog with it.
 	//
-	// `client_context` is the v83 optional session source, applied ONCE at open: 0 = a clean session,
-	// non-zero = the calling operator's ClientContext, whose TimeZone and catalog SEARCH PATH are copied.
+	// `client_context` is the caller's ClientContext: the connection is opened on its DatabaseInstance (ABI
+	// v105; 0 = the instance that loaded fabricator last, as for host_query). `inherit_session` non-zero copies
+	// its TimeZone and catalog SEARCH PATH, ONCE at open; 0 = a clean session.
 	// ⚠ Applied at OPEN, not per query, which is the point of pinning — a `SET` performed through the
 	// pinned connection then STICKS for its life (measured), so the caller can configure its own session.
 	//
@@ -1518,7 +1529,8 @@ typedef struct FabricatorHostServices {
 	// and the view was a CATALOG view. Inputs are TEMPORARY views now, so a pin is the RIGHT scope and the
 	// refusal is LIFTABLE — but not by deleting it: the view would then outlive the RESULT STREAM that owns
 	// the input's storage, which is the same defect one layer over. docs/fluid-templating.md §17.10.
-	int32_t (*host_connection_open)(FabricatorHandle client_context, FabricatorHandle *out_connection, char **err);
+	int32_t (*host_connection_open)(FabricatorHandle client_context, int32_t inherit_session,
+	                                FabricatorHandle *out_connection, char **err);
 	// Close a handle from host_connection_open. Safe with 0, and idempotent from the caller's point of view
 	// only in the sense that the handle must not be reused afterwards. ⚠ Result streams opened on this
 	// connection keep the underlying Connection ALIVE (they hold a shared reference), so closing the handle
@@ -1545,7 +1557,7 @@ typedef struct FabricatorHostServices {
 // state blob is this many bytes + a 4-byte length prefix). Serialize() must fit within it.
 #define FABRICATOR_AGG_SPILL_CAP 1024
 
-#define FABRICATOR_ABI_VERSION 104
+#define FABRICATOR_ABI_VERSION 105
 
 // Signature of the managed bootstrap entry point loaded via hostfxr.
 // Returns 0 on success; fills *vtable. `size` is sizeof(FabricatorVTable) as seen

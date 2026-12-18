@@ -577,6 +577,27 @@ such a replace new ids, as before). A retyping replace gives the columns new phy
 across it is refused as in 1.37. Gate: `verify_delta_create_or_replace` §11 (both engines), fails on 0.2.22 at its
 first check; a mutant that ignores nested types fails at the struct/list case.
 
+### ~~1.43~~ FIXED 2026-12-18 — with two DuckDB instances in one process, host queries ran on the wrong one
+
+A host query is a statement the extension's managed side runs through DuckDB: the Delta native write's COPY, a Delta
+read with `fabricator_file_scan = false`, a Fluid template's `query()`, a plugin's `Host.Query`, `ivm_delta`. Every
+release ran it on the DuckDB instance that LOADED fabricator LAST in the process, not on the instance of the statement
+it served. A process with two instances both loading fabricator (two Python `duckdb.connect()` to different files is
+enough) therefore ran the first instance's host queries on the second, against the second's catalogs, secrets and
+settings: measured on 0.2.23, a Fluid `query()` of a table that exists only in the first instance failed with *Table
+with name … does not exist* while the second was open. Once the second instance closed, every host query of the first
+failed with *host database not available*: a Delta INSERT, a Delta read with `fabricator_file_scan = false`, a Fluid
+`query()`. A Delta read through the default file scan was not affected (it runs in C++ on the caller's context), nor
+the SQL function `fabricator_host_query`. Found by the IVM concurrency probe, whose writers had DuckDB instances of
+their own (docs/ivm/09 §11.12 on the `ivm` branch).
+
+Now (ABI v105) the bridge passes the caller's context with every host query and the host runs the statement on that
+context's instance; a pinned host connection runs on the instance it was opened on. Not changed: a call outside any
+crossing (no context) still takes the last-loaded instance, and so does the forwarding of managed log events to
+`duckdb_logs`. Gate: the distribution smoke's check [1b], which fails on 0.2.23 in all five of its checks; mutants
+caught: the host ignoring the context, a pinned query taking the context's instance, the bridge passing the context
+only for an inherited session.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

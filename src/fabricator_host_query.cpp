@@ -1126,8 +1126,9 @@ void MakeHostQueryStream(DatabaseInstance &db, const string &sql, ArrowArrayStre
 	out = st->stream; // copy the stream struct; ownership of `st` rides private_data (freed in HostQueryRelease)
 }
 
-// The host DatabaseInstance the C#-callable `host_query` opens a fresh connection on (captured at load —
-// the host service has no per-call context, unlike the fs callbacks).
+// The DatabaseInstance a C#-callable `host_query` falls back to when the call carries no caller context (a call
+// outside any crossing). Captured at load, so it is the instance that loaded fabricator LAST; a call inside a
+// crossing runs on its caller's instance instead (CallerDb, ABI v105).
 // ⚠ Held WEAKLY. The extension library and the CLR live as long as the PROCESS, a DuckDB instance does not:
 // the DuckDB ODBC driver frees its instance on the last disconnect and the next connect LOADs us into a new
 // one. As a raw pointer this outlived its instance, and the next managed log call read freed memory
@@ -1140,6 +1141,18 @@ static weak_ptr<DatabaseInstance> g_host_db;
 static shared_ptr<DatabaseInstance> HostDb() {
 	lock_guard<mutex> guard(g_host_db_lock);
 	return g_host_db.lock();
+}
+
+// The instance a host_query / host_connection_open runs on: the CALLER'S (ABI v105). ⚠ Before v105 it was
+// always HostDb(), the instance that loaded fabricator LAST in the process, so with two DuckDB instances in
+// one process a host query of the first ran on the second (its catalogs, secrets, settings), and once that
+// one closed every host query of the first failed with "host database not available" (MEASURED on 0.2.23;
+// docs/known-limitations.md 1.43). A call outside any crossing passes no context and keeps the old answer.
+static shared_ptr<DatabaseInstance> CallerDb(FabricatorHandle client_context) {
+	if (client_context) {
+		return reinterpret_cast<ClientContext *>(client_context)->db;
+	}
+	return HostDb();
 }
 
 // Duplicate a message into a malloc'd C string for the managed side (freed via the host-services free_str).
@@ -1157,10 +1170,13 @@ static char *DupErr(const string &msg) {
 // in-flight Fetch out-of-band (the fresh connection is invisible to the USER query's Ctrl+C). See abi.h /
 // docs/host-query.md / docs/cancellation.md.
 int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHostInputs *inputs,
-                         FabricatorHandle client_context, FabricatorHandle connection, int64_t batch_rows,
-                         ArrowArrayStream *out, void **out_interrupt, char **err) {
+                         FabricatorHandle client_context, int32_t inherit_session, FabricatorHandle connection,
+                         int64_t batch_rows, ArrowArrayStream *out, void **out_interrupt, char **err) {
 	try {
-		auto db = HostDb();
+		// A PINNED connection already belongs to an instance (the one it was opened on); a fresh one is opened on
+		// the caller's (CallerDb).
+		auto db = connection ? (*reinterpret_cast<shared_ptr<HostConnection> *>(connection))->conn->context->db
+		                     : CallerDb(client_context);
 		if (!db) {
 			throw IOException("fabricator host_query: host database not available");
 		}
@@ -1177,7 +1193,7 @@ int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHo
 		// handle means a clean session, which is what every caller got before v83.
 		HostQuerySession session;
 		const HostQuerySession *session_ptr = nullptr;
-		if (client_context) {
+		if (client_context && inherit_session) {
 			session = CaptureSession(*reinterpret_cast<ClientContext *>(client_context));
 			session_ptr = &session;
 		}
@@ -1212,9 +1228,10 @@ int32_t HostQueryService(const char *sql, ArrowArrayStream *params, FabricatorHo
 //
 // ⚠ The caller's session is applied HERE, once, rather than per query — a `SET` the caller then performs
 // THROUGH the pin sticks for the connection's life, which is one of the reasons to pin at all.
-int32_t HostConnectionOpenService(FabricatorHandle client_context, FabricatorHandle *out_connection, char **err) {
+int32_t HostConnectionOpenService(FabricatorHandle client_context, int32_t inherit_session,
+                                  FabricatorHandle *out_connection, char **err) {
 	try {
-		auto db = HostDb();
+		auto db = CallerDb(client_context);
 		if (!db) {
 			throw IOException("fabricator host_connection_open: host database not available");
 		}
@@ -1223,7 +1240,7 @@ int32_t HostConnectionOpenService(FabricatorHandle client_context, FabricatorHan
 		}
 		auto pin = make_shared_ptr<HostConnection>();
 		pin->conn = shared_ptr<Connection>(new Connection(*db));
-		if (client_context) {
+		if (client_context && inherit_session) {
 			auto session = CaptureSession(*reinterpret_cast<ClientContext *>(client_context));
 			ApplyHostQuerySession(*pin->conn, &session);
 		} else {
