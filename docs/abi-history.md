@@ -23,7 +23,7 @@ instance the connection was opened on. 0 (a call outside any crossing) keeps the
 instances in one process both loading fabricator (two Python connections to different files), a host query of the
 first ran on the second, against its catalogs, secrets and settings, and once the second closed every host query of
 the first failed with "host database not available" (MEASURED on 0.2.23: a Delta INSERT, a read with
-`fabricator_file_scan = false`, a Fluid template's `query()`, `ivm_delta`;
+`fabricator_file_scan = false`, a Fluid template's `query()`, `ivm_delta` on the `ivm` branch;
 [known-limitations.md](known-limitations.md) 1.43). The version moves because the parameter list changed. Gate: the
 distribution smoke's check [1b] (`test/distribution/smoke_distribution.py`), which no sqllogictest can be (the runner
 holds one database instance at a time).

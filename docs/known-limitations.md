@@ -580,7 +580,7 @@ first check; a mutant that ignores nested types fails at the struct/list case.
 ### ~~1.43~~ FIXED 2026-12-18 — with two DuckDB instances in one process, host queries ran on the wrong one
 
 A host query is a statement the extension's managed side runs through DuckDB: the Delta native write's COPY, a Delta
-read with `fabricator_file_scan = false`, a Fluid template's `query()`, a plugin's `Host.Query`, `ivm_delta`. Every
+read with `fabricator_file_scan = false`, a Fluid template's `query()`, a plugin's `Host.Query`, `ivm_delta` (on the `ivm` branch). Every
 release ran it on the DuckDB instance that LOADED fabricator LAST in the process, not on the instance of the statement
 it served. A process with two instances both loading fabricator (two Python `duckdb.connect()` to different files is
 enough) therefore ran the first instance's host queries on the second, against the second's catalogs, secrets and

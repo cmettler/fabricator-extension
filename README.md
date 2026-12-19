@@ -4717,7 +4717,7 @@ SELECT version, timestamp FROM wh.delta.snapshots('dbo.Date');
   (`AT (TIMESTAMP => …)` there becomes `OPTION (FOR TIMESTAMP AS OF …)`).
 - The published Delta has no change data feed and no row tracking, so `delta.changes` and row ids are not
   available on these tables. `delta.diff` reads what changed between two versions (see the Delta functions
-  below), and an `ivm_delta` view can keep a warehouse table that way.
+  below).
 - **For a lakehouse keep the `abfss://` form.** An `onelake://` root reads a lakehouse correctly too, but lists
   tables by walking directories and reads each log through the `onelake://` file system instead of the Azure
   SDK. Measured on the same lakehouse: ATTACH 6.5 s against 2.9 s, listing all 34 tables 17 s against 4.3 s.
