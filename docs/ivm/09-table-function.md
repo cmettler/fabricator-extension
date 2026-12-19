@@ -142,7 +142,7 @@ target's row ids inside the view's state, i.e. the circular mapping dbsp-net's s
 
 | source | cursor | changes | initial load / verification | status |
 |---|---|---|---|---|
-| Delta, our provider | version | `<cat>.delta.changes(..., starting_version, ending_version)`; insert / postimage +1, delete / preimage −1 | `AT (VERSION => v)` | **built (step 1)**, needs change data feed |
+| Delta, our provider | version | with change data feed `<cat>.delta.changes(..., starting_version, ending_version)` (insert / postimage +1, delete / preimage −1); without it `<cat>.delta.diff(...)`, the rows that differ between the two versions (insert +1, delete −1; §11.13) | `AT (VERSION => v)` | **built (step 1; without change data feed §11.13)** |
 | SQL Server temporal | sealed time | the three-branch query of [08](08-dbspnet-spike.md) | `AT (TIMESTAMP => t)` | **built (step 3, §9)** |
 | SQL Server CDC | LSN (10 bytes) | **`db.cdc.changes(...)`** (our reader), `images := 'both'`, `ending_position` pinned to `db.cdc.max_position()` first | `include := 'snapshot+changes'`, `exactly_once := true` | **built (step 3, §9)** |
 | DuckLake | snapshot id | `ducklake_table_changes` | `AT (VERSION => s)` | later |
@@ -958,7 +958,9 @@ Found on the way:
   LAST in the process, not on the caller's (`src/fabricator_host_query.cpp`, `g_host_db`). With the writers in DuckDB
   instances of their own (`RACE_SEPARATE=1`, each loading fabricator), `ivm_delta`'s reads ran on a writer's instance
   (right only because it attached the same catalog under the same name), and once those instances closed every
-  `ivm_delta` failed with "host database not available". Not fixed here.
+  `ivm_delta` failed with "host database not available". Fixed in fabricator 0.2.24 (known-limitations 1.43): a host
+  query runs on its caller's instance; re-measured with `RACE_SEPARATE=1`, the runs and the final runs after the
+  writers' instances closed all completed (§11.13 has the crash the first form of that fix caused).
 - the probe's first writer broke its own invariant: two writers closing the same account both read its balance under
   READ COMMITTED and both credited it. It showed as a drift of the LIVE total, and made `C` runs look off; the read
   now takes `UPDLOCK, HOLDLOCK`, and a run whose live total drifted reports itself VOID.
@@ -967,3 +969,60 @@ Not built: a consistent reset over several CDC tables. It would bring every tabl
 handoff, reading each table's changes after its own handoff up to P, which needs the capture to have passed P; when no
 transaction commits after P the watermark (the last captured commit) never reaches it, so the wait needs another sign
 of the capture's progress (not measured).
+
+### 11.13 A Delta source without change data feed; Fabric Warehouse as a source (2026-12-18)
+
+The open item from [07](07-fabric-warehouse-delta-time-travel.md) §9, design 2: a Fabric Warehouse publishes each
+transaction to OneLake as one Delta version, with no change data feed, no row tracking and no commitInfo. Since
+fabricator 0.2.20 its `Tables` area attaches through `onelake://` (07 §1). What was missing was a change read without a
+change data feed.
+
+**fabricator: `<cat>.delta.diff('schema.table', starting_version := s [, ending_version := e])`** (fabricator `ace3b99`,
+after 0.2.24): the rows that differ between the table before version `s` and at
+version `e`, each with `_change_type` `insert` or `delete`. Exact as a bag by construction: a file in both versions
+with the same deletion vector holds the same live rows in both, so only the files that changed (added, removed, or
+re-added with another deletion vector) are read, each at its own version through the ordinary native scan, and DuckDB
+takes `EXCEPT ALL` both ways. Rows a copy-on-write DML or OPTIMIZE rewrote unchanged are on both sides and cancel. Not a
+replay: no `_commit_version`, and a row deleted and inserted again inside the range is not there. Refused when the
+columns (names or types) differ between the two versions. Same bounds as `delta.changes` (versions or timestamps).
+Gate `test/verify_delta_diff.test` (244, hermetic: merge-on-read and copy-on-write DML, OPTIMIZE, duplicates and NULLs,
+a partitioned table with a struct column, replaces that change the column mapping ids, a column added inside the
+range); every check compares the diff both ways with `AT (VERSION => e) EXCEPT ALL AT (VERSION => s - 1)`. Mutants
+caught: a changed deletion vector not counted as a change, `EXCEPT` for `EXCEPT ALL`, removed files not read, no
+column check. Its last section calls `delta.diff` 40 times under `fabricator_host_query`, the probabilistic gate of
+the crash below (4 of 8 runs crashed with the host reading the pointer again).
+
+**IVM:** the Delta source reads `delta.changes` when the table has a change data feed and `delta.diff` when it does not;
+the refusal is gone. A diff reads the changed files at both versions, so a big rewrite (OPTIMIZE) costs a read of the
+rewritten files although it changes no row; such a run is `C` with nothing to write. Gate `verify_ivm_delta` §7e
+(230 → 284): merge-on-read UPDATE, DELETE, INSERT, OPTIMIZE, a group emptied; after every run the target equals the
+view computed directly.
+
+**MEASURED live** (2026-12-18, workspace `Test`, "Test Warehouse", table `dbo.fx_ivmwh_a`, dropped afterwards, its
+files gone from OneLake a few seconds after the DROP): the table written through the SQL endpoint, the view
+`SELECT grp, SUM(bal), COUNT(*) … GROUP BY grp` kept by `ivm_delta` over `onelake://<ws>/<item>/Tables`
+(`schemas 'onelevel'`, READ_ONLY, the `fabric_sp` secret) into a DuckDB table:
+
+| run | warehouse change before it | op | rows | time |
+|---|---|---|---|---|
+| 1 | CREATE, INSERT 30 rows | R | 3 groups | 5.2 s |
+| 2 | UPDATE 2 rows, DELETE 1, INSERT 1, a transaction of an UPDATE and an INSERT (4 versions; the diff: 4 deletes, 5 inserts) | C | 4 groups U | 4.6 s |
+| 3 | none | N | 0 | 2.0 s |
+| 4 | UPDATE 1 row, then its whole group deleted (2 versions) | C | 1 group D | 5.9 s |
+
+After every run the target equalled the warehouse's own `GROUP BY` over the SQL endpoint. Publishing took 16 to 24 s
+after the commits (07 §4: a ~30 s cycle). The source lags the warehouse by that much; a run never reads a version
+the warehouse has not published, and an unpublished commit simply arrives at a later run.
+
+**Found on the way, fabricator (the release candidate 0.2.24):** the first form of the instance fix (`4d0f1e3`) made the
+host READ the context pointer the bridge passes with a host query, and the bridge can pass one whose context is gone
+(a task started during a call inherits it and can run after the call). `delta.diff` under a host query hit that: the
+native read's per-file pump outlived the host connection that started it, and the process died (0xC0000005 in
+`HostFs.Query` from `DeltaNativeReader.ProbeFileNodes`; about one call in eight; `verify_ivm_delta` §7e crashed the
+same way). Fixed before the release: the host records each context's instance when it hands the context to the bridge
+and only looks the pointer up (known-limitations 1.43). Not attributed: one run of the CDC race crashed in its first
+11 s once on the first form; 16 repeats did not.
+
+Not built: the Warehouse's own time travel as a source (07 §9 design 1: two full scans per run in warehouse CU), and a
+diff by row position for a file whose deletion vector grew (today both versions of such a file are read and
+compared, which costs a read of the file twice).

@@ -326,6 +326,11 @@ zone UTC+1.
 
 ## 9. Verdict for fabricator
 
+> **Update 2026-12-18 — design 2 below is BUILT** ([09](09-table-function.md) §11.13): the OneLake attach works since
+> fabricator 0.2.20, and `<cat>.delta.diff` gives the change between two versions without a change data feed; the IVM
+> Delta source uses it when a table has no change data feed. Measured live on this warehouse: four runs (R, C, N, C),
+> the target equal to the warehouse's own result after each.
+
 **What can be promised today**
 
 - Warehouse time travel through the **SQL attach**: `FROM wh.dbo.t AT (TIMESTAMP => ts)` is exact at commit granularity

@@ -287,12 +287,19 @@ internal abstract class IvmSource
     internal static string DbspIdent(string name) => "\"" + name.Replace("\"", "\"\"") + "\"";
 }
 
-/// <summary>A Delta table of the fabricator provider with change data feed. Its cursor is the table version.</summary>
+/// <summary>A Delta table of the fabricator provider. Its cursor is the table version. Its changes are the change
+/// data feed (<c>delta.changes</c>) when the table has one, else the difference between the two versions
+/// (<c>delta.diff</c>: the files that changed, read at both versions), e.g. a Fabric Warehouse table, which OneLake
+/// publishes as Delta without a change data feed (docs/ivm/07).</summary>
 internal sealed class DeltaSource : IvmSource
 {
-    private DeltaSource(string alias, string given, string catalog, string schemaName, string table, Schema columns)
+    private readonly bool _changeDataFeed;
+
+    private DeltaSource(string alias, string given, string catalog, string schemaName, string table, Schema columns,
+                        bool changeDataFeed)
         : base(alias, given, catalog, schemaName, table, columns)
     {
+        _changeDataFeed = changeDataFeed;
     }
 
     public override string Kind => "delta";
@@ -305,21 +312,14 @@ internal sealed class DeltaSource : IvmSource
 
     internal static DeltaSource Resolve(string alias, string given, string catalog, string schemaName, string table)
     {
-        var probe = new DeltaSource(alias, given, catalog, schemaName, table, new Schema(new List<Field>(), metadata: null));
+        var probe = new DeltaSource(alias, given, catalog, schemaName, table, new Schema(new List<Field>(), metadata: null),
+                                    changeDataFeed: false);
         var cdf = HostSql.Scalar(
             $"SELECT value FROM {probe.DeltaFunction("tblproperties")}({probe.DeltaArg}) "
             + "WHERE property = 'delta.enableChangeDataFeed'") as string;
-        if (!string.Equals(cdf, "true", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new NotSupportedException(
-                $"ivm_delta: source '{alias}' = '{given}' has no change data feed "
-                + "(delta.enableChangeDataFeed is not true). Create it with change_data_feed, or set the property: "
-                + $"SELECT * FROM {probe.DeltaFunction("set_tblproperties")}({probe.DeltaArg}, "
-                + "'{\"delta.enableChangeDataFeed\":\"true\"}').");
-        }
-
         var columns = HostSql.SchemaOf($"SELECT * FROM {probe.Qualified} LIMIT 0");
-        return new DeltaSource(alias, given, catalog, schemaName, table, columns);
+        return new DeltaSource(alias, given, catalog, schemaName, table, columns,
+                               string.Equals(cdf, "true", StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>The cursor is <c>version@commit time</c>: the version alone does not identify a position, because a
@@ -388,7 +388,10 @@ internal sealed class DeltaSource : IvmSource
         return new SourceRead(chunks, pinned);
     }
 
-    /// <summary>The changes of the versions after the committed one up to and including the pinned one.</summary>
+    /// <summary>The changes of the versions after the committed one up to and including the pinned one: the change data
+    /// feed, or without one the difference between the two versions (<c>delta.diff</c>: exact as a bag of rows, an
+    /// UPDATE as the old row out and the new one in; it reads the files that changed at both versions, so a big
+    /// rewrite such as OPTIMIZE costs a read of the rewritten files although it changes no row).</summary>
     public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
     {
         var fromVersion = VersionOf(from!);
@@ -406,9 +409,12 @@ internal sealed class DeltaSource : IvmSource
             return new SourceRead(new List<SourceChunk>(), from);
         }
 
-        var sql = $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
-                  + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
-                  + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')";
+        var sql = _changeDataFeed
+            ? $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
+              + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
+              + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')"
+            : $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("diff")}({DeltaArg}, "
+              + $"starting_version := {fromVersion + 1}, ending_version := {toVersion})";
         var n = Columns.FieldsList.Count;
         var chunks = new List<SourceChunk>();
         foreach (var batch in HostSql.ReadAll(sql))

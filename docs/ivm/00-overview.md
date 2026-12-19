@@ -120,6 +120,9 @@ The local checkout is on the unpushed `feature/pit-operator` branch (T-PIT / ASO
     (`OPTION (FOR TIMESTAMP AS OF)`) is exact and commit-stamped (25/25, a 33 s transaction stamped at commit).
     ⇒ today: diff two warehouse `AT (TIMESTAMP)` reads (two scans per refresh); later: accept Warehouse items as a
     Delta root + a version-diff change function, cursors = Delta versions, never timestamps.
+    **Built 2026-12-18** ([09](09-table-function.md) §11.13): the `onelake://` attach of a Warehouse item (fabricator
+    0.2.20) + `<cat>.delta.diff` (the version-diff change function); the IVM Delta source uses it for any Delta table
+    without a change data feed. Measured live on the warehouse: R, C, N, C, each equal to the warehouse's own result.
 
 ## 4. The options compared
 
