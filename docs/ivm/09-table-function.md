@@ -402,9 +402,10 @@ log), before any row is read; refused at bind without a snapshot. README §`cdc.
 - A temporal source and the truth check share fabricator's `AT (TIMESTAMP)`, which reads at READ COMMITTED: with
   concurrent writers that read can see a version in both the table and its history (INFERRED from the same race
   `TemporalSource` avoids with snapshot isolation; not measured for `AT`).
-- After a reset, the sources of one view can sit at different positions (each CDC table has its own handoff); from the
-  next run on, all tables of a database are read to one pinned watermark / bound. MEASURED under concurrent writers
-  (§11.12): the reset run was off in 3 of 4 executions, the first `C` run after it exact again.
+- ~~After a reset, the sources of one view can sit at different positions (each CDC table has its own handoff)~~
+  **BUILT 2026-12-19**, §11.14: the CDC sources of one catalog are brought to the largest of those positions once the
+  capture has passed it. MEASURED under concurrent writers: the reset run exact in 5 of 5 executions (before: off in 4
+  of 4, and the run after it in 2 of them).
 
 ## 10. Step 4 as built (2026-12-16): state on S3 / OneLake
 
@@ -965,10 +966,7 @@ Found on the way:
   READ COMMITTED and both credited it. It showed as a drift of the LIVE total, and made `C` runs look off; the read
   now takes `UPDLOCK, HOLDLOCK`, and a run whose live total drifted reports itself VOID.
 
-Not built: a consistent reset over several CDC tables. It would bring every table to one position P = the largest
-handoff, reading each table's changes after its own handoff up to P, which needs the capture to have passed P; when no
-transaction commits after P the watermark (the last captured commit) never reaches it, so the wait needs another sign
-of the capture's progress (not measured).
+~~Not built: a consistent reset over several CDC tables.~~ **BUILT 2026-12-19**, §11.14.
 
 ### 11.13 A Delta source without change data feed; Fabric Warehouse as a source (2026-12-18)
 
@@ -1033,3 +1031,52 @@ about 2 s → 0.3 s on S3, same rows; live on the warehouse the four-version ste
 the run results unchanged (R, C, N, C, each equal to the warehouse).
 
 Not built: the Warehouse's own time travel as a source (07 §9 design 1: two full scans per run in warehouse CU).
+
+### 11.14 A consistent reset over several CDC tables (2026-12-19)
+
+The open item of §11.12: a reset snapshots each CDC table at its own log end, one table after the other, so a
+transaction that commits between two snapshots is in the later table only, and the reset run's view joins the tables
+at different instants.
+
+**Built:** after the reads of a run, the CDC sources of one catalog that ended at different positions are brought to
+the largest of them, P (its 10-byte LSN): each source behind is read by its changes from its cursor up to P, and every
+cursor becomes P (`CdcSource.Align`, called from the run after the loop over the sources). In a run that reads by
+changes every source ends at the pinned watermark, and nothing is done; so the step acts on a reset, and on a run in
+which one CDC table was read whole (a cursor that stayed NULL).
+
+That read is exact only once the capture has processed every transaction committed at or below P. The watermark alone
+cannot show it: it is the last CAPTURED commit, and on an idle database it stays below a log end for good (§9.2).
+MEASURED on the rig, a throwaway database each (dropped):
+- capture job running, idle: an empty scan about every 5 s, counted in `sys.dm_cdc_log_scan_sessions.empty_scan_count`
+  of one row with no position; the log end moves (by 8 per sample) while the watermark stays; after an insert a
+  session of its own, the watermark moves to that commit;
+- capture job stopped, `sp_cdc_scan` on request: a scan that captured two transactions records a session whose
+  `end_lsn` is where it stopped reading, PAST the last commit and at the log end when it began (`...0728001A` against
+  the log end `...07280001`); a scan with nothing to capture records an empty scan (a new row, then +1 on it).
+
+So the run takes the capture as past P when the watermark reached P, or a finished scan session's `end_lsn` is at or
+past P, or an empty scan began after P was read: two more empty scans on the newest session than when P was read (the
+first may have been under way), or a newer session with two. Before waiting it asks for one scan (`cdc.capture_now()`),
+as the snapshot of `cdc.changes` does: where the capture job does not run continuously (stopped, a server without SQL
+Server Agent) that scan runs at once and settles it; where the job runs it fails at once (22903) and the run waits for
+the job. After 120 s without a sign (the job stopped and the scan refused, or the capture far behind) the sources stay
+at their own positions for that run, as before, with the note `not aligned: ...`. Reading the scan sessions needs VIEW
+DATABASE STATE, which the reset needs anyway (the log end); without it only the watermark counts.
+
+MEASURED with `test/repro/ivm_cdc_race.py` (payload `ivm20`, capture job running, two writers): the reset run exact in
+5 of 5 executions; table `a` was brought to `b`'s handoff after 1.6 to 2.6 s (the watermark reached it: the writers keep
+committing). Control, the payload before (`ivm18`): the reset run off in 4 of 4 (by 3 to 15 of 80,000), the run after it
+in 2 of them. The probe now fails on any run off the invariant, a reset run included, unless its note says
+`not aligned`. Mutants, 3 executions each: cursors moved to P without reading the changes (M2) off in 3 of 3, the read
+taken without waiting for the capture (M3) off in 3 of 3; in both the run after the reset was off too (the lost
+changes do not come back).
+
+Gate: `verify_ivm_sqlserver_sources` §2.6 (capture job stopped): the table snapshotted first is brought to the empty
+table's position, both cursors are that LSN, its note says `aligned to ...: a scan on request found nothing left`;
+the payload before fails there (its cursor stays the 21-byte snapshot position). A deterministic check of the catch-up
+READ is not possible in sqllogictest (a write between two snapshots of one call cannot be placed); the race probe
+measures it.
+
+Not built: the same for temporal sources (a reset reads each temporal table at the one sealed bound of its catalog, so
+they are consistent among themselves already) or across catalogs and source kinds (a CDC table and a temporal table of
+one database are read to different kinds of position; a run never promised one instant across them).

@@ -407,6 +407,194 @@ internal sealed class CdcSource : IvmSource
 
         return x.Length.CompareTo(y.Length);
     }
+
+    /// <summary>The longest a run waits for the capture to pass the position it aligns the CDC sources of a catalog
+    /// to (<see cref="Align"/>).</summary>
+    internal static readonly TimeSpan AlignWait = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// Brings the CDC sources of one catalog to one position when a read left them at different ones, and returns for
+    /// each source that is behind its changes up to that position (docs/ivm/09 §11.14).
+    /// </summary>
+    /// <remarks>
+    /// <para>A reset snapshots each table at its own log end, one table after the other (<see cref="ReadAll"/>), so a
+    /// transaction that commits between two snapshots is in the later table and not in the earlier one. MEASURED
+    /// under concurrent writers (§11.12): the reset run of a view over two CDC tables was off in 3 of 4 executions,
+    /// the next run exact again. The position P every source is brought to is the largest one read (its 10-byte LSN);
+    /// each source behind is read by changes from its cursor up to P.</para>
+    /// <para>That read is exact only once the capture has processed every transaction committed at or below P, and
+    /// the watermark alone cannot show it: it is the last CAPTURED commit, so on an idle database it stays below a log
+    /// end for good. MEASURED 2026-12-19 on the rig (§11.14): while idle the capture runs an empty scan about every
+    /// 5 s, counted in <c>sys.dm_cdc_log_scan_sessions.empty_scan_count</c> of one row, with no position; after a
+    /// transaction it records a session of its own and the watermark moves to that commit. So the capture has passed P
+    /// when the watermark reached P, or when an empty scan BEGAN after P was read: two more empty scans than the
+    /// newest session had when P was read (the first may have been under way already), or a newer session with two.
+    /// While the capture works through older transactions neither holds, and the run waits.</para>
+    /// <para>If neither holds within <see cref="AlignWait"/> (the capture job stopped, or far behind) the sources stay
+    /// at their own positions for this run, as before, and their notes say so; the next run that reads by changes
+    /// brings them together. Reading the scan sessions needs VIEW DATABASE STATE, which the reset needs anyway (the
+    /// log end); without it only the watermark is used.</para>
+    /// </remarks>
+    internal static List<(CdcSource Source, SourceRead Read)> Align(
+        IReadOnlyList<(CdcSource Source, string? Cursor)> members, CancellationToken ct)
+    {
+        var result = new List<(CdcSource Source, SourceRead Read)>();
+        if (members.Count < 2 || members.Any(m => m.Cursor is null))
+        {
+            return result;
+        }
+
+        var target = members.Select(m => Lsn(m.Cursor!)).Aggregate((a, b) => ComparePositions(a, b) >= 0 ? a : b);
+        var behind = members.Where(m => ComparePositions(Lsn(m.Cursor!), target) < 0).ToList();
+        if (behind.Count == 0)
+        {
+            return result;
+        }
+
+        var catalog = members[0].Source.Catalog;
+        var started = DateTime.UtcNow;
+        var passed = CapturePassed(catalog, target, ct);
+        var waited = (long)(DateTime.UtcNow - started).TotalMilliseconds;
+        if (passed is null)
+        {
+            foreach (var (source, cursor) in behind)
+            {
+                result.Add((source, new SourceRead(new List<SourceChunk>(), cursor,
+                    $"not aligned: the capture did not pass {target} within {AlignWait.TotalSeconds:0} s, so this "
+                    + "source stays at its own position for this run (docs/ivm/09 §11.14)")));
+            }
+
+            return result;
+        }
+
+        // Every commit at or below the target is captured now, so the watermark is at or above the last of them; a
+        // bound above the watermark is refused by cdc.changes.
+        var max = Watermark(catalog);
+        var end = max is not null && ComparePositions(max, target) < 0 ? max : target;
+        try
+        {
+            foreach (var (source, cursor) in behind)
+            {
+                var read = source.ReadChanges(cursor, end, 0);
+                result.Add((source, new SourceRead(read.Chunks, target,
+                    $"aligned to {target}, the position of the other CDC sources of '{catalog}' (the capture passed "
+                    + $"it after {waited} ms: {passed})")));
+            }
+        }
+        catch
+        {
+            foreach (var chunk in result.SelectMany(r => r.Read.Chunks))
+            {
+                chunk.Owner.Dispose();
+            }
+
+            throw;
+        }
+
+        return result;
+    }
+
+    /// <summary>How the capture of the catalog's database showed that it passed <paramref name="target"/>; null when
+    /// it did not within <see cref="AlignWait"/>. See <see cref="Align"/>.</summary>
+    private static string? CapturePassed(string catalog, string target, CancellationToken ct)
+    {
+        var baseline = LastScan(catalog);
+        var deadline = DateTime.UtcNow + AlignWait;
+        // A scan on request, as the snapshot of cdc.changes makes one: where the capture job does not run continuously
+        // (stopped, or a server without SQL Server Agent) it scans the log now and returns when it is done; where the
+        // job runs it fails at once (22903, the job holds the log scan), and the run waits for the job.
+        var onRequest = true;
+        while (true)
+        {
+            var before = onRequest ? LastScan(catalog) : null;
+            onRequest = onRequest && CaptureNow(catalog);
+            if (Watermark(catalog) is { } max && ComparePositions(max, target) >= 0)
+            {
+                return "the watermark reached it";
+            }
+
+            var now = LastScan(catalog);
+            if (now is { } n && n.End is { } end && ComparePositions(end, target) >= 0)
+            {
+                return "a scan read the log up to it";
+            }
+
+            // An empty scan that began after the target was read. A scan on request began after it; one of the job's
+            // may have been under way already, so two more of those.
+            if (now is { } m && ((onRequest && before is { } p && (m.Session > p.Session || m.Empty > p.Empty) && m.Empty > 0)
+                                 || (baseline is { } b && ((m.Session > b.Session && m.Empty >= 2)
+                                                           || (m.Session == b.Session && m.Empty >= b.Empty + 2)))))
+            {
+                return onRequest ? "a scan on request found nothing left" : "an empty scan began after it";
+            }
+
+            if (DateTime.UtcNow >= deadline)
+            {
+                return null;
+            }
+
+            if (!onRequest)
+            {
+                ct.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(500));
+            }
+
+            ct.ThrowIfCancellationRequested();
+        }
+    }
+
+    /// <summary>Runs one capture scan on request (<c>cdc.capture_now()</c>); false when it cannot run, which is what
+    /// it answers while the capture job runs.</summary>
+    private static bool CaptureNow(string catalog)
+    {
+        try
+        {
+            foreach (var batch in HostSql.ReadAll($"SELECT * FROM {DuckSql.QuoteIdent(catalog)}.cdc.capture_now()"))
+            {
+                batch.Dispose();
+            }
+
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The newest capture scan session of the catalog's database, its count of empty scans, and the furthest
+    /// position a finished session read the log to (MEASURED: a session that captured transactions records where it
+    /// stopped, at or past the log end when it began; an empty one records none). (0, 0, null) when there is no session yet,
+    /// null when the view cannot be read.</summary>
+    private static (long Session, long Empty, string? End)? LastScan(string catalog)
+    {
+        try
+        {
+            // Session 0 is the aggregate of all of them; end_lsn is 'VLF:block:slot' in fixed-width hex.
+            var row = HostSql.FirstRowStrings(Tsql.QueryText(catalog,
+                "SELECT TOP (1) session_id AS s, empty_scan_count AS e, (SELECT MAX(REPLACE(end_lsn, ':', '')) "
+                + "FROM sys.dm_cdc_log_scan_sessions WHERE session_id > 0 AND scan_phase = 'Done') AS f "
+                + "FROM sys.dm_cdc_log_scan_sessions "
+                + "WHERE session_id > 0 ORDER BY session_id DESC"));
+            if (row is not { } r || r[0] is not { } s || r[1] is not { } e)
+            {
+                return (0, 0, null);
+            }
+
+            var end = r[2] is { Length: 20 } f && f.Any(c => c != '0') ? f : null;
+            return (long.Parse(s, CultureInfo.InvariantCulture), long.Parse(e, CultureInfo.InvariantCulture), end);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>The catalog's CDC watermark now (hex, 10 bytes), not the run's pin.</summary>
+    private static string? Watermark(string catalog) =>
+        HostSql.Scalar($"SELECT hex({DuckSql.QuoteIdent(catalog)}.cdc.max_position())") as string;
+
+    /// <summary>The 10-byte LSN of a position (a 21-byte position starts with its LSN).</summary>
+    private static string Lsn(string position) => position.Length > 20 ? position[..20] : position;
 }
 
 /// <summary>

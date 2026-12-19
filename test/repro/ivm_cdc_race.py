@@ -7,8 +7,9 @@ capture caught up, a last run must make the target equal the view of the live ta
 at the end unless RACE_KEEP=1). Env: FABRICATOR_EXTENSION, FABRICATOR_MANAGED_DIR (a payload published with
 -IncludeIvm), MSSQL_TESTDB_DSN, FABRICATOR_IVM=1; RACE_RUNS (15), RACE_GAP (0.3 s), RACE_WRITERS (2), RACE_SEPARATE=1
 (each writer in a DuckDB instance of its own: shows fabricator's process-wide host database, §11.12).
-Exit 0 = every incremental run held the invariant and the last run equals the live tables. A reset run may be off
-(§11.12); a run whose live total drifted is VOID (the writer broke the invariant, not IVM).
+Exit 0 = every run held the invariant and the last run equals the live tables. A reset run is brought to one position
+since §11.14; one that says 'not aligned' (the capture did not pass it in time) may be off and is reported apart. A
+run whose live total drifted is VOID (the writer broke the invariant, not IVM).
 """
 import json
 import os
@@ -136,6 +137,14 @@ VIEW = ("SELECT t, SUM(bal) AS total, COUNT(*) AS n FROM "
         "(SELECT ''a'' AS t, bal FROM a UNION ALL SELECT ''b'' AS t, bal FROM b) u GROUP BY t")
 
 
+def notes(c):
+    return {k: v.get("note") for k, v in c.get("sources", {}).items() if v.get("note")}
+
+
+def unaligned(c):
+    return any("not aligned" in (v.get("note") or "") for v in c.get("sources", {}).values())
+
+
 def ivm_run(con):
     con.execute("DROP TABLE IF EXISTS d")
     con.execute(f"CREATE TEMP TABLE d AS SELECT * FROM ivm_delta('{VIEW}', sources := {{'a': 'sql.dbo.a', 'b': 'sql.dbo.b'}}, "
@@ -177,13 +186,13 @@ def main():
         for r in range(RUNS):
             t0 = time.time()
             op, s, rows, pos, c = ivm_run(con)
-            results.append((op, s))
+            results.append((op, s, unaligned(c)))
             ok = s == TOTAL
             if not ok:
                 bad.append(r)
             print(f"run {r:2d} {op} total {s} rows {rows} {'OK' if ok else 'OFF BY ' + str(s - TOTAL)} "
                   f"pos {pos} tx {DONE['tx']} ({time.time() - t0:.1f} s)"
-                  + (f" reset: {c.get('reset')}" if op == 'R' else ""))
+                  + (f" reset: {c.get('reset')} notes: {notes(c)}" if op == 'R' else ""))
             time.sleep(GAP)
     finally:
         STOP.set()
@@ -207,13 +216,15 @@ def main():
     livesum = con.execute(f"SELECT sum(total) FROM ({live})").fetchone()[0]
     print(f"final equals the live view: {extra == 0 and missing == 0} ({extra} too many, {missing} missing); "
           f"live total {livesum}")
-    print(f"runs off the invariant: {bad}")
+    print(f"runs off the invariant: {bad}; of them reset runs that were not aligned: "
+          f"{[r for r in bad if results[r][0] == 'R' and results[r][2]]}")
     con.close()
     if os.environ.get("RACE_KEEP") != "1":
         drop_database()
     if livesum != TOTAL:
         print("VOID: the writer broke the invariant (live total drifted)")
-    return 0 if (extra == 0 and missing == 0 and livesum == TOTAL and not [r for r in bad if results[r][0] == 'C']) else 1
+    return 0 if (extra == 0 and missing == 0 and livesum == TOTAL
+                 and not [r for r in bad if not (results[r][0] == 'R' and results[r][2])]) else 1
 
 
 if __name__ == "__main__":

@@ -737,19 +737,23 @@ CREATE MACRO bonus_c(committed) AS TABLE SELECT * FROM ivm_delta(
   sources := {'pay': 'db.dbo.ivc_pay', 'bonus': 'db.dbo.ivc_bonus'}, key := 'cust',
   state := '${FABRICATOR_DELTA_WRITE_DIR}/state_b', committed_run := committed);
 
-# the first run: 'R', no row; the empty table's cursor is a 10-byte LSN (the log end) with its note, the other table's
-# the 21-byte position of its snapshot
+# the first run: 'R', no row; the empty table's cursor is a 10-byte LSN (the log end) with its note. The other table was
+# snapshot first, at an earlier position (its 21-byte snapshot position before 2026-12-19); it is brought to the empty
+# table's position by its changes up to there (2.7), so both cursors are that LSN. The capture job is stopped here, so
+# the run passed it with a scan on request
 statement ok
 CREATE TEMP TABLE db_ AS SELECT * FROM bonus_c(NULL);
 
-query TIIIT
+query TIIITTT
 SELECT _ivm_op, (SELECT count(*) FROM db_ WHERE _ivm_op IN ('U', 'D')),
        length(json_extract_string(_ivm_cursor, '$.sources.bonus.position')),
        length(json_extract_string(_ivm_cursor, '$.sources.pay.position')),
-       json_extract_string(_ivm_cursor, '$.sources.bonus.note')
+       json_extract_string(_ivm_cursor, '$.sources.bonus.note'),
+       json_extract_string(_ivm_cursor, '$.sources.bonus.position') = json_extract_string(_ivm_cursor, '$.sources.pay.position'),
+       regexp_extract(json_extract_string(_ivm_cursor, '$.sources.pay.note'), '^aligned to [0-9A-F]{20}, .*: (.*)\)$', 1)
 FROM db_ WHERE _ivm_op IN ('C', 'R');
 ----
-R	0	20	42	empty at its snapshot: read on from the log end before it
+R	0	20	20	empty at its snapshot: read on from the log end before it	true	a scan on request found nothing left
 
 statement ok
 SET VARIABLE run_b = (SELECT _ivm_run FROM db_ WHERE _ivm_op IN ('C', 'R'));

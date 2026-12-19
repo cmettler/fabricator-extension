@@ -387,6 +387,26 @@ internal sealed class IvmDeltaBinding : ITableFunctionBinding
 
             cursors[source.Alias] = read.Cursor;
             notes[source.Alias] = read.Note ?? pins.NoteFor(source);
+            Push(source, read);
+        }
+
+        // The CDC sources of one catalog can end a read at different positions: a reset snapshots each table at its
+        // own log end, one after the other. The view would then join the tables at different instants (MEASURED under
+        // concurrent writers, docs/ivm/09 §11.12). They are brought to the largest of those positions once the capture
+        // has passed it (§11.14). In a run that reads by changes they all end at the pinned watermark, and nothing is
+        // done.
+        foreach (var group in _sources.OfType<CdcSource>().GroupBy(s => s.Catalog, StringComparer.Ordinal))
+        {
+            foreach (var (source, read) in CdcSource.Align(group.Select(s => (s, cursors[s.Alias])).ToList(), ct))
+            {
+                cursors[source.Alias] = read.Cursor;
+                notes[source.Alias] = read.Note;
+                Push(source, read);
+            }
+        }
+
+        void Push(IvmSource source, SourceRead read)
+        {
             var input = program.Table(source.DbspName);
             for (var i = 0; i < read.Chunks.Count; i++)
             {

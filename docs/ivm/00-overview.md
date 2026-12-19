@@ -220,5 +220,5 @@ and its step 1 are in [09](09-table-function.md). It takes dbsp-net's SQL, so st
 
 Open, not measured: Fabric Warehouse time-travel semantics and cost, Fabric SQL database support for
 temporal/CT/CDC, whether a key-path MERGE's target scan gets the source keys as a join filter, snapshot restore
-across net8/net10 payloads, consistency of one REFRESH across several CDC tables (one LSN cut vs per-table
-cursors), and which semantics an MV promises (DuckDB's or dbsp-net's).
+across net8/net10 payloads, ~~consistency of one REFRESH across several CDC tables (one LSN cut vs per-table
+cursors)~~ (one cut per catalog since step 2, a reset brought to one position since 2026-12-19, 09 §11.14), and which semantics an MV promises (DuckDB's or dbsp-net's).
