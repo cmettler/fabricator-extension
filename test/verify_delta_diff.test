@@ -497,6 +497,193 @@ SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) F
 ----
 0	0	1
 
+# ── 6b. a file whose deletion vector only GREW (merge-on-read DELETE / UPDATE) is read once, by the newly deleted
+#        positions, instead of at both versions. Those rows still go through EXCEPT ALL, so an UPDATE that wrote the
+#        same values again cancels against its new file; a vector that SHRANK (a RESTORE) is compared whole ─────────
+
+statement ok
+CREATE TABLE lake.main.u (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO lake.main.u SELECT i, 'u' || i FROM range(1, 7) r(i);
+
+statement ok
+UPDATE lake.main.u SET v = v WHERE id IN (2, 3);
+
+statement ok
+UPDATE lake.main.u SET v = CASE WHEN id = 2 THEN 'X' ELSE v END WHERE id IN (2, 4);
+
+query IT
+SELECT version, operation FROM lake.delta.snapshots('main.u') WHERE version >= 2 ORDER BY version;
+----
+2	UPDATE
+3	UPDATE
+
+# the same values written again: nothing changed
+query III
+WITH d AS (SELECT id, v, _change_type FROM lake.delta.diff('main.u', starting_version := 2, ending_version := 2)),
+b AS (SELECT id, v FROM lake.main.u AT (VERSION => 1)),
+e AS (SELECT id, v FROM lake.main.u AT (VERSION => 2)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	0
+
+# one of the two rows changed
+query III
+WITH d AS (SELECT id, v, _change_type FROM lake.delta.diff('main.u', starting_version := 3, ending_version := 3)),
+b AS (SELECT id, v FROM lake.main.u AT (VERSION => 2)),
+e AS (SELECT id, v FROM lake.main.u AT (VERSION => 3)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	2
+
+query ITT
+SELECT id, v, _change_type FROM lake.delta.diff('main.u', starting_version := 2, ending_version := 3) ORDER BY ALL;
+----
+2	X	insert
+2	u2	delete
+
+statement ok
+SELECT * FROM lake.delta.restore('main.u', version := 1);
+
+# the RESTORE: (2, X) out, (2, u2) back (the old vector is smaller again)
+query III
+WITH d AS (SELECT id, v, _change_type FROM lake.delta.diff('main.u', starting_version := 4, ending_version := 4)),
+b AS (SELECT id, v FROM lake.main.u AT (VERSION => 3)),
+e AS (SELECT id, v FROM lake.main.u AT (VERSION => 4)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	2
+
+query III
+WITH d AS (SELECT id, v, _change_type FROM lake.delta.diff('main.u', starting_version := 2, ending_version := 4)),
+b AS (SELECT id, v FROM lake.main.u AT (VERSION => 1)),
+e AS (SELECT id, v FROM lake.main.u AT (VERSION => 4)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	0
+
+# a partitioned table without nested fields: the partition value of a row read by position comes from its file
+statement ok
+CREATE TABLE lake.main.q (id INTEGER, region VARCHAR, v INTEGER) PARTITIONED BY (region);
+
+statement ok
+INSERT INTO lake.main.q VALUES (1, 'EU', 10), (2, 'EU', 20), (3, 'EU', 30), (4, 'US', 40), (5, 'US', 50), (6, 'US', 60);
+
+statement ok
+DELETE FROM lake.main.q WHERE id = 1;
+
+statement ok
+UPDATE lake.main.q SET v = v + 1 WHERE id IN (4, 5);
+
+query III
+WITH d AS (SELECT id, region, v, _change_type FROM lake.delta.diff('main.q', starting_version := 2, ending_version := 2)),
+b AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 1)),
+e AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 2)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	1
+
+query III
+WITH d AS (SELECT id, region, v, _change_type FROM lake.delta.diff('main.q', starting_version := 3, ending_version := 3)),
+b AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 2)),
+e AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 3)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	4
+
+query III
+WITH d AS (SELECT id, region, v, _change_type FROM lake.delta.diff('main.q', starting_version := 2, ending_version := 3)),
+b AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 1)),
+e AS (SELECT id, region, v FROM lake.main.q AT (VERSION => 3)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	5
+
+query ITIT
+SELECT id, region, v, _change_type FROM lake.delta.diff('main.q', starting_version := 2) ORDER BY ALL;
+----
+1	EU	10	delete
+4	US	40	delete
+4	US	41	insert
+5	US	50	delete
+5	US	51	insert
+
+# column mapping 'id': the files carry field ids, resolved per file
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/diffid' AS idc (TYPE fabricator, PROVIDER 'delta', READ_ONLY false, column_mapping 'id');
+
+statement ok
+CREATE TABLE idc.main.m (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO idc.main.m SELECT i, 'm' || i FROM range(1, 9) r(i);
+
+statement ok
+DELETE FROM idc.main.m WHERE id IN (3, 6);
+
+statement ok
+UPDATE idc.main.m SET v = 'M' WHERE id = 7;
+
+query T
+SELECT value FROM idc.delta.tblproperties('main.m') WHERE property = 'delta.columnMapping.mode';
+----
+id
+
+query III
+WITH d AS (SELECT id, v, _change_type FROM idc.delta.diff('main.m', starting_version := 2, ending_version := 2)),
+b AS (SELECT id, v FROM idc.main.m AT (VERSION => 1)),
+e AS (SELECT id, v FROM idc.main.m AT (VERSION => 2)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	2
+
+query III
+WITH d AS (SELECT id, v, _change_type FROM idc.delta.diff('main.m', starting_version := 3, ending_version := 3)),
+b AS (SELECT id, v FROM idc.main.m AT (VERSION => 2)),
+e AS (SELECT id, v FROM idc.main.m AT (VERSION => 3)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	2
+
+query III
+WITH d AS (SELECT id, v, _change_type FROM idc.delta.diff('main.m', starting_version := 2, ending_version := 3)),
+b AS (SELECT id, v FROM idc.main.m AT (VERSION => 1)),
+e AS (SELECT id, v FROM idc.main.m AT (VERSION => 3)),
+truth AS (SELECT *, 'insert' AS _change_type FROM (FROM e EXCEPT ALL FROM b)
+          UNION ALL SELECT *, 'delete' AS _change_type FROM (FROM b EXCEPT ALL FROM e))
+SELECT (SELECT count(*) FROM (FROM d EXCEPT ALL FROM truth)), (SELECT count(*) FROM (FROM truth EXCEPT ALL FROM d)),
+       (SELECT count(*) FROM d);
+----
+0	0	4
+
 # ── 7. under a host query, repeatedly. The diff's two sides are native reads whose per-file pump runs in tasks;
 #       a task can outlive the host connection that started it, and its next host query then handed the host a
 #       context that was gone. Until the host looked such pointers up instead of reading them (known-limitations

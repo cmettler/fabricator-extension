@@ -515,7 +515,10 @@ addition (a put-if-absent commit-write) or our own commit step that calls a put-
      `starting_version` and at `ending_version`. `DeltaNativeReader.ReadDiff` lists both versions, takes the files
      that are on one side only or on both with another deletion vector, reads each side through the ordinary native
      scan at its own version (deletion vectors, column mapping, partition values; the two streams are inputs of one
-     host query) and lets DuckDB take `EXCEPT ALL` both ways, so rows rewritten unchanged cancel. Refused when the
+     host query) and lets DuckDB take `EXCEPT ALL` both ways, so rows rewritten unchanged cancel. A file whose
+     deletion vector only grew (merge-on-read DELETE/UPDATE) is read once, by its newly deleted positions (a semi-join
+     on a bound `(fn, pos)` input + a `file_row_number` range), and those rows still go through the EXCEPT ALL;
+     measured 2.0 s → 0.09 s locally and ~2 s → 0.3 s on S3 for 10 rows of a 2,000,000-row file. Refused when the
      columns differ between the two versions. For tables without a change data feed: a Fabric Warehouse's published
      tables (docs/ivm/07, the IVM Delta source uses it) or any table another engine wrote without the feature.
      `verify_delta_diff.test` (244; its last section, 40 calls under `fabricator_host_query`, is the

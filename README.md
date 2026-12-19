@@ -5129,6 +5129,8 @@ SELECT _change_type, id, val FROM lake.delta.diff('main.d', starting_version := 
 **`delta.diff` versus `delta.changes`.** `delta.diff` needs no change data feed: it reads only the files that
 changed between the two versions (added, removed, or with another deletion vector), each at its own version, and
 returns the bag difference, so a row that an OPTIMIZE or a copy-on-write DML rewrote unchanged does not appear.
+From a file that a merge-on-read DELETE or UPDATE only marked (its deletion vector grew), it reads just the newly
+deleted rows.
 It is not a replay: there is no `_commit_version`, an UPDATE is a delete of the old row and an insert of the new
 one, and a row deleted and inserted again inside the range is not there. It refuses a range across which the
 columns (names or types) changed. Use it for tables written by an engine that keeps no change data feed (a Fabric
