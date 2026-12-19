@@ -2151,10 +2151,62 @@ internal static class DeltaReader
     public static IArrowArrayStream GetChangesBounded(
         nint opener, string path, long? from, long? to, DateTime? fromTs, DateTime? toTs)
     {
+        var range = ResolveFeedRange("delta.changes", opener, path, from, to, fromTs, toTs);
+        return range is { } r
+            ? GetChanges(opener, path, r.From, r.To)
+            : new InMemoryArrayStream(EmptyChangeSchema(opener, path), System.Array.Empty<RecordBatch>());
+    }
+
+    /// <summary><c>cat.delta.diff</c> — the rows that differ between the table before <paramref name="from"/> and
+    /// at <paramref name="to"/> (absent: latest), with the same bounds as <see cref="GetChangesBounded"/>, from the
+    /// log and the data files (no change data feed needed). See <see cref="DeltaNativeReader.ReadDiff"/>.</summary>
+    public static IArrowArrayStream GetDiffBounded(
+        nint opener, string path, long? from, long? to, DateTime? fromTs, DateTime? toTs)
+    {
+        var range = ResolveFeedRange("delta.diff", opener, path, from, to, fromTs, toTs);
+        long toV;
+        if (range is { } r)
+        {
+            toV = r.To;
+            if (toV < 0)
+            {
+                GetSchemaAndVersion(opener, path, out toV);
+            }
+            if (r.From <= toV)
+            {
+                if (r.From < 0)
+                {
+                    throw new ArgumentException($"delta.diff: starting_version {r.From} is negative.");
+                }
+                return DeltaNativeReader.ReadDiff(opener, path, r.From - 1, toV);
+            }
+        }
+        else
+        {
+            GetSchemaAndVersion(opener, path, out toV);
+        }
+        return new InMemoryArrayStream(
+            DeltaNativeReader.DiffSchema(GetSchemaAt(opener, path, "version", toV.ToString(CultureInfo.InvariantCulture))),
+            System.Array.Empty<RecordBatch>());
+    }
+
+    /// <summary>Resolves a feed's bounds to versions: (first version, last version; -1 = latest), or null when the
+    /// range is empty. Version bounds pass as given (starting absent = 0); a timestamp bound is Delta's:
+    /// <c>starting_timestamp</c> = the first version committed AT OR AFTER it, <c>ending_timestamp</c> = the last
+    /// one AT OR BEFORE it.</summary>
+    /// <remarks>
+    /// ⚠ Deliberately NOT built on <see cref="ResolveVersionAsOf"/>: that resolver serves snapshot PINNING,
+    /// where "cannot resolve ⇒ fall back to latest" is the right degradation — for a FEED BOUND the same
+    /// fallback would silently change which rows return. A commit with no timestamp at all refuses timestamp
+    /// bounds outright, naming the version-bound spelling as the way out.
+    /// </remarks>
+    private static (long From, long To)? ResolveFeedRange(
+        string function, nint opener, string path, long? from, long? to, DateTime? fromTs, DateTime? toTs)
+    {
         long toV = to ?? -1;
         if (fromTs is null && toTs is null)
         {
-            return GetChanges(opener, path, from ?? 0, toV);
+            return (from ?? 0, toV);
         }
         var history = CollectVersionTimes(opener, path).GetAwaiter().GetResult();
         long fromV;
@@ -2166,7 +2218,7 @@ internal static class DeltaReader
                 if (ts is null)
                 {
                     throw new InvalidOperationException(
-                        $"delta.changes: version {v} of this table carries no commit timestamp, so timestamp "
+                        $"{function}: version {v} of this table carries no commit timestamp, so timestamp "
                         + "bounds cannot be resolved — use version bounds (starting_version := / ending_version :=).");
                 }
                 if (ts >= f && (first is null || v < first))
@@ -2177,7 +2229,7 @@ internal static class DeltaReader
             if (first is null)
             {
                 // from_ts is after the last commit: nothing has happened at-or-after it.
-                return new InMemoryArrayStream(EmptyChangeSchema(opener, path), System.Array.Empty<RecordBatch>());
+                return null;
             }
             fromV = first.Value;
         }
@@ -2193,7 +2245,7 @@ internal static class DeltaReader
                 if (ts is null)
                 {
                     throw new InvalidOperationException(
-                        $"delta.changes: version {v} of this table carries no commit timestamp, so timestamp "
+                        $"{function}: version {v} of this table carries no commit timestamp, so timestamp "
                         + "bounds cannot be resolved — use version bounds (starting_version := / ending_version :=).");
                 }
                 if (ts <= t && (last is null || v > last))
@@ -2204,15 +2256,15 @@ internal static class DeltaReader
             if (last is null)
             {
                 // to_ts is before the first commit: nothing existed at-or-before it.
-                return new InMemoryArrayStream(EmptyChangeSchema(opener, path), System.Array.Empty<RecordBatch>());
+                return null;
             }
             toV = last.Value;
         }
         if (toV >= 0 && fromV > toV)
         {
-            return new InMemoryArrayStream(EmptyChangeSchema(opener, path), System.Array.Empty<RecordBatch>());
+            return null;
         }
-        return GetChanges(opener, path, fromV, toV);
+        return (fromV, toV);
     }
 
     private static async Task<List<(long Version, DateTime? Ts)>> CollectVersionTimes(nint opener, string path)

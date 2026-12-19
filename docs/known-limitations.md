@@ -607,8 +607,9 @@ So the host never dereferences such a pointer now: it records each context's ins
 bridge (a weak reference, erased when the context is destroyed) and only looks the pointer up; a pointer it does not
 know any more gets the last-loaded instance, as before, and its session is not inherited. MEASURED with `delta.diff`
 (the next change on this line): the same call 100 times in a row, where it crashed at the 8th before; no released
-function triggers it reliably (120 early-ended Delta reads under `fabricator_host_query` did not), so its suite gate
-comes with `delta.diff`. The recording half is gated by check [1b]: mutant "never record" fails all five checks.
+function triggers it reliably (120 early-ended Delta reads under `fabricator_host_query` did not). Suite gate:
+`verify_delta_diff` §7, 40 such calls; with the host reading the pointer again, 4 of 8 runs crashed (a use-after-free
+shows only when the freed memory has been reused), so it is a probabilistic gate, run on three platforms in CI. The recording half is gated by check [1b]: mutant "never record" fails all five checks.
 
 ### 1.44 NOT FIXED — the Standard build loads in only one extension directory per process
 

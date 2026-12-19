@@ -183,6 +183,66 @@ public sealed class DeltaChangesFunction : ICatalogTableFunction
     }
 }
 
+/// <summary>
+/// <c>cat.delta.diff('schema.table', starting_version := 1 [, ending_version := 9])</c> — the rows that differ
+/// between the table before <c>starting_version</c> and at <c>ending_version</c> (absent: latest), read from the
+/// log and the data files, so it needs NO change data feed. Same bounds as <see cref="DeltaChangesFunction"/>
+/// (versions or timestamps, starting inclusive). Each row carries <c>_change_type</c> <c>'insert'</c> or
+/// <c>'delete'</c>; an UPDATE is a delete of the old row and an insert of the new one.
+/// </summary>
+/// <remarks>
+/// It is a bag difference, not a replay: a row deleted and inserted again within the range, or rewritten
+/// unchanged by OPTIMIZE or a copy-on-write DML, does not appear, and there is no <c>_commit_version</c>. Only the
+/// files that changed between the two versions are read (added, removed, or with a changed deletion vector).
+/// </remarks>
+public sealed class DeltaDiffFunction : ICatalogTableFunction
+{
+    private readonly Func<string, long?, long?, DateTime?, DateTime?, IArrowArrayStream> _open;
+
+    public DeltaDiffFunction(Func<string, long?, long?, DateTime?, DateTime?, IArrowArrayStream> open)
+        => _open = open;
+
+    public SchemaPath SchemaPath => DeltaFunctions.SchemaName;
+    public string Name => "diff";
+
+    private static readonly TimestampType TsType = new(TimeUnit.Microsecond, (string?)null);
+
+    public Schema Parameters { get; } = new(new[]
+    {
+        Params.Positional("table", StringType.Default, nullable: false),
+        Params.Named("starting_version", Int64Type.Default),
+        Params.Named("ending_version", Int64Type.Default),
+        Params.Named("starting_timestamp", TsType),
+        Params.Named("ending_timestamp", TsType),
+    }, null);
+
+    public ITableFunctionBinding Bind(RecordBatch args)
+    {
+        var table = FabricArgs.Str(args, 0)
+            ?? throw new ArgumentException("delta.diff: a table is required ('schema.table').");
+        long? from = FabricArgs.Int(args, 1);
+        long? to = FabricArgs.Int(args, 2);
+        DateTime? fromTs = FabricArgs.Ts(args, 3);
+        DateTime? toTs = FabricArgs.Ts(args, 4);
+        if (from is not null && fromTs is not null)
+        {
+            throw new ArgumentException(
+                "delta.diff: give either starting_version := <version> or starting_timestamp := <timestamp>, not both.");
+        }
+        if (from is null && fromTs is null)
+        {
+            throw new ArgumentException(
+                "delta.diff: a starting bound is required — starting_version := <version> or starting_timestamp := <timestamp>.");
+        }
+        if (to is not null && toTs is not null)
+        {
+            throw new ArgumentException(
+                "delta.diff: give either ending_version := <version> or ending_timestamp := <timestamp>, not both.");
+        }
+        return new StreamTableBinding(() => _open(table, from, to, fromTs, toTs));
+    }
+}
+
 /// <summary><c>cat.delta.tblproperties('schema.table')</c> — the table's <c>delta.*</c> properties.</summary>
 public sealed class DeltaTblPropertiesFunction : ICatalogTableFunction
 {

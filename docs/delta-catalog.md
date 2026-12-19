@@ -510,6 +510,17 @@ addition (a put-if-absent commit-write) or our own commit step that calls a put-
      `DELTA_CHANGE_DATA_FEED_NOT_ENABLED` parity). `verify_delta_catalog_changes.test` (45); live Fabric on
      `Test`/`LH` (`lake.dbo.fabricator_cdftest`: CTAS → DELETE → UPDATE → correct feed + snapshot operations).
 
+     **CHANGES WITHOUT A FEED — `<catalog>.delta.diff` (2026-12-18).** Same bounds as `delta.changes`; returns the
+     table's columns ++ `_change_type` (`insert` / `delete`): the rows that differ between the table before
+     `starting_version` and at `ending_version`. `DeltaNativeReader.ReadDiff` lists both versions, takes the files
+     that are on one side only or on both with another deletion vector, reads each side through the ordinary native
+     scan at its own version (deletion vectors, column mapping, partition values; the two streams are inputs of one
+     host query) and lets DuckDB take `EXCEPT ALL` both ways, so rows rewritten unchanged cancel. Refused when the
+     columns differ between the two versions. For tables without a change data feed: a Fabric Warehouse's published
+     tables (docs/ivm/07, the IVM Delta source uses it) or any table another engine wrote without the feature.
+     `verify_delta_diff.test` (244; its last section, 40 calls under `fabricator_host_query`, is the
+     probabilistic gate of known-limitations 1.43).
+
      **ROW TRACKING — DONE (STANDALONE ATTACH option).** ATTACH option **`row_tracking true`** → tables CREATEd
      in the catalog declare the Delta **`delta.enableRowTracking`** WRITER feature (writer-v7 + `domainMetadata`),
      **independent of `deletion_vectors`** and — unlike DV mode — WITHOUT a reader-v3 bump (`minReaderVersion`

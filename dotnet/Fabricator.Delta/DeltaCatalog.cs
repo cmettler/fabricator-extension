@@ -1791,6 +1791,13 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         DeltaReader.GetChangesBounded(
             Opener(), ResolveTableRefPath(tableRef, "delta.changes"), from, to, fromTs, toTs);
 
+    // cat.delta.diff('schema.table', starting_version := …): the rows that differ between two versions, from the
+    // log and the data files, for a table without a change data feed (DeltaNativeReader.ReadDiff).
+    private IArrowArrayStream DiffCore(
+        string tableRef, long? from, long? to, System.DateTime? fromTs, System.DateTime? toTs) =>
+        DeltaReader.GetDiffBounded(
+            Opener(), ResolveTableRefPath(tableRef, "delta.diff"), from, to, fromTs, toTs);
+
     // Resolve a '<schema>.<table>' reference (schema mandatory on a schema-enabled lakehouse, defaults to
     // "main" on a flat catalog) to the table's folder path. Shared by the txn-version functions.
     private string ResolveTableRefPath(string? tableRef, string context)
@@ -6990,6 +6997,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             // C++-registered fabricator_delta_* fronts and metadata kinds 8-11/13-14 (see DeltaFunctions).
             new DeltaSnapshotsFunction(SnapshotsCore),
             new DeltaChangesFunction(ChangesCore),
+            new DeltaDiffFunction(DiffCore),
             new DeltaTblPropertiesFunction(TblPropertiesCore),
             new DeltaSetTblPropertiesFunction(SetTblPropertiesCore),
             new DeltaCheckpointFunction(CheckpointCore),

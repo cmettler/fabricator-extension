@@ -4716,7 +4716,8 @@ SELECT version, timestamp FROM wh.delta.snapshots('dbo.Date');
   2.5 to 28 s (measured). For time travel by time, query the warehouse itself through the SQL Server provider
   (`AT (TIMESTAMP => …)` there becomes `OPTION (FOR TIMESTAMP AS OF …)`).
 - The published Delta has no change data feed and no row tracking, so `delta.changes` and row ids are not
-  available on these tables.
+  available on these tables. `delta.diff` reads what changed between two versions (see the Delta functions
+  below), and an `ivm_delta` view can keep a warehouse table that way.
 - **For a lakehouse keep the `abfss://` form.** An `onelake://` root reads a lakehouse correctly too, but lists
   tables by walking directories and reads each log through the `onelake://` file system instead of the Azure
   SDK. Measured on the same lakehouse: ATTACH 6.5 s against 2.9 s, listing all 34 tables 17 s against 4.3 s.
@@ -4928,6 +4929,7 @@ principal wins even if `PROVIDER` says something else:
 | Snapshots/history: `<catalog>.delta.snapshots('<schema.>table')` | ✅ |
 | **Exactly-once appends** (Delta application transactions / Spark `txnAppId`): `<catalog>.delta.set_transaction_version` + `.get_transaction_version` | ✅ |
 | **Change Data Feed**: `change_data_feed true` + `<catalog>.delta.changes('<schema.>table', starting_version := n, ...)` — version OR timestamp bounds | ✅ |
+| **Changes without a feed**: `<catalog>.delta.diff('<schema.>table', starting_version := n, ...)` — the rows that differ between two versions | ✅ |
 | **Partitioning**: native `CREATE TABLE … PARTITIONED BY (cols)` (or the `delta_write_options` setting) → Hive `col=value/` layout | ✅ |
 
 | **Write tuning**: compression / row-group size / bloom filters via ATTACH options, the `delta_write_options` setting, or per-table `WITH (…)` | ✅ |
@@ -5113,10 +5115,28 @@ SELECT _change_type, id, val, _commit_version, _commit_timestamp
 -- semantics). A bound past either end of the history yields an EMPTY feed, never an error.
 SELECT _change_type, id, val
   FROM cdf.delta.changes('main.t', starting_timestamp := TIMESTAMP '2026-08-14 00:00:00');
+
+-- Changes WITHOUT a change data feed: the rows that differ between the table before starting_version and at
+-- ending_version (absent: latest); same bounds as delta.changes
+CREATE TABLE lake.main.d (id INTEGER, val VARCHAR);
+INSERT INTO lake.main.d VALUES (1, 'a'), (2, 'b'), (3, 'c');     -- version 1
+UPDATE lake.main.d SET val = 'B' WHERE id = 2;                   -- version 2
+DELETE FROM lake.main.d WHERE id = 3;                            -- version 3
+SELECT _change_type, id, val FROM lake.delta.diff('main.d', starting_version := 2) ORDER BY id, _change_type;
+-- delete 2 b, insert 2 B, delete 3 c
 ```
 
+**`delta.diff` versus `delta.changes`.** `delta.diff` needs no change data feed: it reads only the files that
+changed between the two versions (added, removed, or with another deletion vector), each at its own version, and
+returns the bag difference, so a row that an OPTIMIZE or a copy-on-write DML rewrote unchanged does not appear.
+It is not a replay: there is no `_commit_version`, an UPDATE is a delete of the old row and an insert of the new
+one, and a row deleted and inserted again inside the range is not there. It refuses a range across which the
+columns (names or types) changed. Use it for tables written by an engine that keeps no change data feed (a Fabric
+Warehouse's published tables, a Spark table without the feature); where the table has a feed, `delta.changes` reads
+less.
+
 > The `delta.*` functions are catalog-bound: they live in a synthetic `delta` schema every Delta attach
-> advertises (`snapshots`, `changes`, `tblproperties`, `set_tblproperties`, `checkpoint`,
+> advertises (`snapshots`, `changes`, `diff`, `tblproperties`, `set_tblproperties`, `checkpoint`,
 > `get_transaction_version`, `set_transaction_version`), always addressed through the catalog —
 > `lake.delta.snapshots('main.t')`. Before 2026-08-14 they were global functions taking the catalog name as
 > their first argument (`fabricator_delta_snapshots('lake', 'main.t')`); those spellings are **gone**, no
