@@ -1023,6 +1023,13 @@ same way). Fixed before the release: the host records each context's instance wh
 and only looks the pointer up (known-limitations 1.43). Not attributed: one run of the CDC race crashed in its first
 11 s once on the first form; 16 repeats did not.
 
-Not built: the Warehouse's own time travel as a source (07 §9 design 1: two full scans per run in warehouse CU), and a
-diff by row position for a file whose deletion vector grew (today both versions of such a file are read and
-compared, which costs a read of the file twice).
+**A file whose deletion vector only grew is read by position** (fabricator `d6f0816`; the user's question was
+whether the warehouse needs two scans to find deletes: over the SQL endpoint it does, a delete leaves no trace in
+the current state and T-SQL shows no change trail; over OneLake the Delta log names the rows). The warehouse deletes
+and updates by deletion vector (07 §5), so the rows a DELETE or UPDATE removed are exactly the positions the new
+vector adds: `delta.diff` now reads only those, once, at the earlier version, instead of the whole file at both
+versions. MEASURED: a 2,000,000-row file, 10 rows deleted / 10 updated: 2.0 s / 1.7 s → 0.09 s / 0.10 s locally,
+about 2 s → 0.3 s on S3, same rows; live on the warehouse the four-version step read 1 file by position (4 rows),
+the run results unchanged (R, C, N, C, each equal to the warehouse).
+
+Not built: the Warehouse's own time travel as a source (07 §9 design 1: two full scans per run in warehouse CU).
