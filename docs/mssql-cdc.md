@@ -4014,6 +4014,68 @@ stays held.
 delivers none of those rows, then the update that came after), fails on 0.2.21 at that check; §29b now pins an LSN at
 or above the watermark instead of equality with it.
 
+## 31. One position for several tables — the transaction pin, the log end, and waiting for the capture (2026-12-19)
+
+A reader that joins several change streams (IVM over two CDC tables, any "orders and payments as of one
+instant") needs every stream to end at ONE position. Before this, three things were the caller's problem, and
+the IVM table function carried its own T-SQL for two of them (`sys.dm_db_log_stats`,
+`sys.dm_cdc_log_scan_sessions`). They are catalog functions now.
+
+### 31.1 The watermark is pinned per DuckDB transaction
+
+`cdc.max_position()` and the default end of `cdc.changes` (no `ending_position`, no `ending_timestamp`) read
+`sys.fn_cdc_get_max_lsn()`, which moves whenever the capture job scans. So two reads of one statement, or of one
+`BEGIN … COMMIT`, could end at different positions. Now the first read of a DuckDB transaction fixes the value
+(`SqlServerCatalog.CdcPinnedWatermark`, keyed by the transaction id, released in `EndTransaction`), and every
+later read of that transaction answers with it. In autocommit that is one statement. An explicit
+`ending_position` / `ending_timestamp` is not affected; `cdc.health()` keeps reporting the live value.
+
+- The pins live in their own dictionary, not in `_txns`: a read-only transaction has no state there and must not
+  get some (presence in `_txns` is read by the routing).
+- ⚠ Consequence: in one long transaction, a read after `cdc.capture_now()` does not see what that scan captured.
+- Gate: §36 of `verify_mssql_cdc` — a second connection commits a change and waits until it is captured while the
+  first is inside `BEGIN`; there `max_position()` still equals its first value and the read does not contain the
+  row; after `COMMIT` both move. Every pin logged as taken is logged as released.
+
+### 31.2 `cdc.log_end_position()`
+
+The end of the transaction log as a 10-byte position (`sys.dm_db_log_stats.log_end_lsn`, `VLF:block:slot`):
+every transaction committed so far is at or below it. The watermark lags it by up to a polling interval and, on
+an idle database, never reaches it (it is the commit position of the last CAPTURED transaction; MEASURED,
+docs/ivm/09 §11.14 on the `ivm` branch). `NULL` where it cannot be read (VIEW DATABASE STATE, SQL Server before 2016 SP2). The
+snapshot handoff of §30 uses the same value, read under the table lock.
+
+### 31.3 `cdc.wait_for_capture(position [, timeout_seconds := 120])` and `wait_seconds :=`
+
+Waits until the capture has processed every transaction committed at or below `position`, and reports
+`(position, passed, waited_ms, detail)`. A timeout is `passed = false` with the reason, never an error, so a caller
+can fall back. The signs, as measured for the IVM alignment (docs/ivm/09 §11.14 on the `ivm` branch):
+
+| sign | detail |
+|---|---|
+| the watermark is at or above the position | `the watermark reached it` |
+| a finished scan session's `end_lsn` is at or above it | `a scan read the log up to it` |
+| a scan on request (`sp_cdc_scan`, possible only where the capture job does not hold the log scan) ran and found nothing left | `a scan on request found nothing left` |
+| an empty scan BEGAN after the position was in the log: two more empty scans than the newest session had then, or a newer session with two | `an empty scan began after it` |
+| this ATTACH saw the capture pass it before | `the capture had passed it already` |
+
+- The scan-session and scan-on-request signs count only once the position is at or below the log end: a position
+  beyond it has not been written yet, and a scan of what is there says nothing about it. The far-future position
+  of §36 shows it: without that check a running capture job's empty scans made it `passed` within 12 s.
+- Everything runs on POOLED connections, never on a transaction's pinned one: a failed `sp_cdc_scan` (22903 while
+  the job runs) must not touch the caller's transaction.
+- Once passed, the catalog remembers the position (it only grows). `cdc.changes(..., ending_position := p)` then
+  reads up to `p` even where `p` is above the watermark, ending the T-SQL window at the watermark (nothing above
+  it was captured, nothing up to `p` is missing). Without that memory an end above the watermark is refused as
+  before. The log end is checked too, so a remembered position is not used for a database restored to an earlier
+  point while its log is still shorter (a restore under an attached catalog is otherwise not detected: re-ATTACH).
+- `cdc.changes(..., ending_position := p, wait_seconds := n)` is the same wait inside the read; there a timeout
+  is an error. It needs `ending_position` (refused at bind otherwise).
+
+Gate: `verify_mssql_cdc` §36 (753 → 798 assertions; the suite runs with the capture job RUNNING, so the waits pass on
+its scans). Mutants, each caught by its own check: no pin, no memory, no log-end check for the scan signs,
+`wait_seconds` ignored, pin never released.
+
 ## Appendix — records moved verbatim from CLAUDE.md (2026-09-18)
 
 CLAUDE.md carried these as-built records inline until it grew to 10,776 lines — a file loaded into every

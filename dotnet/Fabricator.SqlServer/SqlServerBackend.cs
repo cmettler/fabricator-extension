@@ -1367,6 +1367,9 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
 
     private void EndTransaction(long txnId, bool commit)
     {
+        // The transaction's CDC watermark ends with it (it lives outside _txns: a read-only transaction has no state
+        // there, and must not get some just for the pin).
+        CdcReleasePin(txnId);
         // Remove BEFORE Complete — the manager's ordering contract (nothing can resolve a transaction that
         // is mid-completion, the read-state-after-remove class of bug made structural).
         var txn = _txns.Remove(txnId);

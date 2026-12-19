@@ -82,7 +82,33 @@ internal static class SqlServerCdcFunctions
         tables.Add(new CdcDdlHistoryFunction(catalog));
         tables.Add(new CdcLsnTimeMappingFunction(catalog));
         tables.Add(new CdcChangesFunction(catalog));
+        scalars.Add(new CdcLogEndPositionFunction(catalog));
+        tables.Add(new CdcWaitForCaptureFunction(catalog));
         SqlServerCdcSetup.Register(tables, catalog);
+    }
+
+    /// <summary>
+    /// A duration argument in seconds (DOUBLE), or null when absent. Refuses a negative or non-finite value naming
+    /// the function and the parameter.
+    /// </summary>
+    internal static double? Seconds(RecordBatch? args, int col, string function, string parameter)
+    {
+        if (args is null || col >= args.ColumnCount || args.Length == 0)
+        {
+            return null;
+        }
+        var v = ArrowValueReader.ReadScalar(args.Column(col), 0);
+        if (v is null)
+        {
+            return null;
+        }
+        double seconds = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+        if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds < 0 || seconds > 86400)
+        {
+            throw new ArgumentException(
+                $"{function}: {parameter} := {v} is not a duration - give a number of seconds from 0 to 86400.");
+        }
+        return seconds;
     }
 
     // ---- shared SQL fragments -------------------------------------------------------------------------

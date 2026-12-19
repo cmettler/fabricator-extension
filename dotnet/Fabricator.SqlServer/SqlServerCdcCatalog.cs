@@ -35,8 +35,20 @@ public sealed partial class SqlServerCatalog
     /// <c>CASE</c> branch's function call goes unevaluated, and evaluating <c>fn_cdc_get_max_lsn()</c> with CDC
     /// disabled raises <c>208 Invalid object name 'cdc.lsn_time_mapping'</c> (MEASURED). Both branches project
     /// the same single <c>varchar(30)</c> column, so the result shape does not depend on which one ran.
+    /// <para>Pinned per DuckDB transaction (<see cref="CdcPinnedWatermark"/>): the first read of a transaction fixes
+    /// the value, and every later one of the same transaction answers it without a round trip.</para>
     /// </remarks>
     internal byte[]? CdcMaxLsn()
+    {
+        if (TryGetCdcPin(out var pinned))
+        {
+            return pinned;
+        }
+        return CdcPinnedWatermark(CdcMaxLsnLive());
+    }
+
+    /// <summary>The live <c>sys.fn_cdc_get_max_lsn()</c>, not pinned.</summary>
+    private byte[]? CdcMaxLsnLive()
     {
         const string sql =
             "SET NOCOUNT ON; " +
@@ -2535,34 +2547,62 @@ public sealed partial class SqlServerCatalog
         }
         else if (plan.EndingPosition is { } ending)
         {
-            if (maxLsn is null)
-            {
-                throw new InvalidOperationException(
-                    "cdc.changes: ending_position was supplied but nothing has been captured yet - "
-                    + "sys.fn_cdc_get_max_lsn() is NULL, which means the capture job has not scanned this "
-                    + "database since capture was enabled. cdc.health() reports the polling interval; "
-                    + "cdc.capture_now() forces a scan.");
-            }
             toLsn = CdcChangesPlan.LsnOf(ending);
-            if (CdcChangesPlan.CompareLsn(toLsn, maxLsn) > 0)
+            // ⚠ An end ABOVE the watermark is read only when this catalog has SEEN the capture pass it
+            // (cdc.wait_for_capture, or wait_seconds on this call): the watermark is the last CAPTURED commit, so on
+            // an idle database it stays below a log-end position for good although nothing is missing. The read then
+            // ends at the watermark - nothing above it was captured, and nothing up to the end was left out. The log
+            // end is checked too, so a remembered position cannot outlive a database restored to an earlier point
+            // unnoticed while its log is still shorter.
+            bool aboveWatermark = maxLsn is null || CdcChangesPlan.CompareLsn(toLsn, maxLsn) > 0;
+            if (aboveWatermark
+                && (!CdcKnownCaptured(toLsn)
+                    || (CdcLogEnd() is { } logEnd && CdcChangesPlan.CompareLsn(toLsn, logEnd) > 0)))
             {
+                if (maxLsn is null)
+                {
+                    throw new InvalidOperationException(
+                        "cdc.changes: ending_position was supplied but nothing has been captured yet - "
+                        + "sys.fn_cdc_get_max_lsn() is NULL, which means the capture job has not scanned this "
+                        + "database since capture was enabled. cdc.health() reports the polling interval; "
+                        + "cdc.capture_now() forces a scan, and wait_seconds := <n> waits for the capture.");
+                }
                 throw new InvalidOperationException(
                     $"cdc.changes: ending_position {CdcChangesPlan.Hex(toLsn)} is above the capture "
                     + $"watermark {CdcChangesPlan.Hex(maxLsn)} - those changes have not been captured yet. "
                     + "Take the window end from cdc.max_position() rather than from a clock or a guess, and "
-                    + "take it BEFORE the read (docs: the two-step cursor idiom).");
+                    + "take it BEFORE the read (docs: the two-step cursor idiom); or wait until the capture has "
+                    + "passed it: wait_seconds := <n> on this call, or cdc.wait_for_capture(<position>) first.");
             }
-        }
-        else if (maxLsn is null)
-        {
-            // The ordinary state of a freshly enabled instance. Zero rows, no error, no round trip.
-            Log.LogDebug("cdc changes {Source} ({Instance}): no capture watermark yet - empty window",
-                         plan.SourceName, plan.CaptureInstance);
-            return CdcWindow.Empty;
+            if (aboveWatermark)
+            {
+                if (maxLsn is null)
+                {
+                    Log.LogDebug("cdc changes {Source} ({Instance}): the capture passed {End} and has captured "
+                                 + "nothing - empty window", plan.SourceName, plan.CaptureInstance,
+                                 CdcChangesPlan.Hex(toLsn));
+                    return CdcWindow.Empty;
+                }
+                Log.LogDebug("cdc changes {Source} ({Instance}): the capture passed {End}; read up to the "
+                             + "watermark {Watermark}", plan.SourceName, plan.CaptureInstance,
+                             CdcChangesPlan.Hex(toLsn), CdcChangesPlan.Hex(maxLsn));
+                toLsn = maxLsn;
+            }
         }
         else
         {
-            toLsn = maxLsn;
+            // ⚠ The window end of a read without one is the TRANSACTION's watermark: the first read of a DuckDB
+            // transaction fixes it, so two change reads of one statement or one BEGIN ... COMMIT end at the same
+            // position (docs/mssql-cdc.md §31).
+            byte[]? pinned = CdcPinnedWatermark(maxLsn);
+            if (pinned is null)
+            {
+                // The ordinary state of a freshly enabled instance. Zero rows, no error, no round trip.
+                Log.LogDebug("cdc changes {Source} ({Instance}): no capture watermark yet - empty window",
+                             plan.SourceName, plan.CaptureInstance);
+                return CdcWindow.Empty;
+            }
+            toLsn = pinned;
         }
 
         // ⚠ The HANDOFF outranks the caller's cursor, and they cannot both be present: an

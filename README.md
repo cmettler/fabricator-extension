@@ -1393,7 +1393,9 @@ with no message queue anywhere in it. They live in the catalog's `cdc` schema, s
 | function | returns |
 |---|---|
 | `db.cdc.tables()` | one row per capture **instance** — `source_schema`, `source_table`, `capture_instance`, `start_lsn`, `end_lsn`, `supports_net_changes`, `has_drop_pending`, `role_name`, `index_name`, `filegroup_name`, `create_date`, `index_column_list`, `captured_column_list`, `fabricator_source` (non-NULL ⇒ this extension created the instance) |
-| `db.cdc.max_position()` | the current log position (`sys.fn_cdc_get_max_lsn`) as a `BLOB`, or `NULL` |
+| `db.cdc.max_position()` | the capture **watermark** (`sys.fn_cdc_get_max_lsn`): the commit position of the last captured transaction, as a `BLOB`, or `NULL`. Fixed for the rest of a DuckDB transaction at its first read (see *Several tables at one position* below) |
+| `db.cdc.log_end_position()` | the **end of the transaction log** as a 10-byte `BLOB`: every transaction committed so far is at or below it. Ahead of the watermark by the capture's lag. `NULL` where it cannot be read (needs `VIEW DATABASE STATE`) |
+| `db.cdc.wait_for_capture(<position> [, timeout_seconds := 120])` | waits until the capture has processed every transaction committed at or below `<position>`; one row `position`, `passed`, `waited_ms`, `detail`. A timeout is `passed = false` with the reason in `detail`, not an error |
 | `db.cdc.inc_position(<10-byte LSN>)` / `db.cdc.dec_position(<10-byte LSN>)` | the next / previous representable LSN (`sys.fn_cdc_increment_lsn` / `_decrement_lsn`). `NULL` in, `NULL` out. ⚠ Both **refuse at the ends of the range** where SQL Server's own functions wrap silently to the opposite end, and refuse a 21-byte `_position` — stepping a row's LSN would skip the other rows at that LSN, and `starting_position` is already exclusive at full granularity |
 | `db.cdc.ddl_history([source :=] [, starting_position :=] [, ending_position :=])` | the recorded DDL against captured tables, resolved to `source_schema` / `source_table` / `capture_instance` and bounded by LSN. `required_column_update` is true for exactly an `ALTER COLUMN <type>`. ⚠ One row per (DDL × capture instance) — a table with two instances records each DDL twice — and read `WITH (NOLOCK)` |
 | `db.cdc.lsn_time_mapping([starting_position :=] [, ending_position :=])` | the LSN ↔ time bridge, one row per captured transaction, database-wide. ⚠ `tran_end_time` is a `datetime` (~3.33 ms); `start_lsn` is the ordering key. Read `WITH (NOLOCK)` |
@@ -1403,7 +1405,7 @@ with no message queue anywhere in it. They live in the catalog's `cdc` schema, s
 | `db.cdc.disable('<schema>.<table>' [, capture_instance :=])` | `sys.sp_cdc_disable_table`; with no instance named, all of that table's |
 | `db.cdc.retire_previous_instance('<schema>.<table>')` | disables the **older** of a table's two capture instances, making room for the next `on_schema_change := 'resync'`. ⚠ **Destructive** — the retired instance's change history is gone. A table with fewer than two instances is a reported no-op, not an error; an instance this extension did not create is refused |
 | `db.cdc.capture_now()` | `sys.sp_cdc_scan` — force the capture log scan now (see the ⚠ below) |
-| `db.cdc.changes('<schema>.<table>' \| '<capture instance>' [, starting_position :=] [, ending_position :=] [, starting_timestamp :=] [, ending_timestamp :=] [, capture_instance :=] [, images :=] [, commit_timestamp :=] [, enable :=] [, on_schema_change :=] [, include :=])` | the change stream, and optionally an initial snapshot before it — see below |
+| `db.cdc.changes('<schema>.<table>' \| '<capture instance>' [, starting_position :=] [, ending_position :=] [, starting_timestamp :=] [, ending_timestamp :=] [, capture_instance :=] [, images :=] [, commit_timestamp :=] [, enable :=] [, on_schema_change :=] [, include :=] [, wait_seconds :=])` | the change stream, and optionally an initial snapshot before it — see below |
 | `db.cdc.health()` | 12 `(property, value)` rows, in this order: `supports_cdc`, `database`, `cdc_enabled`, `captured_instances`, `capture_job`, `capture_polling_interval_seconds`, `cleanup_job`, `cleanup_retention_minutes`, `max_lsn`, `max_lsn_time`, `max_lsn_age_seconds`, `agent_status` |
 
 The four setup functions each return one report row — `target`, `changed`, `detail`. **`changed` is separate
@@ -1488,7 +1490,8 @@ FROM db.cdc.changes('dbo.orders'                    -- a <schema>.<table> or a c
       [, commit_timestamp  := false]                -- opt-in, see below
       [, enable            := false]                -- capture the table on first read
       [, on_schema_change  := 'error']              -- 'error' (default) | 'ignore' | 'resync' | 'null' | 'fill'
-      [, include           := 'changes'])           -- 'changes' (default) | 'snapshot' | 'snapshot+changes'
+      [, include           := 'changes']            -- 'changes' (default) | 'snapshot' | 'snapshot+changes'
+      [, wait_seconds      := <DOUBLE>])            -- with ending_position: wait until the capture has passed it
 ```
 
 | column | type | |
@@ -1528,6 +1531,33 @@ UPDATE my_cursors SET cur = getvariable('cdc_end') WHERE tbl = 'dbo.orders';
 > contain subqueries`) **and** as an `EXECUTE` argument (`Only scalar parameters, named parameters or NULL
 > supported for EXECUTE`). A scalar *function call* is fine in an `EXECUTE`, so
 > `EXECUTE q(db.cdc.max_position())` works too.
+
+**Several tables at one position.** Two change reads that should describe one instant must end at the same
+position. Three things make that hold:
+
+- **The watermark is pinned per DuckDB transaction.** The first `max_position()` or `cdc.changes` without
+  `ending_position` in a transaction fixes the watermark, and every later one of the same transaction (and of the
+  same statement, in autocommit) answers with it, while the capture job moves on. ⚠ So inside one long
+  `BEGIN … COMMIT`, a read after `cdc.capture_now()` does not see what that scan captured; `cdc.health()`
+  reports the live watermark.
+- **`log_end_position()` is "everything committed up to now"**; the watermark lags it by up to a polling
+  interval, and on an idle database it never reaches it (it is the last *captured* commit).
+- **`wait_for_capture(p)` / `wait_seconds :=`** wait until the capture has passed `p`. After that,
+  `cdc.changes(..., ending_position := p)` reads up to `p` even where `p` is above the watermark, on this
+  ATTACH: it remembers what it saw the capture pass. Without that, an end above the watermark is refused as
+  before.
+
+```sql
+-- bring two tables, read at different moments, to one position
+SET VARIABLE p = (SELECT db.cdc.log_end_position());
+SELECT passed, detail FROM db.cdc.wait_for_capture(getvariable('p'), timeout_seconds := 60);
+SELECT * FROM db.cdc.changes('dbo.orders',   starting_position := getvariable('orders_cur'),   ending_position := getvariable('p'));
+SELECT * FROM db.cdc.changes('dbo.payments', starting_position := getvariable('payments_cur'), ending_position := getvariable('p'));
+
+-- or in one call: wait up to 60 s, then read (a timeout is an error here)
+SELECT * FROM db.cdc.changes('dbo.orders', starting_position := getvariable('orders_cur'),
+                             ending_position := getvariable('p'), wait_seconds := 60);
+```
 
 **Notes:**
 

@@ -87,7 +87,7 @@ statement ok
 SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'IF OBJECT_ID(''dbo.cdc_snap'') IS NOT NULL DROP TABLE dbo.cdc_snap; IF OBJECT_ID(''dbo.cdc_seed'') IS NOT NULL DROP TABLE dbo.cdc_seed; IF OBJECT_ID(''dbo.cdc_void'') IS NOT NULL DROP TABLE dbo.cdc_void; IF OBJECT_ID(''dbo.cdc_img'') IS NOT NULL DROP TABLE dbo.cdc_img; IF OBJECT_ID(''dbo.cdc_when'') IS NOT NULL DROP TABLE dbo.cdc_when; IF OBJECT_ID(''dbo.cdc_rs'') IS NOT NULL DROP TABLE dbo.cdc_rs; IF OBJECT_ID(''dbo.cdc_rsx'') IS NOT NULL DROP TABLE dbo.cdc_rsx; IF OBJECT_ID(''dbo.cdc_lg'') IS NOT NULL DROP TABLE dbo.cdc_lg; IF OBJECT_ID(''dbo.cdc_fn'') IS NOT NULL DROP TABLE dbo.cdc_fn; IF OBJECT_ID(''dbo.cdc_nk'') IS NOT NULL DROP TABLE dbo.cdc_nk;');
 
 statement ok
-SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; IF OBJECT_ID(''dbo.cdc_own'') IS NOT NULL DROP TABLE dbo.cdc_own; IF OBJECT_ID(''dbo.cdc_auto'') IS NOT NULL DROP TABLE dbo.cdc_auto; IF OBJECT_ID(''dbo.cdc_ddl'') IS NOT NULL DROP TABLE dbo.cdc_ddl; IF OBJECT_ID(''dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg'') IS NOT NULL DROP TABLE dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg;');
+SELECT fabricator_exec('${MSSQL_TESTDB_DSN}', 'IF OBJECT_ID(''dbo.cdc_wt'') IS NOT NULL DROP TABLE dbo.cdc_wt; IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; IF OBJECT_ID(''dbo.cdc_own'') IS NOT NULL DROP TABLE dbo.cdc_own; IF OBJECT_ID(''dbo.cdc_auto'') IS NOT NULL DROP TABLE dbo.cdc_auto; IF OBJECT_ID(''dbo.cdc_ddl'') IS NOT NULL DROP TABLE dbo.cdc_ddl; IF OBJECT_ID(''dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg'') IS NOT NULL DROP TABLE dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg;');
 
 statement ok
 ATTACH '${MSSQL_TESTDB_DSN}' AS c0 (TYPE fabricator);
@@ -818,7 +818,7 @@ cdc_zz_noidx	false	NULL
 # hash of schema.table> — 20 characters, whatever the table is called.
 
 statement ok
-SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; CREATE TABLE dbo.cdc_gen(id INT NOT NULL PRIMARY KEY, v NVARCHAR(20) NULL);');
+SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_wt'') IS NOT NULL DROP TABLE dbo.cdc_wt; IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; CREATE TABLE dbo.cdc_gen(id INT NOT NULL PRIMARY KEY, v NVARCHAR(20) NULL);');
 
 query TT
 SELECT changed, target LIKE 'dbo.cdc_gen (fab_%)' FROM c1.cdc.enable('dbo.cdc_gen');
@@ -2718,6 +2718,168 @@ SELECT (SELECT count(*) FROM (DESCRIBE SELECT * FROM c1.cdc.changes('dbo.cdc_whe
 ----
 true
 
+# ═══ §36  One watermark per transaction, the log end, and waiting for the capture (2026-12-19) ═════════════
+# docs/mssql-cdc.md §31. A reader of several change streams needs all of them to end at ONE position: the
+# watermark is pinned per DuckDB transaction; cdc.log_end_position() is "everything committed up to now"; and
+# cdc.wait_for_capture / wait_seconds wait until the capture has processed every transaction up to a position,
+# after which cdc.changes reads up to it even where it lies above the watermark (an idle database never moves the
+# watermark up to a log-end position).
+
+statement ok
+SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_wt'') IS NOT NULL DROP TABLE dbo.cdc_wt; CREATE TABLE dbo.cdc_wt(id INT NOT NULL PRIMARY KEY, v INT NULL);');
+
+statement ok
+SELECT target, changed FROM c1.cdc.enable('dbo.cdc_wt', capture_instance := 'wt_v1');
+
+statement ok
+SELECT fabricator_exec('c1', 'DECLARE @i int = 0; WHILE @i < 60 AND sys.fn_cdc_get_min_lsn(''wt_v1'') IS NULL BEGIN WAITFOR DELAY ''00:00:01''; SET @i = @i + 1; END');
+
+# the log end: a 10-byte position, never below the watermark
+query II
+SELECT octet_length(c1.cdc.log_end_position()), c1.cdc.log_end_position() >= coalesce(c1.cdc.max_position(), ''::BLOB);
+----
+10	true
+
+query II
+SELECT function_name, function_type FROM duckdb_functions() WHERE database_name = 'c1' AND schema_name = 'cdc' AND function_name IN ('log_end_position', 'wait_for_capture') ORDER BY function_name;
+----
+log_end_position	scalar
+wait_for_capture	table
+
+# ── the pin: a transaction's reads end where its first read did, whatever the capture does meanwhile ──
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET logging_level = 'DEBUG';
+
+statement ok
+BEGIN;
+
+statement ok
+SET VARIABLE wt_p1 = (SELECT c1.cdc.max_position());
+
+# another connection commits a change and waits until it is captured
+statement ok con2
+SELECT fabricator_exec('c1', 'INSERT INTO dbo.cdc_wt VALUES (1, 1);');
+
+# (it fails rather than time out quietly: the assertions below are only worth something once the watermark moved)
+statement ok con2
+SELECT fabricator_exec('c1', 'DECLARE @i int = 0; WHILE @i < 60 AND NOT EXISTS (SELECT 1 FROM cdc.wt_v1_CT WHERE id = 1 AND __$start_lsn <= sys.fn_cdc_get_max_lsn()) BEGIN WAITFOR DELAY ''00:00:01''; SET @i = @i + 1; END; IF NOT EXISTS (SELECT 1 FROM cdc.wt_v1_CT WHERE id = 1 AND __$start_lsn <= sys.fn_cdc_get_max_lsn()) THROW 50000, ''not captured within 60 s'', 1;');
+
+# inside the transaction, max_position() and a read without ending_position still end at the pin
+query I
+SELECT c1.cdc.max_position() IS NOT DISTINCT FROM getvariable('wt_p1');
+----
+true
+
+query I
+SELECT count(*) FROM c1.cdc.changes('dbo.cdc_wt') WHERE id = 1;
+----
+0
+
+statement ok
+COMMIT;
+
+# the next transaction pins anew
+query I
+SELECT c1.cdc.max_position() > coalesce(getvariable('wt_p1'), ''::BLOB);
+----
+true
+
+query I
+SELECT count(*) FROM c1.cdc.changes('dbo.cdc_wt') WHERE id = 1;
+----
+1
+
+# every pin was released when its transaction ended
+query II
+SELECT count(*) FILTER (WHERE message LIKE 'cdc: watermark % pinned for transaction %') > 0,
+       count(*) FILTER (WHERE message LIKE 'cdc: watermark % pinned for transaction %')
+       = count(*) FILTER (WHERE message LIKE 'cdc: watermark pin of transaction % released')
+FROM duckdb_logs;
+----
+true	true
+
+statement ok
+SET enable_logging = false;
+
+# ── waiting for the capture ──
+statement ok con2
+SELECT fabricator_exec('c1', 'INSERT INTO dbo.cdc_wt VALUES (2, 2);');
+
+statement ok
+SET VARIABLE wt_end = (SELECT c1.cdc.log_end_position());
+
+query IIII
+SELECT octet_length(position), passed, waited_ms >= 0, detail <> '' FROM c1.cdc.wait_for_capture(getvariable('wt_end'), timeout_seconds := 60);
+----
+10	true	true	true
+
+# the log end lies above the watermark (nothing captured after the insert moves it up there) ...
+query I
+SELECT getvariable('wt_end') > c1.cdc.max_position();
+----
+true
+
+# ... and is read up to anyway, because this catalog saw the capture pass it
+query II
+SELECT count(*) FILTER (WHERE id = 2), count(*) FROM c1.cdc.changes('dbo.cdc_wt', ending_position := getvariable('wt_end'));
+----
+1	2
+
+query II
+SELECT passed, detail FROM c1.cdc.wait_for_capture(getvariable('wt_end'));
+----
+true	the capture had passed it already
+
+# a catalog that has not seen it still refuses the end above the watermark ...
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS c3w (TYPE fabricator);
+
+statement error
+SELECT count(*) FROM c3w.cdc.changes('dbo.cdc_wt', ending_position := getvariable('wt_end'));
+----
+above the capture watermark
+
+# ... until it waits for it itself
+query I
+SELECT count(*) FROM c3w.cdc.changes('dbo.cdc_wt', ending_position := getvariable('wt_end'), wait_seconds := 60) WHERE id = 2;
+----
+1
+
+# a position beyond the log end has not been written yet, so no scan can have passed it (12 s: two empty scans of
+# a running capture job fit in, so a wait that counted them for such a position fails here)
+query II
+SELECT passed, detail LIKE '%beyond the end of the transaction log%' FROM c1.cdc.wait_for_capture('\xFF\xFF\xFF\xF0\x00\x00\x00\x00\x00\x01'::BLOB, timeout_seconds := 12);
+----
+false	true
+
+statement error
+SELECT count(*) FROM c1.cdc.changes('dbo.cdc_wt', ending_position := '\xFF\xFF\xFF\xF0\x00\x00\x00\x00\x00\x01'::BLOB, wait_seconds := 1);
+----
+beyond the end of the transaction log
+
+# refusals at bind
+statement error
+SELECT * FROM c1.cdc.changes('dbo.cdc_wt', wait_seconds := 5);
+----
+wait_seconds needs ending_position
+
+statement error
+SELECT * FROM c1.cdc.wait_for_capture(getvariable('wt_end'), timeout_seconds := -1);
+----
+is not a duration
+
+statement ok
+DETACH c3w;
+
+statement ok
+SELECT target, changed FROM c1.cdc.disable('dbo.cdc_wt');
+
+statement ok
+SELECT fabricator_exec('c1', 'DROP TABLE dbo.cdc_wt;');
+
 # ═══ §9  Teardown — leave NO CDC-enabled table behind ══════════════════════════════════════════════════
 # Load-bearing: the capture job keeps scanning a CDC-enabled database between runs, and the next run's §3
 # would then find max_position() non-NULL and fail for a reason unrelated to the code.
@@ -2739,7 +2901,7 @@ statement ok
 SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_span'') IS NOT NULL DROP TABLE dbo.cdc_span; IF OBJECT_ID(''dbo.cdc_conf'') IS NOT NULL DROP TABLE dbo.cdc_conf; IF OBJECT_ID(''dbo.cdc_snap'') IS NOT NULL DROP TABLE dbo.cdc_snap; IF OBJECT_ID(''dbo.cdc_seed'') IS NOT NULL DROP TABLE dbo.cdc_seed; IF OBJECT_ID(''dbo.cdc_void'') IS NOT NULL DROP TABLE dbo.cdc_void; IF OBJECT_ID(''dbo.cdc_img'') IS NOT NULL DROP TABLE dbo.cdc_img; IF OBJECT_ID(''dbo.cdc_when'') IS NOT NULL DROP TABLE dbo.cdc_when; IF OBJECT_ID(''dbo.cdc_rs'') IS NOT NULL DROP TABLE dbo.cdc_rs; IF OBJECT_ID(''dbo.cdc_rsx'') IS NOT NULL DROP TABLE dbo.cdc_rsx; IF OBJECT_ID(''dbo.cdc_lg'') IS NOT NULL DROP TABLE dbo.cdc_lg; IF OBJECT_ID(''dbo.cdc_fn'') IS NOT NULL DROP TABLE dbo.cdc_fn; IF OBJECT_ID(''dbo.cdc_nk'') IS NOT NULL DROP TABLE dbo.cdc_nk;');
 
 statement ok
-SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; IF OBJECT_ID(''dbo.cdc_own'') IS NOT NULL DROP TABLE dbo.cdc_own; IF OBJECT_ID(''dbo.cdc_auto'') IS NOT NULL DROP TABLE dbo.cdc_auto; IF OBJECT_ID(''dbo.cdc_ddl'') IS NOT NULL DROP TABLE dbo.cdc_ddl; IF OBJECT_ID(''dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg'') IS NOT NULL DROP TABLE dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg;');
+SELECT fabricator_exec('c1', 'IF OBJECT_ID(''dbo.cdc_wt'') IS NOT NULL DROP TABLE dbo.cdc_wt; IF OBJECT_ID(''dbo.cdc_gen'') IS NOT NULL DROP TABLE dbo.cdc_gen; IF OBJECT_ID(''dbo.cdc_own'') IS NOT NULL DROP TABLE dbo.cdc_own; IF OBJECT_ID(''dbo.cdc_auto'') IS NOT NULL DROP TABLE dbo.cdc_auto; IF OBJECT_ID(''dbo.cdc_ddl'') IS NOT NULL DROP TABLE dbo.cdc_ddl; IF OBJECT_ID(''dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg'') IS NOT NULL DROP TABLE dbo.gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg;');
 
 # Back to §3's state, which is also the cheapest possible check that the teardown really disabled it.
 query I

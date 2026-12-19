@@ -99,6 +99,7 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         Params.Named("include", StringType.Default),
         Params.Named("starting_timestamp", new TimestampType(TimeUnit.Microsecond, (string?)null)),
         Params.Named("ending_timestamp", new TimestampType(TimeUnit.Microsecond, (string?)null)),
+        Params.Named("wait_seconds", DoubleType.Default),
     }, metadata: null);
 
     public ITableFunctionBinding Bind(RecordBatch args)
@@ -115,6 +116,7 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         string include = CdcEnableFunction.Str(args, 8) ?? CdcChangesPlan.IncludeChanges;
         DateTime? startingTimestamp = Ts(args, 9);
         DateTime? endingTimestamp = Ts(args, 10);
+        double? waitSeconds = SqlServerCdcFunctions.Seconds(args, 11, "cdc.changes", "wait_seconds");
 
         if (string.IsNullOrWhiteSpace(source))
         {
@@ -129,13 +131,24 @@ internal sealed class CdcChangesFunction : ICatalogTableFunction
         ValidateOneBoundPerSide(startingPosition, endingPosition, startingTimestamp, endingTimestamp);
         ValidateBoundsAgainstInclude(include, startingPosition, endingPosition, startingTimestamp,
                                      endingTimestamp);
+        if (waitSeconds is not null && endingPosition is null)
+        {
+            // ⚠ It waits for the capture to pass a POSITION, so it needs one. Without ending_position the read ends
+            // at the watermark, which the capture has passed by definition; an ending_timestamp maps to a position
+            // the capture has already recorded.
+            throw new ArgumentException(
+                "cdc.changes: wait_seconds needs ending_position - it waits until the capture has passed that "
+                + "position (e.g. one read with cdc.log_end_position()). A read without ending_position ends at "
+                + "the capture watermark and has nothing to wait for.");
+        }
         return new CdcChangesBinding(
             _catalog,
             _catalog.CdcBindChanges(source!, instance, commitTimestamp, enable, onSchemaChange, include,
                                     images,
                                     CdcChangesPlan.ValidatePosition(startingPosition, "starting_position"),
                                     CdcChangesPlan.ValidatePosition(endingPosition, "ending_position"),
-                                    startingTimestamp, endingTimestamp));
+                                    startingTimestamp, endingTimestamp),
+            waitSeconds is { } w ? TimeSpan.FromSeconds(w) : null);
     }
 
     /// <summary>
@@ -858,11 +871,13 @@ internal sealed class CdcChangesBinding : ITableFunctionBinding
     private IArrowArrayStream? _stream;
     private IArrowArrayStream? _snapshot;
     private bool _enabled;
+    private readonly TimeSpan? _wait;
 
-    internal CdcChangesBinding(SqlServerCatalog catalog, CdcChangesPlan plan)
+    internal CdcChangesBinding(SqlServerCatalog catalog, CdcChangesPlan plan, TimeSpan? wait = null)
     {
         _catalog = catalog;
         _plan = plan;
+        _wait = wait;
         // ⚠ The DECLARED schema is fixed at BIND and never re-derived, even when the capture instance is
         // created at execute. It is the contract with arrow_ingest, and the arrival check below is what
         // proves the source-derived declaration matched what the TVF really returns.
@@ -945,6 +960,18 @@ internal sealed class CdcChangesBinding : ITableFunctionBinding
         CdcWindow window;
         try
         {
+            // wait_seconds: until the capture has passed ending_position, then the window check below reads up to
+            // it even where it lies above the watermark (docs/mssql-cdc.md §31).
+            if (_wait is { } wait && _plan.EndingPosition is { } ending)
+            {
+                var lsn = CdcChangesPlan.LsnOf(ending);
+                var waited = _catalog.CdcWaitForCapture(lsn, wait, ct);
+                if (!waited.Passed)
+                {
+                    throw new InvalidOperationException(
+                        $"cdc.changes: ending_position {CdcChangesPlan.Hex(lsn)}: {waited.Detail}.");
+                }
+            }
             window = _catalog.CdcResolveWindow(_plan, justCreated, handoff);
             if (!window.IsEmpty)
             {
