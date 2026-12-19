@@ -1080,3 +1080,13 @@ measures it.
 Not built: the same for temporal sources (a reset reads each temporal table at the one sealed bound of its catalog, so
 they are consistent among themselves already) or across catalogs and source kinds (a CDC table and a temporal table of
 one database are read to different kinds of position; a run never promised one instant across them).
+
+**Moved into fabricator's catalog functions (2026-12-19, user: "the CDC functionality from ivm into the catalog cdc
+functions").** `ivm_delta` wrote its own T-SQL for the log end and the scan sessions; both are catalog functions now
+(fabricator docs/mssql-cdc.md §31): the cursor of an empty snapshot is `cdc.log_end_position()`, and `Align` calls
+`cdc.wait_for_capture(P, timeout_seconds := 120)` (same signs, same details) and then reads each source behind with
+`cdc.changes(..., ending_position := P)`, which the catalog accepts above the watermark once it has seen the capture
+pass P (before, ivm clamped the end to the watermark itself). `CapturePassed`, `LastScan`, `CaptureNow` and the
+watermark clamp are gone from `IvmSqlServerSources.cs` (-122 lines). The change reads always went through
+`cdc.changes` by table name, so a table with two capture instances was read across the boundary by the catalog
+already. ⚠ The wait is a host query of its own: cancelling a run takes effect when it returns (at most 120 s).
