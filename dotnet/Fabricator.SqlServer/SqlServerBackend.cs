@@ -2337,13 +2337,14 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
     // the ALTER to run. That is a documented prerequisite of the setting, and a loud failure rather than a
     // silent one — which is also what keeps the reader from ever seeing the rows the write is producing.
     public IArrowArrayStream ExecuteQuery(string sql, IReadOnlyList<SqlParameter>? parameters, bool readYourWrites,
-                                          bool materialize, bool snapshotRead, bool pooledOnly = false)
+                                          bool materialize, bool snapshotRead, bool pooledOnly = false,
+                                          bool atSnapshot = false)
     {
         // ALL routing lives in RouteScan (SqlServerScanRoute.cs) — the rules, their measured whys, and the
         // refusals. This method is the EXECUTION of whatever route came back. Borrowed pin: the stream must
         // not dispose the transaction's connection.
         long txnId = AmbientTransaction.Current;
-        var route = RouteScan(readYourWrites, materialize, snapshotRead, txnId, pooledOnly);
+        var route = RouteScan(readYourWrites, materialize, snapshotRead, txnId, pooledOnly, atSnapshot);
         if (Log.IsEnabled(LogLevel.Debug))
         {
             Log.LogDebug("query [{Conn}{RYW} txn={Txn} params={P} route={Route}]: {Sql}",
@@ -3903,6 +3904,50 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
     // runs each through fabricator_query, which hands this provider nothing but the SQL.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _snapshotQueries = new();
 
+    // limitation 1.45. A temporal table read AS OF an instant (FOR SYSTEM_TIME AS OF) is two reads, the current table and
+    // its history, and at READ COMMITTED with locks they are not one view: a transaction that moves a row from the table
+    // into the history between them makes the row count twice or not at all. MEASURED 2026-12-19 on the rig (50,000 rows,
+    // three writers updating 20 random rows per transaction, the table read as of an instant before every update): 25 of
+    // 25 reads wrong through AT (TIMESTAMP => ...) (50,113 to 50,177 rows, 50,000 distinct ids) and 25 of 25 through a
+    // raw FOR SYSTEM_TIME AS OF (49,873 to 49,943 rows); with READ_COMMITTED_SNAPSHOT 0 of 25 either way. So such a scan
+    // reads at SNAPSHOT, on a pooled connection, unless one statement reads consistently already (a warehouse,
+    // READ_COMMITTED_SNAPSHOT, a pinned transaction at SERIALIZABLE / SNAPSHOT), the mssql_read_isolation opt-in puts
+    // every read of the transaction on its own connection, or the transaction holds a connection of its own (it wrote:
+    // the read stays there and sees its rows, as the pushed query's snapshot route does; which table it wrote is not
+    // always known, a pushed-down write records none). Where the database does not allow snapshot isolation the read
+    // stays as it was and a WARNING says why it can be wrong (user decision 2026-12-19: no refusal, a quiet table reads
+    // right).
+    private bool TemporalReadAtSnapshot(string table)
+    {
+        if (ConsistentStatementReads())
+        {
+            return false;
+        }
+        if (AmbientTransaction.Current != 0 && !string.IsNullOrEmpty(ResolveReadIsolation()))
+        {
+            return false;
+        }
+        if (HasPinnedConnection())
+        {
+            return false;
+        }
+        if (SnapshotIsolationAllowed())
+        {
+            return true;
+        }
+        if (_temporalReadWarned.TryAdd(table, 0))
+        {
+            Log.LogWarning(
+                "AT (TIMESTAMP => ...) on {Table}: this database neither reads with READ_COMMITTED_SNAPSHOT nor allows "
+                + "snapshot isolation, so the read of the table and its history is not one view: while other "
+                + "transactions update the table a row can be counted twice or not at all. ALTER DATABASE <db> SET "
+                + "ALLOW_SNAPSHOT_ISOLATION ON (or READ_COMMITTED_SNAPSHOT ON) makes it exact.", table);
+        }
+        return false;
+    }
+
+    private readonly ConcurrentDictionary<string, byte> _temporalReadWarned = new(StringComparer.OrdinalIgnoreCase);
+
     private bool HasPinnedConnection()
     {
         if (AmbientTransaction.Current != 0 && _txns.TryGet(AmbientTransaction.Current) is { } state)
@@ -4549,6 +4594,10 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                                                  string? touchKey, bool recompileFiltered = false)
     {
         var spec = ScanSpec.Parse(specJson);
+        // An AS OF read of a temporal table that reads rows at SNAPSHOT (TemporalReadAtSnapshot, limitation 1.45).
+        bool atSnapshot = touchKey is not null && spec?.At is { } atClause && spec.SchemaOnly != true
+                          && string.Equals(atClause.Unit, "timestamp", StringComparison.OrdinalIgnoreCase)
+                          && !Profile.IsWarehouse && TemporalReadAtSnapshot(touchKey);
         // Only a CATALOG TABLE scan passes a touchKey — a TVF source has no table identity to compare.
         // ⚠ A SCHEMA PROBE IS CHECKED TOO, and excluding it was measured wrong: it reads no rows, so ROW
         // locks cannot block it, but `WHERE 1 = 0` still needs Sch-S and an uncommitted ALTER holds Sch-M.
@@ -4557,8 +4606,8 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         {
             bool drains = spec?.HasSink == true &&
                           SinkRequiresDrainedScan(spec.Sink!, touchKey, spec?.SchemaOnly == true);
-            EnsureScanCannotSelfBlock(touchKey, drains && ResolveMaterialize(),
-                                      drains && !ResolveMaterialize(),
+            EnsureScanCannotSelfBlock(touchKey, drains && ResolveMaterialize() && !atSnapshot,
+                                      (drains && !ResolveMaterialize()) || atSnapshot,
                                       schemaProbe: spec?.SchemaOnly == true);
         }
 
@@ -4664,7 +4713,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                     ? " OPTION (RECOMPILE)" : optionClause;
                 return ExecuteQuery($"{prelude}SELECT {top}{columns} FROM {source} WHERE {where}{orderBy}{option}", allParams,
                                     readYourWrites: false, materialize: drainF && ResolveMaterialize(),
-                                    snapshotRead: drainF && !ResolveMaterialize());
+                                    snapshotRead: drainF && !ResolveMaterialize(), atSnapshot: atSnapshot);
             }
             catch
             {
@@ -4678,7 +4727,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         return ExecuteQuery($"SELECT {top}{columns} FROM {source}{orderBy}{optionClause}",
                             sourceParams.Count > 0 ? sourceParams : null,
                             readYourWrites: false, materialize: marked && ResolveMaterialize(),
-                            snapshotRead: marked && !ResolveMaterialize());
+                            snapshotRead: marked && !ResolveMaterialize(), atSnapshot: atSnapshot);
     }
 
     // Reads the one-row filter value batch (column i == value i) into CLR values.

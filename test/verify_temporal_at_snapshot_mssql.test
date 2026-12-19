@@ -1,0 +1,185 @@
+# name: test/verify_temporal_at_snapshot_mssql.test
+# description: AT (TIMESTAMP => ...) on a SQL Server temporal table reads the table and its history as ONE view
+#              (known-limitations 1.45). A temporal read is two reads, the current table and the history table; at
+#              READ COMMITTED with locks a transaction that moves a row between them in the meantime made it count
+#              twice or not at all (MEASURED: 25 of 25 reads wrong under three writers, 0 with the fix). Such a scan
+#              now reads at SNAPSHOT where the database does not version its reads (READ_COMMITTED_SNAPSHOT) but
+#              allows snapshot isolation; where it allows neither, it reads as before and logs a WARNING.
+#              §1 is the deterministic form: a writer holds its locks, and the AS OF read must not wait for them
+#              (before the fix it blocked until mssql_command_timeout). TestDB allows snapshot isolation with
+#              READ_COMMITTED_SNAPSHOT off; BinCollTest allows neither (§3).
+# group: [mssql]
+
+require fabricator
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_BINCOLL_DSN
+
+statement ok
+ATTACH '${MSSQL_TESTDB_DSN}' AS db (TYPE fabricator);
+
+statement ok
+SELECT fabricator_exec('db', 'IF OBJECT_ID(''dbo.fx_atsnap'') IS NOT NULL BEGIN ALTER TABLE dbo.fx_atsnap SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.fx_atsnap; END;
+IF OBJECT_ID(''dbo.fx_atsnap_history'') IS NOT NULL DROP TABLE dbo.fx_atsnap_history;
+CREATE TABLE dbo.fx_atsnap (id INT NOT NULL PRIMARY KEY, v INT NOT NULL,
+  vf DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, vt DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
+  PERIOD FOR SYSTEM_TIME (vf, vt)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.fx_atsnap_history));
+INSERT INTO dbo.fx_atsnap (id, v) SELECT value, 0 FROM GENERATE_SERIES(1, 100);', refresh_cache := true);
+
+# the database this suite relies on: snapshot isolation allowed, READ_COMMITTED_SNAPSHOT off
+query II
+SELECT * FROM fabricator_query('db', 'SELECT snapshot_isolation_state AS s, CAST(is_read_committed_snapshot_on AS int) AS r FROM sys.databases WHERE database_id = DB_ID()');
+----
+1	0
+
+# an instant after the rows, before any change
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 50);
+
+statement ok con1
+SET VARIABLE t0 = (SELECT ts FROM fabricator_query('db', 'SELECT CONVERT(varchar(27), SYSUTCDATETIME(), 121) AS ts'));
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 50);
+
+# ═══ §1  a writer holds its locks; the AS OF read neither waits for them nor sees the uncommitted versions ═══
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+UPDATE db.dbo.fx_atsnap SET v = v + 1 WHERE id <= 10;
+
+statement ok con1
+SET mssql_command_timeout = 15;
+
+statement ok con1
+CALL enable_logging(['Fabricator.Sql'], storage := 'memory', level := 'debug');
+
+# as of t0: every row once, at its old value (before the fix this waited for con2's locks and timed out)
+query III con1
+SELECT count(*), count(DISTINCT id), sum(v) FROM db.dbo.fx_atsnap AT (TIMESTAMP => getvariable('t0')::TIMESTAMP);
+----
+100	100	0
+
+query I con1
+SELECT count(*) > 0 FROM duckdb_logs WHERE type = 'Fabricator.Sql'
+  AND message LIKE '%route=pooled at SNAPSHOT (temporal AS OF read)%FOR SYSTEM_TIME AS OF @__at%';
+----
+true
+
+statement ok con2
+COMMIT;
+
+statement ok con1
+RESET mssql_command_timeout;
+
+# committed now: as of t0 still the old values, the current table the new ones
+query III con1
+SELECT count(*), count(DISTINCT id), sum(v) FROM db.dbo.fx_atsnap AT (TIMESTAMP => getvariable('t0')::TIMESTAMP);
+----
+100	100	0
+
+query I con1
+SELECT sum(v) FROM db.dbo.fx_atsnap;
+----
+10
+
+# a read without AT keeps its route (no snapshot)
+statement ok con1
+CALL truncate_duckdb_logs();
+
+query I con1
+SELECT count(*) FROM db.dbo.fx_atsnap;
+----
+100
+
+query I con1
+SELECT count(*) FROM duckdb_logs WHERE type = 'Fabricator.Sql' AND message LIKE '%temporal AS OF read%';
+----
+0
+
+# ═══ §2  in a transaction that holds a connection (it wrote), the AS OF read stays on that connection and sees its
+#      own rows; consistent there only with mssql_read_isolation = 'snapshot' ═══
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE db.dbo.fx_atsnap SET v = v + 100 WHERE id = 11;
+
+statement ok con1
+CALL truncate_duckdb_logs();
+
+query III con1
+SELECT count(*), count(DISTINCT id), sum(v) FROM db.dbo.fx_atsnap AT (TIMESTAMP => getvariable('t0')::TIMESTAMP);
+----
+100	100	0
+
+query I con1
+SELECT count(*) FROM duckdb_logs WHERE type = 'Fabricator.Sql' AND message LIKE '%temporal AS OF read%';
+----
+0
+
+statement ok con1
+ROLLBACK;
+
+# ═══ §3  a database that allows neither snapshot isolation nor READ_COMMITTED_SNAPSHOT: read as before, warn once ═══
+
+statement ok
+ATTACH '${MSSQL_BINCOLL_DSN}' AS bc (TYPE fabricator);
+
+query II
+SELECT * FROM fabricator_query('bc', 'SELECT snapshot_isolation_state AS s, CAST(is_read_committed_snapshot_on AS int) AS r FROM sys.databases WHERE database_id = DB_ID()');
+----
+0	0
+
+statement ok
+SELECT fabricator_exec('bc', 'IF OBJECT_ID(''dbo.fx_atsnap'') IS NOT NULL BEGIN ALTER TABLE dbo.fx_atsnap SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.fx_atsnap; END;
+IF OBJECT_ID(''dbo.fx_atsnap_history'') IS NOT NULL DROP TABLE dbo.fx_atsnap_history;
+CREATE TABLE dbo.fx_atsnap (id INT NOT NULL PRIMARY KEY, v INT NOT NULL,
+  vf DATETIME2 GENERATED ALWAYS AS ROW START HIDDEN NOT NULL, vt DATETIME2 GENERATED ALWAYS AS ROW END HIDDEN NOT NULL,
+  PERIOD FOR SYSTEM_TIME (vf, vt)) WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = dbo.fx_atsnap_history));
+INSERT INTO dbo.fx_atsnap (id, v) SELECT value, 0 FROM GENERATE_SERIES(1, 20);', refresh_cache := true);
+
+statement ok
+SELECT count(*) FROM fabricator_wait(1, 50);
+
+statement ok
+SET VARIABLE t1 = (SELECT ts FROM fabricator_query('bc', 'SELECT CONVERT(varchar(27), SYSUTCDATETIME(), 121) AS ts'));
+
+statement ok
+SELECT fabricator_exec('bc', 'UPDATE dbo.fx_atsnap SET v = 1 WHERE id <= 5;');
+
+statement ok
+CALL truncate_duckdb_logs();
+
+# a quiet table reads right
+query III
+SELECT count(*), count(DISTINCT id), sum(v) FROM bc.dbo.fx_atsnap AT (TIMESTAMP => getvariable('t1')::TIMESTAMP);
+----
+20	20	0
+
+query III
+SELECT count(*), count(DISTINCT id), sum(v) FROM bc.dbo.fx_atsnap AT (TIMESTAMP => getvariable('t1')::TIMESTAMP);
+----
+20	20	0
+
+# the warning, once per table
+query I
+SELECT count(*) FROM duckdb_logs WHERE type = 'Fabricator.Sql' AND log_level = 'WARNING'
+  AND message LIKE '%[dbo].[fx_atsnap]%neither reads with READ_COMMITTED_SNAPSHOT nor allows snapshot isolation%';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE type = 'Fabricator.Sql' AND message LIKE '%temporal AS OF read%';
+----
+0
+
+statement ok
+SELECT fabricator_exec('bc', 'ALTER TABLE dbo.fx_atsnap SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.fx_atsnap; DROP TABLE dbo.fx_atsnap_history;');
+
+statement ok
+SELECT fabricator_exec('db', 'ALTER TABLE dbo.fx_atsnap SET (SYSTEM_VERSIONING = OFF); DROP TABLE dbo.fx_atsnap; DROP TABLE dbo.fx_atsnap_history;');

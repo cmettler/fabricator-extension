@@ -622,6 +622,31 @@ started .NET from another directory). Instances that share one extension directo
 `~/.duckdb/extensions`) are not affected, and the self-contained (Standalone) builds passed the same sequence on
 Windows, Linux and macOS. The check [1b] now runs in a process of its own.
 
+### ~~1.45~~ FIXED 2026-12-19 — `AT (TIMESTAMP => ...)` on a SQL Server temporal table counted rows twice under concurrent writes
+
+A system-versioned table read as of an instant (`FOR SYSTEM_TIME AS OF`, what `AT (TIMESTAMP => ...)` becomes on SQL
+Server, Azure SQL and Managed Instance) is two reads: the current table and the history table. At READ COMMITTED with
+locks, the default of a box SQL Server database, they are not one view: a transaction that moves a row into the history
+between the two reads makes the row count twice or not at all. MEASURED on the rig (50,000 rows, three writers updating
+20 random rows per transaction, the table read as of an instant before every update): every release read 25 of 25
+times wrong through `AT` (50,085 to 50,327 rows for 50,000 distinct ids), and a raw `FOR SYSTEM_TIME AS OF` through
+`fabricator_query` 25 of 25 times (49,718 to 49,976 rows, once 50,112); with READ_COMMITTED_SNAPSHOT 0 of 25 either way.
+Found by the IVM analysis (its temporal source reads at SNAPSHOT already; the truth checks used `AT`). A Fabric
+Warehouse (`OPTION (FOR TIMESTAMP AS OF ...)`) reads at snapshot isolation and was never affected.
+
+Fixed: where a statement does not read one view already (a database without READ_COMMITTED_SNAPSHOT) but snapshot
+isolation is allowed, such a scan reads at SNAPSHOT on a pooled connection: 0 of 25 wrong, measured on a database with
+ALLOW_SNAPSHOT_ISOLATION ON. It stays as it was where the transaction holds a connection of its own (it wrote: the read
+sees its rows; consistent there with `mssql_read_isolation = 'snapshot'`) or `mssql_read_isolation` is set. Where the
+database allows neither (ALLOW_SNAPSHOT_ISOLATION OFF and READ_COMMITTED_SNAPSHOT OFF) the read stays as it was, right
+on a table nobody writes, and a WARNING (`Fabricator.Sql`, once per table) names the ALTER that makes it exact (user
+decision: no refusal). A raw `FOR SYSTEM_TIME AS OF` in `fabricator_query` is your own T-SQL and reads at the level you
+give it. Gate `verify_temporal_at_snapshot_mssql` (service): a writer holds its locks and the read as of an earlier
+instant must neither wait for them nor see its versions (before the fix it waited until `mssql_command_timeout`); the
+pinned-transaction route; the warning on a database without snapshot isolation. ⚠ Switching ALLOW_SNAPSHOT_ISOLATION on
+in the MIDDLE of the measurement made the unfixed reads exact as well (not understood); the numbers above come from a
+database that allowed it from the start.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

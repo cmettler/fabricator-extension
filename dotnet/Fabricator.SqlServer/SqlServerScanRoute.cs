@@ -50,8 +50,18 @@ public sealed partial class SqlServerCatalog
     /// has not written has no server-side transaction for the level to apply to), not router sloppiness.
     /// </summary>
     private ScanRoute RouteScan(bool readYourWrites, bool materialize, bool snapshotRead, long txnId,
-                                bool pooledOnly = false)
+                                bool pooledOnly = false, bool atSnapshot = false)
     {
+        // ── Rule 0: a temporal AS OF read that would not be one view otherwise (limitation 1.45) ────────────
+        // The caller decided it (TemporalReadAtSnapshot): no READ_COMMITTED_SNAPSHOT, snapshot isolation allowed, no
+        // mssql_read_isolation opt-in, and no connection pinned by this transaction. Pooled and STREAMING at
+        // SNAPSHOT: the table and its history are read in one view. Before the contradiction refusal below on
+        // purpose, which is about mssql_materialize=false, a request this read did not make.
+        if (atSnapshot)
+        {
+            return new ScanRoute(null, null, null, Drain: false, Snapshot: true, "pooled at SNAPSHOT (temporal AS OF read)");
+        }
+
         // ── Rule 1: the CONTRADICTION refusal ─────────────────────────────────────────────────────────────
         // ⚠ ONLY WHEN THE FALSE WAS ASKED FOR — `MaterializeExplicitlyFalse`, not `!ResolveMaterialize()`.
         // Since `mssql_materialize` began DEFAULTING to MARS (2026-08-10), a no-MARS engine resolves it to

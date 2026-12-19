@@ -4460,6 +4460,12 @@ SELECT * FROM db.dbo.prices AT (TIMESTAMP => TIMESTAMP '2026-12-17 08:00:00');  
 
 - The two period columns are added for you and are **hidden**: DuckDB sees only the declared columns, and an
   INSERT never has to name them. Read them with `fabricator_query` if you need them.
+- **`AT (TIMESTAMP => ...)` reads the table and its history as one view** on a database that allows snapshot
+  isolation (`ALTER DATABASE <db> SET ALLOW_SNAPSHOT_ISOLATION ON`) or reads with `READ_COMMITTED_SNAPSHOT`. On a
+  database with neither, a read while other transactions update the table can count a row twice or miss it (READ
+  COMMITTED reads the two tables one after the other); fabricator then logs a warning naming that ALTER. Inside a
+  transaction that has written to the database the read stays on the transaction's connection and sees its own
+  rows; `SET mssql_read_isolation = 'snapshot'` makes it one view there too.
 - The history table is a clustered columnstore table if `history_table_type` says so, else it is stored like
   the table itself: a `table_type = 'clustered columnstore'` table (or `mssql_default_table_type`) gets a
   columnstore history, any other the rowstore history SQL Server creates. Columnstore suits an append-only
