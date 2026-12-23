@@ -3220,6 +3220,72 @@ Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransacti
 interop measurement.
 
 
+## THE 2026-12-21 BUMP — `8da32a17 → 21116aed`, 104 commits (28 merges), zero patches (a fast-forward)
+
+User: "upstream ew gibt es neue PRs" (no open PRs that day; 28 merged since our pin, 2026-12-17 to 2026-12-21). Most of
+it is Iceberg (Avro and ORC data and delete files, variant writes and bounds, table statistics, UUID partition ranges,
+`iceberg-version` in snapshot summaries) and Parquet-writer performance.
+
+What reaches us:
+- **#1217 (fix): a codec-seam unit's first reservation is sized by the scan.** Through a host `IDataFileReader` (ours is
+  `NativeParquetDataFileReader`, used by the native engine's rowid DELETE/UPDATE, the rowid read-back and OPTIMIZE) a
+  file had no footer to size its first decode by, so every file in the window decoded at once whatever the budget. Now
+  only the front unit reads until one decode is measured, then each unit reserves the largest measured decode. The
+  host guide says it costs one decode's latency at a scan's start. MEASURED, old payload (0.2.25 = EW `8da32a17`, same
+  Delta code) against the bump, native engine, 64 files x 100,000 rows locally, five interleaved pairs: OPTIMIZE min
+  3.70 / 3.76 s, median 4.04 / 4.21 s; a rowid UPDATE touching every file min 3.13 / 3.25 s, median 3.45 / 3.38 s. On
+  S3 (RustFS, 32 files x 50,000 rows, three pairs) OPTIMIZE 2.71 / 2.77 / 2.72 s against 2.40 / 2.61 / 3.34 s, UPDATE
+  2.74 / 2.26 / 2.25 s against 1.94 / 2.38 / 2.47 s. No consistent difference; same checksums. ⚠ Another session's
+  test host used about four cores during the first local series, so only the five-pair series and S3 count.
+- **#1219 / #1222 / #1224 / #1227 (perf): the coalescer hands a lone member its buffer uncopied; the Parquet writer
+  remembers a column's dictionary refusal across row groups and decides small chunks' dictionaries early.** Encoding
+  choices only, not values. The codec engine's OPTIMIZE came out faster in all three runs of the first (noisy) series:
+  2.46 / 4.22 / 3.02 s old against 1.05 / 2.57 / 1.99 s new. Not attributed to one of the PRs.
+- **#1201 (feat): a commit that mixes `dataChange` values is refused** (PROTOCOL.md since Delta 4.5). Our own commit
+  sites never mix them: clustered OPTIMIZE stages adds and removes with `dataChange = false`, and the DuckLake sync sets
+  every action of a commit together (true, or all false when no row changed).
+- **#1213 (feat): `IDataFileViewReader`**, an opt-in interface for a host reader whose batches share buffers. We do not
+  implement it, so our reader keeps being charged per batch, as before.
+- **#1235 / #1236 / #1237 / #1238 (fixes): staged schema changes compose with identity appends, later schema changes,
+  replaceWhere and host-written files** (`StageDataFilesAsync` now builds its adds against the pending snapshot). We
+  call `StageDataFilesAsync` (the buffered flush and the merge-on-read UPDATE) and never `StageSchemaChange`; the tiers
+  are unchanged.
+- **#1198 / #1204 (UniForm): a decimal partition column is allowed under IcebergCompat V2 and V3** (delta-spark 4.5)
+  and **UniForm snapshot ids are random**, as delta-spark's are. `verify_delta_uniform` is unchanged at 1040 per engine.
+- **#1252 (fix): a shredded decimal's precision and scale are fixed per file** (a file written from batches with
+  different scales used to FAIL, loudly) plus two new `ParquetWriteOptions` members. Our `ShredVariants` is our native
+  writer's own property; we set no EW shredding option.
+
+The sweep:
+- Option records we construct: `DeltaTableOptions`, `DeltaReadOptions`, `ParquetReadOptions` and
+  `IcebergConversionOptions` unchanged; `ParquetWriteOptions` gains `VariantShredSchemaInference` (default null) and
+  `VariantShredSampleRows` (default null = the file's first batch), both inert for us.
+- `known-issues.md`: the UniForm entries (#1198, #1204), table statistics (#1239), summary properties (#1260); no new
+  Delta or Parquet correctness entry. `embedding-host-guide.md` documents #1213, #1217, the staged schema changes and a
+  streamed append into a transaction (`OpenDataFileWriter`, #1232), which we do not use.
+
+The default payload and `Fabricator.Iceberg` compiled unchanged (the six warnings that were there before); the payload
+has the same 358 entries.
+
+One suite needed a change, and it is the corpus, not the code: EW's Spark corpus grew from 23 to 31 tables (Avro and
+ORC data files, #1241 / #1243). `verify_ewiceberg_corpus` failed on its table count. DuckDB 2.0.1's iceberg extension
+cannot read the eight new tables ("File format 'AVRO' / 'ORC' not supported, only supports 'parquet' currently" on any
+read of a data file; `count(*)` still answers, from the manifests, which is what made a first probe look readable), so
+the generator holds them to Spark's rows only. That needed typed literals for Spark's values (struct, list, map,
+timestamp, timestamptz, date, decimal, float, double, variant) and maps compared as their sorted entries (a map keeps
+the file's order); a first run with the untyped literals found 51 rows of `avro_v3` differing in both directions, all
+rendering. `require json` added (the variant literal). 638 -> 850 assertions. No defect in EW's or our reading of them.
+
+Measured on the bump (fx-v2-pick branch `ew-bump-21116aed`, payloads `build/scratch/ewb21d` default and `ewb21i` with
+`-IncludeIceberg`):
+- Bridge.Tests 526 (net8, net10, net11);
+- hermetic 110/110 - 14934 and service 98/98 - 138620, both at the floors;
+- ewiceberg 231 / 777 / 377 / 452, corpus 850 (was 638, above), `verify_ewiceberg_changes` 347, `verify_delta_uniform`
+  1040 on both engines;
+- the UniForm S3 race (`test/repro/delta_uniform_s3_race.py`, 6 writers x 8 commits) V3 insert and V3 mixed both
+  OK: 48 Iceberg snapshots for 48 commits, rows and row ids equal. The S3 prefixes of the measurements removed
+  afterwards.
+
 ## THE 2026-12-18 BUMP — `90b849fc → 8da32a17`, 10 commits (3 merges), zero patches (a fast-forward)
 
 User: "there are some fixes in upstream ew". All ten commits are from 2026-12-17.

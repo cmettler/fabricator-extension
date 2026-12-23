@@ -23,7 +23,13 @@ CORPORA = [("spark", "sp", "db", "db"), ("iceberg-rust", "rs", "db", "db"), ("ic
 #   t_javatypes:  "Invalid union discriminant value: (-2)" (Iceberg Java writes a fixed partition value as bytes,
 #                 apache/iceberg#17501, which the manifest's Avro schema does not allow)
 #   hivepart, namemap: allow_moved_paths fails on files added with add_files under <table>/src/
-DUCKDB_UNREADABLE = {"v1_v2", "t_javatypes", "hivepart", "namemap"}
+#   avro_*, orc_* (added to the corpus with EW #1241/#1243, measured 2026-12-21): "File format 'AVRO' (or 'ORC') not
+#                 supported, only supports 'parquet' currently" on any read of a data file; count(*) still answers,
+#                 from the manifests
+#   namemap_avro: an Avro data file, and allow_moved_paths fails on its add_files path as for namemap
+DUCKDB_UNREADABLE = {"v1_v2", "t_javatypes", "hivepart", "namemap",
+                     "avro_types", "avro_v2_deletes", "avro_v3", "avro_variant", "namemap_avro",
+                     "orc_types", "orc_v2_deletes", "orc_v3"}
 
 
 def q(s):
@@ -56,18 +62,54 @@ def to_duckdb_filter(f):
 
 
 def literal(value, iceberg_type):
+    """Spark's JSON value as a DuckDB literal of the column's type (nested types recursively), so that its ::VARCHAR
+    renders as the ewiceberg column's does."""
     if value is None:
         return "NULL"
+    if isinstance(iceberg_type, dict):
+        kind = iceberg_type.get("type")
+        if kind == "struct":
+            fields = iceberg_type["fields"]
+            return "struct_pack(" + ", ".join(
+                f'"{f["name"]}" := {literal(value.get(f["name"]), f["type"])}' for f in fields) + ")"
+        if kind == "list":
+            return "[" + ", ".join(literal(v, iceberg_type["element"]) for v in value) + "]"
+        if kind == "map":
+            kt, vt = iceberg_type["key"], iceberg_type["value"]
+            # JSON object keys are text; an int/long key is converted back
+            entries = [(int(k) if kt in ("int", "long") else k, v) for k, v in value.items()]
+            if not entries:
+                return "MAP {}"
+            return "MAP {" + ", ".join(f"{literal(k, kt)}: {literal(v, vt)}" for k, v in entries) + "}"
     t = iceberg_type if isinstance(iceberg_type, str) else ""
     if t == "uuid":
         return q(value) + "::UUID"
     if t == "binary" or t.startswith("fixed"):
         return f"from_base64({q(value)})"
+    if t == "variant":
+        return q(json.dumps(value)) + "::JSON::VARIANT"
+    if t in ("timestamp", "timestamp_ns"):
+        return q(value) + ("::TIMESTAMP" if t == "timestamp" else "::TIMESTAMP_NS")
+    if t in ("timestamptz", "timestamptz_ns"):
+        return q(value) + "::TIMESTAMPTZ"
+    if t == "date":
+        return q(value) + "::DATE"
+    if t.startswith("decimal("):
+        return q(value) + "::DECIMAL" + t[len("decimal"):].replace(" ", "")
+    if t in ("float", "double"):
+        return q(str(value)) + ("::FLOAT" if t == "float" else "::DOUBLE")
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return repr(value)
     return q(str(value))
+
+
+def as_text(expr, iceberg_type):
+    """A column as comparable text: a map's order is the file's, so a map is compared as its sorted entries."""
+    if isinstance(iceberg_type, dict) and iceberg_type.get("type") == "map":
+        return f"list_sort(map_entries({expr}))::VARCHAR"
+    return f"{expr}::VARCHAR"
 
 
 out = []
@@ -92,7 +134,7 @@ emit("# name: test/verify_ewiceberg_corpus.test",
      "#              access (DuckDB's iceberg extension is installed from core) and FABRICATOR_EWICEBERG=1. Run from the",
      "#              repository root (the corpus paths are relative).",
      "# group: [fabricator]", "",
-     "require fabricator", "", "require parquet", "",
+     "require fabricator", "", "require parquet", "", "require json", "",
      "require-env FABRICATOR_EWICEBERG", "",
      "statement ok", "INSTALL avro FROM core;", "", "statement ok", "INSTALL iceberg FROM core;", "",
      "statement ok", "LOAD iceberg;", "")
@@ -155,8 +197,8 @@ for table in sorted(DUCKDB_UNREADABLE):
         cols = sorted({k for r in rows for k in r})
         values = ", ".join("(" + ", ".join(literal(r.get(c), types.get(c)) for c in cols) + ")" for r in rows)
         at = "" if sid == "current" else f" AT (VERSION => {sid})"
-        sel = ", ".join(f'"{c}"::VARCHAR' for c in cols)
-        vsel = ", ".join(f"col{i}::VARCHAR" for i in range(len(cols)))
+        sel = ", ".join(as_text(f'"{c}"', types.get(c)) for c in cols)
+        vsel = ", ".join(as_text(f"col{i}", types.get(c)) for i, c in enumerate(cols))
         ew = f"(SELECT {sel} FROM sp.db.{table}{at})"
         spark = f"(SELECT {vsel} FROM (VALUES {values}) v({', '.join(f'col{i}' for i in range(len(cols)))}))"
         emit(f"# spark.{table}@{sid}")
