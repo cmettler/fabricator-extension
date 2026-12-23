@@ -3220,6 +3220,52 @@ Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransacti
 interop measurement.
 
 
+## THE 2026-12-23 BUMP — `21116aed → 13827e89` = the `v0.5.0` tag, 19 commits, zero patches (a fast-forward)
+
+User: "ja, auf v0.5.0 ziehen und messen". EW tagged its 0.5.0 release on 2026-12-21, two days after the previous pin
+(`21116aed`, the bump below), so the pin moves onto the release tag.
+
+What changed in the source: Iceberg only, plus the version. `TimeTravel.CherryPick` is gone, replaced by a
+`CherryPick` snapshot producer that follows Iceberg Java's `CherryPickOperation` (#1265; we never called it); the
+Iceberg metadata reader refuses a missing or null required member on net8.0 too (#1273); `Directory.Build.props`
+moves `<Version>` from 0.4.0 to 0.5.0, so every EW assembly now reports 0.5.0.0 (it reported 0.4.0.0 through more
+than a thousand commits since the 0.4.0 tag). The Delta and Parquet sources are byte-identical to `21116aed`, so the
+codec-seam timing of the bump below was not repeated.
+
+The sweep:
+- Option records we construct (`DeltaTableOptions`, `DeltaReadOptions`, `ParquetReadOptions`, `ParquetWriteOptions`)
+  and `IcebergConversionOptions`: unchanged.
+- `known-issues.md`: brought up to date for 0.5 (the UniForm converter covers V3 and does not convert column
+  defaults, and a `variant` column stops it; the Iceberg writer writes Parquet only; MERGE has no schema evolution;
+  cherry-pick); no new Delta or Parquet correctness entry. The Iceberg packages
+  moved from Experimental to Functional in the docs.
+- EW's corpus unchanged: `scripts/gen_ewiceberg_corpus_test.py` regenerates `verify_ewiceberg_corpus` byte-identical.
+
+The default payload and `Fabricator.Iceberg` compiled unchanged (the six warnings that were there before), same 358
+entries; `Fabricator.Iceberg` references the EW assemblies at 0.5.0.0. dbsp-net's EW connector (fx-ivm
+`spikes/EwConnectorProbe`: its sources against our EW source) compiles against 0.5.0 with no change, 0 warnings.
+
+Measured on the bump (fx-v2-pick branch `ew-bump-v0.5.0`, payloads `build/scratch/ew05d` default and `ew05i` with
+`-IncludeIceberg`):
+- Bridge.Tests 526 (net8, net10, net11);
+- hermetic 110/110 - 14934 and service 98/98 - 138620, both at the floors;
+- ewiceberg 231 / 777 / 377 / 452, corpus 850, `verify_ewiceberg_changes` 347, `verify_delta_uniform` 1040 on both
+  engines;
+- the UniForm S3 race (`test/repro/delta_uniform_s3_race.py`, 6 writers x 8 commits) V3 insert and V3 mixed both
+  OK: 48 Iceberg snapshots for 48 commits, rows and row ids equal; its S3 prefix removed afterwards;
+- the IVM side (fx-ivm with EW 0.5.0 checked out, not committed; payload `fx-ivm/build/scratch/ivm24`): IVM suites
+  304 / 284 / 175 / 101 / 114, iceberg 221, `verify_mssql_cdc` 799, `verify_temporal_at_snapshot_mssql` 50, the CDC
+  race final = live, dbt drivers Delta 210 and SQL Server 174 on a second run. The first SQL Server run failed one
+  check, 2b "seg_totals changed rows > 0: got 0", while every correctness check of that step passed: the driver
+  assumes step 2 leaves seg_totals behind its source (the source's write falls inside the one-second seal), and on
+  a loaded machine (another session's tests on about four cores) step 2 already took everything. A timing
+  assumption of the driver, not EW.
+
+Found while reading the known-issues entry, NOT new (measured the same on 0.2.25, EW `8da32a17`): a Delta table
+with `iceberg_compat = 'v3'` and UniForm accepts a VARIANT column at CREATE, the Delta writes succeed, and every
+commit then warns "delta maintenance UniversalFormatConversion failed ... NotSupportedException: Column 'v' has the
+Delta type 'variant'" and writes no Iceberg metadata at all. Not changed here.
+
 ## THE 2026-12-21 BUMP — `8da32a17 → 21116aed`, 104 commits (28 merges), zero patches (a fast-forward)
 
 User: "upstream ew gibt es neue PRs" (no open PRs that day; 28 merged since our pin, 2026-12-17 to 2026-12-21). Most of
