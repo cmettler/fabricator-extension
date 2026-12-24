@@ -647,6 +647,28 @@ pinned-transaction route; the warning on a database without snapshot isolation. 
 in the MIDDLE of the measurement made the unfixed reads exact as well (not understood); the numbers above come from a
 database that allowed it from the start.
 
+### ~~1.46~~ FIXED 2026-12-24 — a VARIANT column in a UniForm table: no Iceberg metadata, only a warning per commit
+
+A Delta table with UniForm for Iceberg (`"delta.universalFormat.enabledFormats" = 'iceberg'`, any `iceberg_compat`)
+accepted a VARIANT column: at CREATE, CTAS, CREATE OR REPLACE, `ADD COLUMN`, a COPY with `SCHEMA_MODE`, or by turning
+UniForm on over one. engineered-wood's converter does not map VARIANT to Iceberg (its `doc/known-issues.md`) and runs
+AFTER the commit, so every Delta write succeeded, every commit logged `delta maintenance UniversalFormatConversion
+failed ... NotSupportedException: Column 'v' has the Delta type 'variant'` and no `metadata/vN.metadata.json` was
+ever written: an Iceberg reader found no table. MEASURED on 0.2.25 (EW `8da32a17`) and on EW v0.5.0, found while
+measuring the v0.5.0 bump. Separately, `iceberg_compat = 'v2'` accepted a VARIANT column although the Delta protocol's
+IcebergCompatV2 type list has none and delta-spark refuses it (`CheckTypeInV2AllowList`); engineered-wood does not
+check it.
+
+Fixed: such a statement is refused before anything is written, naming the column (a path for one inside a STRUCT,
+LIST or MAP) and what allows it (`iceberg_compat = 'v3'` without UniForm). Only what a statement turns ON counts, so
+a table that already holds both (another writer's) can still be changed, UniForm switched off included. V1 and V3
+without UniForm keep VARIANT. Applies on every root, OneLake included (no converter of ours runs there, but OneLake's
+own Iceberg view leaves a VARIANT column out, docs/iceberg-provider.md §0j). Gate `verify_delta_iceberg_compat` §5
+(hermetic, both engines; fails on 0.2.26 at its first refusal); mutants caught: the property check reading the
+resulting configuration (locks a table that holds both), the write path ignoring the existing table, merge evolution
+unchecked, no V2 rule, top-level-only detection, the ADD COLUMN in a transaction unchecked. Retire the UniForm half
+when engineered-wood's converter maps VARIANT to Iceberg v3's variant.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

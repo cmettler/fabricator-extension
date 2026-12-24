@@ -321,6 +321,10 @@ internal static class DeltaReader
                     set[kv.Key] = kv.Value;
                 }
             }
+            // Turning on UniForm for Iceberg or IcebergCompatV2 over a VARIANT column is refused here, before the
+            // commit (DeltaUniForm.VariantRefusal): ALTER TABLE ... SET and delta.set_tblproperties both come here.
+            DeltaUniForm.RefuseEnablingOverVariant(
+                set, DeltaUniForm.FirstVariantColumn(table.CurrentSnapshot.Schema), "setting the table properties");
             return await table.AlterTablePropertiesAsync(set.Count > 0 ? set : null, unset.Count > 0 ? unset : null,
                                                          ifExists: true).ConfigureAwait(false);
         }

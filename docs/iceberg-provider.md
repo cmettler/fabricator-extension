@@ -876,6 +876,23 @@ column mapping, V2 with deletion-vector files after OPTIMIZE, V3) with `iceberg_
 every statement (802 → 1040, both engines). Not measured: OneLake (no converter there; OneLake converts itself),
 S3 (the converter is the same as at CREATE), a table Spark wrote.
 
+## 0p. VARIANT refused on UniForm tables and under IcebergCompatV2 (2026-12-24, EW `13827e89` = v0.5.0)
+
+Found while measuring the v0.5.0 bump (and the same on 0.2.25): a Delta table with `iceberg_compat 'v3'` + UniForm
+took a VARIANT column; every commit then logged `UniversalFormatConversion failed ... NotSupportedException: Column 'v'
+has the Delta type 'variant'` and no Iceberg metadata was written. engineered-wood's converter
+(`IcebergSchemaConversion.ConvertPrimitive`) maps string, long, integer/short/byte, float, double, boolean, binary,
+date, timestamp, timestamp_ntz and decimal; VARIANT stops the conversion (EW `doc/known-issues.md`, "A `variant`
+column stops the conversion ... though IcebergCompatV3 allows the type"). EW has no hook before the commit
+(`IUniversalFormatConverter` has only `ConvertAsync`), so the refusal sits at our seams: `DeltaUniForm.VariantRefusal`
+(UniForm for Iceberg in the configuration, any version; or IcebergCompatV2, whose type allow-list in the Delta
+protocol has no variant, which delta-spark enforces and EW, by its own known-issues, does not), called from CREATE
+TABLE, the write path for CTAS / CREATE OR REPLACE / `SCHEMA_MODE 'overwrite'` (the statement's WITH and the existing
+table's configuration), merge evolution, both ADD COLUMN paths, and the property setter behind `ALTER TABLE ... SET`
+and `delta.set_tblproperties` (only the keys the statement sets, so a table another writer gave both can still switch
+UniForm off). Gate `verify_delta_iceberg_compat` §5 (54 -> 102 per engine). An upstream fix would be the converter
+mapping VARIANT to Iceberg v3's variant; nothing offered.
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:

@@ -3381,6 +3381,21 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         // next statement.
         var spec = ApplyWithOptions(ResolveWriteSpec(partitionColumns, schemaMode, tablePath), withOpts);
         var flags = EffectiveCreateFlags(withOpts);
+        // A write that sets the table's schema (CTAS, CREATE OR REPLACE in both forms, schema_mode 'overwrite')
+        // must not put a VARIANT column into a table with UniForm for Iceberg or IcebergCompatV2: checked
+        // against the statement's WITH properties AND the existing table's (a replace keeps its declaration),
+        // before the CTAS create below and before any commit. merge_schema is checked where it adds the column
+        // (DeltaGlobalTableFunction.MergeSchemaAsync); a plain append adds none.
+        if ((createTable || replace || spec?.SchemaMode == DeltaSchemaMode.Overwrite)
+            && DeltaUniForm.FirstVariantColumn(data.Schema) is { } variantColumn)
+        {
+            // COPY ... (SCHEMA_MODE 'overwrite') arrives with createTable set too, so the mode is named first.
+            string statement = spec?.SchemaMode == DeltaSchemaMode.Overwrite ? "a write with schema_mode 'overwrite'"
+                : replace ? "CREATE OR REPLACE TABLE" : "CREATE TABLE AS";
+            DeltaUniForm.RefuseVariantColumn(variantColumn, withOpts?.Properties, statement);
+            DeltaUniForm.RefuseVariantColumn(variantColumn, DeltaReader.GetTableConfigAll(opener, tablePath),
+                                             statement);
+        }
         // Data mode: schema_mode=overwrite forces a full replace (adopt the source schema); CREATE/CTAS/REPLACE
         // also overwrite; otherwise it's an append (INSERT / COPY create_table=false / schema_mode=merge).
         //
@@ -3967,6 +3982,10 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         // is still refused rather than persisted as a promise nothing keeps.
         var withOpts = DeltaWithOptions.Parse(optionsJson);
         var flags = EffectiveCreateFlags(withOpts);
+        // UniForm for Iceberg / IcebergCompatV2 cannot hold a VARIANT column: refused before anything is
+        // written (the conversion would fail only after the commit, as a warning).
+        DeltaUniForm.RefuseVariantColumn(DeltaUniForm.FirstVariantColumn(columns), withOpts?.Properties,
+                                         "CREATE TABLE");
         columns = WithIdentityMetadata(columns, identityColumns);
         // ⚠ HOIST SLICE 5: a CREATE inside an explicit transaction is now IMMEDIATE — it takes the very
         // same path an autocommit CREATE takes, below. The buffered form is gone (it used to park the
@@ -4449,6 +4468,17 @@ public sealed partial class DeltaCatalog : IProviderCatalog
             EngineeredWood.DeltaLake.Schema.SchemaConverter.ToArrowSchema(change.NewSchema);
         pending.HasAlter = true;
         pending.AlterOps.Add(op);
+    }
+
+    // ALTER TABLE ... ADD COLUMN of (or containing) a VARIANT on a table with UniForm for Iceberg or
+    // IcebergCompatV2: refused (DeltaUniForm.VariantRefusal). The configuration is read only for such a column.
+    private void RefuseVariantAddColumn(string path, Field column)
+    {
+        if (DeltaUniForm.FirstVariantColumn(new Schema(new[] { column }, null)) is { } variantColumn)
+        {
+            DeltaUniForm.RefuseVariantColumn(variantColumn, DeltaReader.GetTableConfigAll(Opener(), path),
+                                             "ALTER TABLE ... ADD COLUMN");
+        }
     }
 
     private void BufferAddColumn(long txnId, string path, string schemaName, string tableName,
@@ -6715,6 +6745,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                     var field0 = string.Equals(name0, col0.Name, System.StringComparison.Ordinal)
                         ? col0
                         : new Field(name0, col0.DataType, col0.IsNullable);
+                    RefuseVariantAddColumn(alterPath, field0);
                     BufferAddColumn(alterTxn, alterPath, s, t, field0, spec.Guard);
                     return;
                 }
@@ -6798,6 +6829,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
                 var field = string.Equals(name, col.Name, System.StringComparison.Ordinal)
                     ? col
                     : new Field(name, col.DataType, col.IsNullable);
+                RefuseVariantAddColumn(TablePath(schemaPath, t), field);
                 DeltaReader.AddColumn(Opener(), TablePath(schemaPath, t), field, default);
                 return;
             }

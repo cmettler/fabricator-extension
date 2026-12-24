@@ -5015,8 +5015,9 @@ CREATE TABLE lake.main.events3 (id INTEGER, p VARCHAR, s VARCHAR) PARTITIONED BY
 ```
 
 - Refused at CREATE: V1/V2 with deletion vectors (they are on by default, so V2 needs `deletion_vectors = false`),
-  `column_mapping = 'none'`, V1 with a map or list column, and the property spelling
-  `"delta.enableIcebergCompatV2"` (use the key).
+  `column_mapping = 'none'`, V1 with a map or list column, V2 with a VARIANT column (the Delta protocol's V2 type
+  list has none; V1 and V3 allow it; refused as well when one is added later, and when V2 is turned on over one), and
+  the property spelling `"delta.enableIcebergCompatV2"` (use the key).
 - **On an existing table**, `ALTER TABLE … SET (iceberg_compat = 'v1' | 'v2' | 'v3')` sets that version and removes
   another one (V1 → V2 is one statement); `'none'` or `RESET (iceberg_compat)` removes it, and with it `iceberg`
   from `"delta.universalFormat.enabledFormats"`. Spark's rules for an existing table apply (engineered-wood enforces
@@ -5067,6 +5068,12 @@ SELECT *, _row_id FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
   partition filters and NULL partitions included, with column mapping `'name'` and `'id'`; on V3 every row's
   `_row_id` equals its `__delta_row_id`.
 - Refused at CREATE without `iceberg_compat`.
+- **No VARIANT column.** engineered-wood's converter cannot convert one, and it runs after the commit, so such a
+  table would quietly get no Iceberg metadata at all. A CREATE, CTAS, CREATE OR REPLACE, `ADD COLUMN` or a COPY with
+  `SCHEMA_MODE` that would put a VARIANT (also inside a STRUCT, LIST or MAP) into a UniForm table is refused, and so
+  is turning UniForm on over one; nothing is written. `iceberg_compat = 'v3'` without UniForm keeps VARIANT. A table
+  another writer gave both can still be changed, UniForm switched off included. Through 0.2.26 these statements
+  succeeded and every commit logged only a warning.
 - **On an existing table** in one `ALTER TABLE` statement, after the steps IcebergCompat needs there (see above):
 
   ```sql

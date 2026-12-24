@@ -6,8 +6,11 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Apache.Arrow;
 using EngineeredWood.DeltaLake.Log;
 using EngineeredWood.DeltaLake.UniForm.Iceberg;
+using ArrowTypes = Apache.Arrow.Types;
+using DeltaSchema = EngineeredWood.DeltaLake.Schema;
 using EngineeredWood.IO;
 using Microsoft.Extensions.Logging;
 
@@ -63,6 +66,143 @@ internal static class DeltaUniForm
         fs is ITableRootLocation r
         && (r.RootLocation.StartsWith("onelake://", StringComparison.OrdinalIgnoreCase)
             || r.RootLocation.Contains("@onelake.dfs.fabric.microsoft.com", StringComparison.OrdinalIgnoreCase));
+
+    // ---- VARIANT on a table that must convert to Iceberg ----
+
+    /// <summary>
+    /// What a table with <paramref name="configuration"/> enables that cannot hold a VARIANT column, and why; null
+    /// when it can hold one.
+    /// </summary>
+    /// <remarks>
+    /// <para>Two cases. UNIFORM FOR ICEBERG (any IcebergCompat version): engineered-wood's converter refuses the type
+    /// (<c>IcebergSchemaConversion</c>: "has the Delta type 'variant', which this converter does not map", listed
+    /// in its <c>doc/known-issues.md</c>), and it runs AFTER the commit, so the Delta write succeeds, every commit
+    /// logs a warning and no Iceberg metadata is ever written (measured on 0.2.25 and on EW v0.5.0). ICEBERGCOMPATV2:
+    /// the Delta protocol allows only byte, short, integer, long, float, double, decimal, string, binary, boolean,
+    /// timestamp, timestampNTZ, date, array, map and struct, and delta-spark refuses variant
+    /// (<c>CheckTypeInV2AllowList</c>); engineered-wood does not check it (its known-issues says so).</para>
+    /// <para>V1 has no type allow-list beyond array/map/void (protocol and delta-spark), and V3 allows variant, so
+    /// neither is refused without UniForm. Retire the UniForm half when engineered-wood's converter maps variant
+    /// to Iceberg v3's variant.</para>
+    /// </remarks>
+    internal static (string Feature, string Why)? VariantRefusal(IReadOnlyDictionary<string, string>? configuration)
+    {
+        foreach (var format in DeltaSchema.UniversalFormat.GetEnabledFormats(configuration))
+        {
+            if (format.Trim().Equals("iceberg", StringComparison.OrdinalIgnoreCase))
+            {
+                return ("UniForm for Iceberg (\"delta.universalFormat.enabledFormats\" = 'iceberg')",
+                        "engineered-wood's Iceberg conversion does not convert VARIANT, so every commit would leave "
+                        + "the table without Iceberg metadata. iceberg_compat = 'v3' without UniForm allows VARIANT");
+            }
+        }
+        if (DeltaSchema.IcebergCompat.GetVersion(configuration) == DeltaSchema.IcebergCompatVersion.V2)
+        {
+            return ("iceberg_compat 'v2'",
+                    "IcebergCompatV2 allows only byte, short, integer, long, float, double, decimal, string, binary, "
+                    + "boolean, timestamp, timestamp_ntz, date, array, map and struct (Delta protocol). "
+                    + "iceberg_compat = 'v3' allows VARIANT");
+        }
+        return null;
+    }
+
+    /// <summary>Refuses a statement that puts the VARIANT column <paramref name="column"/> (null: none) into a table
+    /// with <paramref name="configuration"/> (see <see cref="VariantRefusal"/>).</summary>
+    internal static void RefuseVariantColumn(
+        string? column, IReadOnlyDictionary<string, string>? configuration, string statement)
+    {
+        if (column is not null && VariantRefusal(configuration) is { } r)
+        {
+            throw new NotSupportedException(
+                $"{statement}: a table with {r.Feature} cannot hold the VARIANT column '{column}': {r.Why}.");
+        }
+    }
+
+    /// <summary>Refuses table properties that turn on (in <paramref name="set"/>) what cannot hold the table's
+    /// VARIANT column <paramref name="column"/> (null: the table has none). Only what the statement SETS counts:
+    /// a table that already holds both (written elsewhere) can still be changed, e.g. to switch UniForm off.</summary>
+    internal static void RefuseEnablingOverVariant(
+        IReadOnlyDictionary<string, string> set, string? column, string statement)
+    {
+        if (column is not null && VariantRefusal(set) is { } r)
+        {
+            throw new NotSupportedException(
+                $"{statement}: cannot turn on {r.Feature} on a table with the VARIANT column '{column}': {r.Why}.");
+        }
+    }
+
+    /// <summary>The first VARIANT column of <paramref name="schema"/> at any depth (dotted path), or null.</summary>
+    internal static string? FirstVariantColumn(Schema schema)
+    {
+        foreach (var field in schema.FieldsList)
+        {
+            if (VariantPath(field, field.Name) is { } path)
+            {
+                return path;
+            }
+        }
+        return null;
+    }
+
+    private static string? VariantPath(Field field, string path)
+    {
+        if (VariantMarker.IsVariantArrowField(field))
+        {
+            return path;
+        }
+        switch (field.DataType)
+        {
+            case ArrowTypes.StructType st:
+                foreach (var child in st.Fields)
+                {
+                    if (VariantPath(child, path + "." + child.Name) is { } p)
+                    {
+                        return p;
+                    }
+                }
+                return null;
+            case ArrowTypes.MapType map:
+                return VariantPath(map.KeyField, path + ".key") ?? VariantPath(map.ValueField, path + ".value");
+            case ArrowTypes.ListType list:
+                return VariantPath(list.ValueField, path + ".element");
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>The first VARIANT column of the Delta schema <paramref name="schema"/> (dotted path), or null.</summary>
+    internal static string? FirstVariantColumn(DeltaSchema.StructType schema)
+    {
+        foreach (var field in schema.Fields)
+        {
+            if (VariantPath(field.Type, field.Name) is { } path)
+            {
+                return path;
+            }
+        }
+        return null;
+    }
+
+    private static string? VariantPath(DeltaSchema.DeltaDataType type, string path) => type switch
+    {
+        DeltaSchema.PrimitiveType p when p.TypeName.Equals("variant", StringComparison.OrdinalIgnoreCase) => path,
+        DeltaSchema.StructType st => FirstOf(st, path),
+        DeltaSchema.ArrayType a => VariantPath(a.ElementType, path + ".element"),
+        DeltaSchema.MapType m => VariantPath(m.KeyType, path + ".key") ?? VariantPath(m.ValueType, path + ".value"),
+        _ => null,
+    };
+
+    private static string? FirstOf(DeltaSchema.StructType st, string path)
+    {
+        foreach (var child in st.Fields)
+        {
+            if (VariantPath(child.Type, path + "." + child.Name) is { } p)
+            {
+                return p;
+            }
+        }
+        return null;
+    }
 
     private static readonly ILogger Log = FabricatorLog.CreateLogger("Fabricator.Delta.UniForm");
 
