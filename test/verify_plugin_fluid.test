@@ -438,13 +438,53 @@ SELECT fluid_render('{{ params.o.deep }}|{% for t in params.tags %}{{ t }};{% en
 ----
 42|a;b;c;|b|3
 
-# ⚠ ORDINAL access, for a row whose members have no usable names. MEASURED: Fluid resolves `p[0]` by asking
-# the indexable for the KEY "0", so an int-parse fallback IS index access — it is not a second mechanism. A
-# member genuinely NAMED "0" therefore wins, which is the right precedence.
+# ⚠ ORDINAL access, for a row whose members have no usable names, is spelled with a STRING index: `p['0']`.
+# The indexable is asked for the KEY "0" and an int-parse fallback turns that into the ordinal, so a member
+# genuinely NAMED "0" wins, which is the right precedence.
+# ⚠ A NUMBER index finds nothing since Fluid 3.0 (sebastienros/fluid#1267: like a Ruby hash, a hash with
+# string keys is indexed only by strings). Up to Fluid 3.0.0-beta.9 `p[0]` was stringified and reached the
+# same fallback; the first row pins that it no longer does, so a template written for the old rule shows up
+# here rather than as SQL that silently lost a value.
 query I
-SELECT fluid_render('{{ params.p[0] }}/{{ params.p[1] }}', {'p': {'x': 1, 'y': 2}});
+SELECT '[' || fluid_render('{{ params.p[0] }}/{{ params.p[1] }}', {'p': {'x': 1, 'y': 2}}) || ']';
 ----
-1/2
+[/]
+
+query I
+SELECT fluid_render('{{ params.p[''0''] }}/{{ params.p[''1''] }}/{% assign i = 1 %}{% assign k = i | append: '''' %}{{ params.p[k] }}', {'p': {'x': 1, 'y': 2}});
+----
+1/2/2
+
+# ⚠ A MAP with INTEGER keys is indexed by number as before: FluidValueModel.MapValue hands it to Fluid as a dictionary
+# with integer keys, which Fluid 3.0 still indexes by its keys (the text rule is for TEXT keys). Without that, Fluid
+# 3.0.1 left `m[1]` empty and `m[1].n | plus: 1` silently 1 (nil + 1), measured. The number, a variable holding one,
+# the number's text, a negative TINYINT, the UBIGINT maximum, a nested value, `contains` and iteration, all as with
+# Fluid 3.0.0-beta.9.
+query I
+SELECT fluid_render('{{ params.m[1] }}/{{ params.m[''2''] }}/{% assign k = 2 %}{{ params.m[k] }}/[{{ params.m[3] }}]/{{ params.m.size }}', {'m': MAP {1: 'one', 2: 'two'}});
+----
+one/two/two/[]/2
+
+query I
+SELECT fluid_render('{{ params.m[-3] }}|{{ params[1] }}', {'m': MAP {-3::TINYINT: 'neg'}});
+----
+neg|
+
+query I
+SELECT fluid_render('{{ params[1] }}|{{ params[18446744073709551615] }}', MAP {1::UBIGINT: 'x', 18446744073709551615::UBIGINT: 'max'});
+----
+x|max
+
+query I
+SELECT fluid_render('{{ params.m[1].n | plus: 1 }}|{% if params.m contains 1 %}Y{% else %}N{% endif %}|{% for kv in params.m %}{{ kv[0] }}={{ kv[1].n }};{% endfor %}', {'m': MAP {1: {'n': 41}, -1: {'n': 7}}});
+----
+42|Y|1=41;-1=7;
+
+# ... and a MAP with TEXT keys follows the text rule, even for a key that reads as a number.
+query I
+SELECT '[' || fluid_render('{{ params.m[1] }}|{{ params.m[''1''] }}|{{ params.m.a }}', {'m': MAP {'1': 'x', 'a': 'y'}}) || ']';
+----
+[|x|y]
 
 # ⚠ This row USED to assert that 'not json' was REFUSED. It is now a plain STRING bag (see the params-bag
 # section at the end of this file); `{{ n }}` still renders empty, because the member spread is gone.
@@ -532,36 +572,51 @@ SELECT * FROM fluid_replacement_query(
 # which is where the bug was found. Said plainly rather than implied.
 # ============================================================================================
 
+# ⚠ Since Fluid 3.0 a date renders like Ruby's Time#to_s (sebastienros/fluid#1308): '... UTC' for a UTC instant,
+# where 3.0.0-beta.9 rendered '...Z'. DuckDB casts the new form to DATE, TIMESTAMP and TIMESTAMPTZ; SQL Server reads
+# NEITHER new form (only the old 'Z'), which is why a value spliced into SQL should go through `| sql` or `| date:`.
 query I
 SELECT fluid_render('{{ params.d }}', {'d': DATE '2026-09-01'});
 ----
-2026-09-01 00:00:00Z
+2026-09-01 00:00:00 UTC
 
 # A wall-clock TIMESTAMP is not shifted either — it was already right (ReadTimestamp stamps it UTC), and
 # this is the CONTROL that says the date fix did not achieve its result by shifting everything else.
 query I
 SELECT fluid_render('{{ params.t }}', {'t': TIMESTAMP '2026-09-01 12:34:56'});
 ----
-2026-09-01 12:34:56Z
+2026-09-01 12:34:56 UTC
 
+# ⚠ A TIMESTAMPTZ renders as its UTC instant too, because FluidValueModel hands it to Fluid as a Utc DateTime: as a
+# DateTimeOffset Fluid would render '2026-09-01 12:34:56 +0000', which DuckDB does NOT read as a TIMESTAMPTZ
+# ("Unknown TimeZone '+0000'"). The second row is the reason, pinned: the rendered text casts back to the instant.
 query I
 SELECT fluid_render('{{ params.t }}', {'t': TIMESTAMPTZ '2026-09-01 12:34:56+00'});
 ----
-2026-09-01 12:34:56Z
+2026-09-01 12:34:56 UTC
 
-# ⚠⚠ FLUID DOES NOT ORDER TEMPORAL VALUES AT ALL, and this assertion pins that rather than wishing it away.
-# MEASURED with controls: `>` and `<` are BOTH false for two different dates (as DateTime and as
-# DateTimeOffset alike), while `==`/`!=` behave; numbers and strings compare correctly with the same
-# operators, so it is specific to temporals. A template branching on `{% if d > cutoff %}` therefore takes
-# the ELSE branch silently — the same failure class as §the value-model header, but this one is Fluid's and
-# not something the value model can fix without making a date stop being a date.
+query I
+SELECT fluid_render('{{ params.t }}', {'t': TIMESTAMPTZ '2026-09-01 12:34:56+02'})::TIMESTAMPTZ = TIMESTAMPTZ '2026-09-01 10:34:56+00';
+----
+true
+
+# ⚠⚠ FLUID ORDERS TEMPORAL VALUES SINCE 3.0 (sebastienros/fluid#1308, #1310). Up to 3.0.0-beta.9 `>` and `<` were
+# BOTH false for two different dates (as DateTime and as DateTimeOffset alike), so `{% if d > cutoff %}` took the
+# ELSE branch silently, and this row pinned 'earlier'. Both directions are pinned now, so a comparison that is
+# always true or always false fails one of them.
 query I
 SELECT fluid_render('{% if params.a > params.b %}later{% else %}earlier{% endif %}',
                          {'a': DATE '2026-09-02', 'b': DATE '2026-09-01'});
 ----
+later
+
+query I
+SELECT fluid_render('{% if params.a > params.b %}later{% else %}earlier{% endif %}',
+                         {'a': DATE '2026-09-01', 'b': TIMESTAMP '2026-09-01 00:00:01'});
+----
 earlier
 
-# THE WORKAROUND, gated beside it so the docs are not the only place it exists: format to ISO first and
+# The pre-3.0 workaround, kept gated because templates written for it must keep working: format to ISO first and
 # compare the strings. ISO-8601 sorts lexicographically, verified across a year boundary.
 query I
 SELECT fluid_render(
@@ -711,11 +766,12 @@ CREATE TABLE fq_people AS SELECT * FROM (VALUES (1,'ada'),(2,'bob'),(3,'cy')) v(
 
 # ---- the basic shape: rows addressed by NAME, by ORDINAL, and counted --------------------------------
 # ⚠ Name and ordinal go through ONE lookup rule (docs/fluid-templating.md §6 settled that in slice 1):
-# Fluid resolves `r[1]` by asking for the KEY "1", so an int-parse fallback IS index access.
+# `r['1']` asks for the KEY "1", so an int-parse fallback IS index access. A NUMBER index (`r[1]`) finds
+# nothing since Fluid 3.0 (#1267), as the STRUCT rows above pin.
 query I
-SELECT fluid_render('{% assign rs = query("SELECT id, nm FROM fq_people ORDER BY id") %}{% for r in rs %}[{{ r.id }}:{{ r.nm }}:{{ r[1] }}]{% endfor %} n={{ rs.size }}', NULL);
+SELECT fluid_render('{% assign rs = query("SELECT id, nm FROM fq_people ORDER BY id") %}{% for r in rs %}[{{ r.id }}:{{ r.nm }}:{{ r[''1''] }}:{{ r[1] }}]{% endfor %} n={{ rs.size }}', NULL);
 ----
-[1:ada:ada][2:bob:bob][3:cy:cy] n=3
+[1:ada:ada:][2:bob:bob:][3:cy:cy:] n=3
 
 # An empty result is an empty array, not an error or a nil.
 query I
@@ -2996,10 +3052,10 @@ SELECT a, b FROM fluid_query_batch(
 
 # --- ⚠⚠ THE REMOVAL ITSELF, and it has to come first: `{{ n }}` is EMPTY where `{{ params.n }}` answers.
 # Without this row nothing in the suite would notice the spread coming back, and every other row here would
-# pass just as happily with it. ⚠ The ordinal is not a second mechanism — Fluid resolves `params[0]` by
-# asking for the KEY "0", and the struct's int-parse fallback IS index access. ---
+# pass just as happily with it. ⚠ The ordinal is not a second mechanism — `params['0']` asks for the KEY "0", and
+# the struct's int-parse fallback IS index access (a NUMBER index finds nothing since Fluid 3.0, see above). ---
 query I
-SELECT fluid_render('bare=[{{ n }}] dot={{ params.n }} ord={{ params[0] }} size={{ params.size }}',
+SELECT fluid_render('bare=[{{ n }}] dot={{ params.n }} ord={{ params[''0''] }} size={{ params.size }}',
                     {'n': 7, 'z': 9});
 ----
 bare=[] dot=7 ord=7 size=2
@@ -4835,7 +4891,7 @@ SELECT DISTINCT note FROM fluid_query(
   '{% else %}SELECT day, ''{% for f in filters %}raw=[{{ f.value }}] fmt=[{{ f.value | date: "%Y-%m-%d" }}]{% endfor %}'' AS note FROM fqtf_d{% endif %}', NULL)
 WHERE day = DATE '2026-09-13';
 ----
-raw=[2026-09-13 00:00:00Z] fmt=[2026-09-13]
+raw=[2026-09-13 00:00:00 UTC] fmt=[2026-09-13]
 
 # --- §39.8 the DuckDB variables: `filters` as a typed LIST(STRUCT) and `projected` as VARCHAR[], both on
 # the render's own pinned connection. ⚠ `value` there is the value's TEXT, rendered by DuckDB from the

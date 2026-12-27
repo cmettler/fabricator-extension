@@ -1876,6 +1876,13 @@ configuration. It contributes eight global functions, all taking a params bag th
 > inside a `{% comment %}` block is parsed (a comment that mentions a raw block or a bare tag opener is now
 > a parse error — write it in words); a dictionary rendered whole looks like Shopify Liquid's hash
 > (`{"k"=>"v"}`); and a top-level `{% break %}` ends the render, as `{% ret %}` does.
+>
+> ⚠ **Fluid 3.0.1 (since 2026-12-27) changed three more, following the Liquid gem:** a STRUCT, a query row, a
+> MAP with text keys or a JSON object is indexed only by text, so `{{ p[0] }}` is empty and `{{ p['0'] }}` reaches
+> the first member (a MAP with integer keys, `m[1]`, a LIST, a JSON array and a query result, `rows[0]`, are indexed
+> by number as before); a date renders as `2026-09-01 00:00:00 UTC` instead of
+> `2026-09-01 00:00:00Z`; and `{% if a > b %}` compares two dates (it was always false). It also fixes two
+> security issues (deeply nested templates could crash the process; the `json` filter).
 
 **`fluid_render(template, params)`** renders a template to **text**:
 
@@ -2058,13 +2065,17 @@ SELECT typeof(fluid_scalar(
 > ⚠ The template's SQL runs on its own connection, so it cannot see your **TEMP** tables — use a regular
 > table. The `params` bag is available both as `{{ params.x }}` and as `getvariable('params')`.
 
-**The bag is bound WHOLE, under the name `params`** — `{{ params.n }}`, `{{ params[0] }}`,
-`{{ params.size }}`:
+**The bag is bound WHOLE, under the name `params`** — `{{ params.n }}`, `{{ params['0'] }}` (the first member,
+by position), `{{ params.size }}`:
 
 ```sql
-SELECT fluid_render('dot={{ params.n }} ord={{ params[0] }} size={{ params.size }}', {'n': 7, 'z': 9});
+SELECT fluid_render('dot={{ params.n }} ord={{ params[''0''] }} size={{ params.size }}', {'n': 7, 'z': 9});
 -- dot=7 ord=7 size=2
 ```
+
+> ⚠ A STRUCT's or a row's member is reached by position with a TEXT index, `params['0']`. A number,
+> `params[0]`, finds nothing since Fluid 3.0 (0.2.27 and earlier answered it): Fluid indexes a value with text keys
+> only by text, as Liquid does. A LIST and a JSON array are indexed by number, as below.
 
 > ⚠⚠ **BREAKING (0.0.14): a bag's members are no longer ALSO bound as bare variables.** `{{ n }}` used to
 > work alongside `{{ params.n }}` and now renders empty; there is no alias. One spelling means a member can
@@ -2641,12 +2652,13 @@ c)`, and the grouped condition is not expressible at all.
 Fluid is secure-by-default: only the variables you pass are reachable, and the only registered filters and
 functions are the two SQL filters (`sql`, `sql_ident`) and `query` / `exec` above.
 
-> ⚠ **Dates and times.** A `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` renders in UTC (`2026-09-01 00:00:00Z`), and
-> `{{ d | date: '%Y-%m-%d' }}` formats it. Two things to know:
+> ⚠ **Dates and times.** A `DATE`/`TIMESTAMP`/`TIMESTAMPTZ` renders in UTC (`2026-09-01 00:00:00 UTC`), and
+> `{{ d | date: '%Y-%m-%d' }}` formats it. Things to know:
 >
-> - **Fluid does not ORDER temporal values** — `{% if a > b %}` between two dates is always false, so compare
->   formatted strings instead: `{% assign x = a | date: '%Y-%m-%d' %}` … `{% if x > y %}`. ISO-8601 sorts
->   lexicographically, so that is exact.
+> - **Put a date into SQL with `| sql` or `| date:`, never as it renders.** DuckDB reads the rendered form, SQL
+>   Server does not (it read the `…Z` form Fluid used before 3.0).
+> - `{% if a > b %}` compares two dates (since Fluid 3.0; before, it was always false and the way was to compare
+>   formatted strings, `{% assign x = a | date: '%Y-%m-%d' %}` … `{% if x > y %}`, which still works).
 > - `{{ d | sql }}` always emits a **`TIMESTAMPTZ`** literal (Fluid keeps one date type internally). With
 >   the session on **UTC** as [recommended above](#quick-start) that is unambiguous. In a session left on
 >   local time it is a trap: `::DATE`, `::TIMESTAMP::DATE`, `date_trunc`, `strftime` and `extract` all read

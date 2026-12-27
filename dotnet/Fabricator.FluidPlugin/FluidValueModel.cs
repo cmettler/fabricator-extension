@@ -494,7 +494,16 @@ internal static class FluidValueModel
             case Date64Array a: return AsUtc(a.GetDateTime(index));
             // /!\ NOT a local copy: the shared decision from Fabricator.Common, which the Bridge's own
             // filter marshaling uses too. See the note where the local duplicate used to be.
-            case TimestampArray a: return ArrowValueReader.ReadTimestamp(a, index);
+            // ⚠ A TIMESTAMPTZ arrives as a DateTimeOffset and is handed to Fluid as its UTC instant (a DateTime of
+            // Kind Utc): since Fluid 3.0 a date renders like Ruby's Time#to_s, '2026-09-01 12:34:56 +0000' for an
+            // offset and '2026-09-01 12:34:56 UTC' for a Utc DateTime, and DuckDB reads only the second as a
+            // TIMESTAMPTZ ("Unknown TimeZone '+0000'", measured). The instant is the same; `| sql` and `| date:`
+            // see the same DateTimeOffset either way (Fluid's date model is one DateTimeOffset).
+            case TimestampArray a:
+            {
+                var ts = ArrowValueReader.ReadTimestamp(a, index);
+                return ts is DateTimeOffset o ? o.UtcDateTime : ts;
+            }
             // ⚠⚠ EAGER, not `new ArrowStruct(s, index)`. A lazy wrapper here reads its members at RENDER
             // time, and on a QUERY RESULT the RecordBatch is long disposed by then — Apache.Arrow nulls a
             // disposed batch's buffers, so `{{ r[0].s.a }}` died with a NullReferenceException out of
@@ -507,7 +516,7 @@ internal static class FluidValueModel
             // `MapArray : ListArray`, so the list case matches a MAP first. Ordered the other way this is
             // not an error but a silently WRONG SHAPE - a MAP would arrive as a list of key/value structs,
             // which renders and iterates happily while every lookup by key fails.
-            case MapArray m: return DictionaryValue.Create(new ArrowMap(m, index));
+            case MapArray m: return MapValue(m, index);
             case ListArray l: return ReadList(l.GetSlicedValues(index));
             case LargeListArray l: return ReadList(l.GetSlicedValues(index));
             case FixedSizeListArray l: return ReadList(l.GetSlicedValues(index));
@@ -529,6 +538,48 @@ internal static class FluidValueModel
             }
         }
         return items;
+    }
+
+    /// <summary>One row of a MAP as a Fluid hash: with integer keys, keyed by those integers; else by their text.</summary>
+    /// <remarks>
+    /// ⚠ Since Fluid 3.0 (sebastienros/fluid#1267) a hash with TEXT keys is indexed only by text, as Liquid's is, so
+    /// `m[1]` on a MAP whose keys reached the template as text ("1") found nothing, where up to 3.0.0-beta.9 the number
+    /// was turned into the text and found it. A dictionary with integer keys is still indexed by number in Fluid 3.0
+    /// (its own <see cref="DictionaryDictionaryFluidIndexable"/>, which turns a name back into the key), so a MAP with
+    /// integer keys is handed over as one: `m[1]`, `m[k]` with k a number, and `m['1']` find key 1, as they did before.
+    /// Iterating it gives [key, value] pairs with the key as text, as <see cref="ArrowMap"/> does. A NULL key is
+    /// skipped and the first of two equal keys wins, as in <see cref="ArrowMap"/>; DuckDB allows neither anyway.
+    /// </remarks>
+    private static FluidValue MapValue(MapArray map, int row)
+    {
+        if (map.GetSlicedValues(row) is StructArray kv && kv.Fields.Count >= 2)
+        {
+            switch (kv.Fields[0])
+            {
+                case Int8Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case Int16Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case Int32Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case Int64Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case UInt8Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case UInt16Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case UInt32Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+                case UInt64Array k: return IntegerKeyed(kv, i => k.GetValue(i));
+            }
+        }
+        return DictionaryValue.Create(new ArrowMap(map, row));
+    }
+
+    private static FluidValue IntegerKeyed<TKey>(StructArray kv, Func<int, TKey?> key) where TKey : struct
+    {
+        var entries = new Dictionary<TKey, object?>(kv.Length);
+        for (int i = 0; i < kv.Length; i++)
+        {
+            if (key(i) is { } k)
+            {
+                entries.TryAdd(k, ReadCell(kv.Fields[1], i));
+            }
+        }
+        return DictionaryValue.Create(new DictionaryDictionaryFluidIndexable(entries, Options));
     }
 
     /// <summary>A DATE's midnight, stamped UTC so nothing shifts it.</summary>
@@ -810,7 +861,9 @@ internal sealed class ArrowStruct : IFluidIndexable
     }
 }
 
-/// <summary>One row of a MAP exposed to a template, by key. A non-string key renders through its own form.</summary>
+/// <summary>One row of a MAP exposed to a template, by key. A non-string key renders through its own form. A MAP with
+/// integer keys does not come here (<see cref="FluidValueModel"/>.MapValue): a text key is found only by text since
+/// Fluid 3.0.</summary>
 internal sealed class ArrowMap : IFluidIndexable
 {
     private readonly List<KeyValuePair<string, object?>> _entries = new();

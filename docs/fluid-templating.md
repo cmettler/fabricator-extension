@@ -11,7 +11,8 @@
 - **`Fabricator.FluidPlugin`** — an `IBackend` named `fluid`, contributing ONE global scalar,
   `fluid_render(template, params)`. Params is a DuckDB `STRUCT` **or** a JSON string.
 - **Pinned at `Fluid.Core 3.0.0-beta.7`** — a PRERELEASE. A bump there is a code-compatibility question,
-  not a routine one, and `verify_plugin_fluid.test` is what answers it.
+  not a routine one, and `verify_plugin_fluid.test` is what answers it. (Since moved: beta.9 in §45, the stable
+  3.0.1 in §47.)
 - **It ships**: `pack-distribution.ps1` step 2b stages it under `<managed>/plugins/`, which
   `PluginPaths.BundledRelativeRoot` makes a default search root (user root first, bundled second —
   first-root-wins).
@@ -301,6 +302,11 @@ while every lookup by key fails. Mutant M3.
 holding the `IFluidIndexable` rather than unwrapping the `FluidValue`.
 
 ### 7.4a ⚠⚠ TEMPORAL AND BINARY VALUES — one wrong VALUE fixed, one wrong COMPARISON surfaced
+
+> **Superseded in part by Fluid 3.0.1 (§47, 2026-12-27):** Fluid now ORDERS dates, so the comparison gap below is
+> closed upstream and the deferred ISO-string value model is no longer needed; and a date renders like Ruby's
+> `Time#to_s` (`2026-09-01 00:00:00 UTC`), not `…00:00:00Z`. The DATE-kind fix and the `| sql` TIMESTAMPTZ trap
+> below are unchanged.
 
 Found by probing edge cases after the slice was otherwise finished, which is the only reason they were found
 at all: nothing in the plan mentions dates.
@@ -5240,6 +5246,53 @@ Gate: `verify_plugin_fluid` §41 (994 → 1003). A NaN in row 3 discriminates: e
 build, §41.2 is the control that reading it still fails. Mutant: releasing the lease right after the read dies at the
 first `query()` assertion (line 715) with the lease's message. Row laziness itself (as opposed to cell laziness) has
 no SQL-visible effect; it is the speed in the table.
+
+## 47. Fluid 3.0.0-beta.9 → 3.0.1 (2026-12-27)
+
+The first stable 3.0, and a bump rather than a port: the plugin compiled unchanged (Parlot 2.2.1 → 2.5.1). Fluid 3.0.0
+fixes GHSA-jfv5-rwvg-3h3v (high: deeply nested templates overflowed the stack, which ends the DuckDB process; nesting is
+now limited by `FluidParserOptions.MaxRecursionDepth`, 200) and GHSA-g54m-6997-992w (moderate: the `json` filter read
+.NET members past the member access strategy). Between beta.9 and 3.0.1 Fluid moved many behaviours to the Liquid gem's;
+every statement of `verify_plugin_fluid` was run on both versions and compared, and four differences showed:
+
+- **A number no longer indexes a STRUCT, a query row, a MAP with text keys or a JSON object.** `{{ p[0] }}` is empty;
+  `{{ p['0'] }}` still reaches the first member through `ArrowStruct`'s int-parse fallback. A LIST, a JSON array and a
+  query result (`rows[1]`) are indexed by number as before. A MAP's keys used to reach a template as text (`ArrowMap`
+  converts them), so a MAP with INTEGER keys was hit too, and silently: `m[1]` empty, `m[1].n | plus: 1` = 1 (nil + 1),
+  measured on 3.0.1. `FluidValueModel.MapValue` now hands such a MAP to Fluid as a dictionary with integer keys, which
+  Fluid 3.0 still indexes by its keys (its own `DictionaryDictionaryFluidIndexable`, whose constructor is public):
+  `m[1]`, `m[k]`, `m['1']`, `contains 1`, nested values, iteration and the UBIGINT / negative TINYINT range all answer
+  as on beta.9 (measured side by side). A MAP with TEXT keys follows the text rule, `m[1]` empty even for the key `'1'`
+  (user decision: STRUCTs and rows stay with `p['0']`, MAPs with integer keys keep the number). Fluid #1267 (fixes #1247): like a Ruby hash, a
+  hash with string keys is indexed only by strings. Deliberate, not a bug, and there is no extension point: the check
+  sits in the sealed `DictionaryValue` (`CanBeKey`), and the one exception it makes is Fluid's own
+  `DictionaryDictionaryFluidIndexable` with non-string keys (`HasStringKeys` is internal; `IFluidIndexable` has only
+  `Count`, `Keys` and `TryGetValue(string)`). Keeping `p[0]` would need a value type of our own beside
+  `DictionaryValue`, which Fluid special-cases in a few filters (`size`, `first`, `map`/`where`, `inspect`) and in
+  `empty`/`blank` comparisons. An array (`rows[0]`) is indexed by number as before.
+- **A date renders like Ruby's `Time#to_s`** (#1308): DATE and TIMESTAMP as `2026-09-01 00:00:00 UTC` (beta.9:
+  `…00:00:00Z`), a DateTimeOffset as `2026-09-01 12:34:56 +0000`. MEASURED: DuckDB casts `… UTC` to DATE, TIMESTAMP and
+  TIMESTAMPTZ but refuses `… +0000` as a TIMESTAMPTZ ("Unknown TimeZone '+0000'"); SQL Server reads neither new form
+  (`TRY_CAST` to date, datetime2, datetimeoffset gives NULL; the old `…Z` read as date, datetime2 and datetimeoffset).
+  So `FluidValueModel.ReadCell` now hands a TIMESTAMPTZ to Fluid as its UTC instant (a DateTime of Kind Utc), which
+  renders `… UTC` like a TIMESTAMP; `| sql` and `| date:` see the same DateTimeOffset as before. A value spliced into
+  SQL without `| sql` or `| date:` therefore fails LOUDLY on SQL Server now, where it used to work: release note.
+- **Dates are ordered** (#1308, #1310): `{% if a > b %}` between two dates compares them (beta.9: always false, §7.4a),
+  so the ISO-string value model deferred in §7.4a is not needed. The formatted-string workaround keeps working.
+- **`fluid_query`'s filter values** render the same way (`raw=[2026-09-13 00:00:00 UTC]`), since they go through the
+  same value model.
+
+Gate: `verify_plugin_fluid` 1003 → 1011 (the number and string index side by side, five MAP rows, the TIMESTAMPTZ
+render cast back to the instant, the reverse date comparison). Controls: on beta.9 the suite fails at the number-index
+row; on 3.0.1 without `MapValue` at the first MAP row; without the TIMESTAMPTZ change at the `… UTC` row (it renders
+`+0000`). `verify_plugin_fluid_provider` 22 unchanged.
+
+**Who else is affected, searched 2026-12-27:** every statement of the decision-table suites (`verify_decision_*`,
+the T-SQL renderer against SQL Server included), `verify_functions_zip` (`query_zip`, `table_zip`), `verify_macros`
+and `verify_macros_catalog`, 440 in all, gives byte-identical output on beta.9 and 3.0.1: the shipped macros index
+only query results (lists) by number and write values through `| sql` / `| sql_ident`. The plugin repos
+(sustainalytics, quantax, dlrest, grist) use no Fluid; elt-airflow's `fluid_render` model generator was retired on
+2026-11-20. The README's `params[0]` example on a STRUCT was wrong and now reads `params['0']`.
 
 ## Appendix — records moved verbatim from CLAUDE.md (2026-09-18)
 
