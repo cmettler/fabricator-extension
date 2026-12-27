@@ -1782,7 +1782,7 @@ internal static class DeltaWriter
     {
         var existing = new HashSet<string>(
             table.ArrowSchema.FieldsList.Select(f => f.Name), System.StringComparer.OrdinalIgnoreCase);
-        // A new VARIANT column on a table with UniForm for Iceberg or IcebergCompatV2 is refused BEFORE any
+        // A new VARIANT column on a table with IcebergCompatV2 or UniForm for Iceberg below V3 is refused BEFORE any
         // column is added (DeltaUniForm.VariantRefusal), so a refusal leaves the schema as it was.
         var added = new Schema(incoming.FieldsList.Where(f => !existing.Contains(f.Name)).ToList(), null);
         DeltaUniForm.RefuseVariantColumn(DeltaUniForm.FirstVariantColumn(added),

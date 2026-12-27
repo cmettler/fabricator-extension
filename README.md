@@ -5068,12 +5068,15 @@ SELECT *, _row_id FROM iceberg_scan('<catalog root>/events') WHERE p = 'a';
   partition filters and NULL partitions included, with column mapping `'name'` and `'id'`; on V3 every row's
   `_row_id` equals its `__delta_row_id`.
 - Refused at CREATE without `iceberg_compat`.
-- **No VARIANT column.** engineered-wood's converter cannot convert one, and it runs after the commit, so such a
-  table would quietly get no Iceberg metadata at all. A CREATE, CTAS, CREATE OR REPLACE, `ADD COLUMN` or a COPY with
-  `SCHEMA_MODE` that would put a VARIANT (also inside a STRUCT, LIST or MAP) into a UniForm table is refused, and so
-  is turning UniForm on over one; nothing is written. `iceberg_compat = 'v3'` without UniForm keeps VARIANT. A table
-  another writer gave both can still be changed, UniForm switched off included. Through 0.2.26 these statements
-  succeeded and every commit logged only a warning.
+- **VARIANT only with `iceberg_compat = 'v3'`.** engineered-wood's converter maps a VARIANT column to Iceberg v3's
+  variant, which only an Iceberg v3 table holds: under V3 the Iceberg view reads the column as the Delta view does
+  (measured through INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE). With `iceberg_compat = 'v1'` the converter
+  runs after the commit and cannot convert it, so such a table would quietly get no Iceberg metadata at all: a
+  CREATE, CTAS, CREATE OR REPLACE, `ADD COLUMN` or a COPY with `SCHEMA_MODE` that would put a VARIANT (also inside a
+  STRUCT, LIST or MAP) into a UniForm table below V3 is refused, and so is a property change that would leave one
+  there (UniForm on over V1, V1 set under UniForm); nothing is written. A table another writer gave both can still
+  be changed, UniForm switched off or V3 set included. 0.2.27 refused VARIANT with UniForm under every version, and
+  through 0.2.26 these statements succeeded and every commit logged only a warning.
 - **On an existing table** in one `ALTER TABLE` statement, after the steps IcebergCompat needs there (see above):
 
   ```sql

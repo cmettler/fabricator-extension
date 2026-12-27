@@ -1502,7 +1502,74 @@ SELECT (SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM
 3	true
 
 # ============================================================================================================
-# 15. The control: the same table without the UniForm property gets no Iceberg metadata at all.
+# 15. A VARIANT column under iceberg_compat 'v3' (engineered-wood #1269): DuckDB's iceberg extension reads what
+#    the Delta provider reads after INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE, in an Iceberg v3 table. An UPDATE
+#    that SETS a VARIANT is left out: the codec engine fails it on any IcebergCompat V3 table, UniForm or not
+#    (docs/known-limitations.md 1.47).
+# ============================================================================================================
+statement ok
+CREATE TABLE l.main.uvar (id INTEGER, n INTEGER, v VARIANT) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+
+statement ok
+INSERT INTO l.main.uvar VALUES (1, 10, 'x'::VARIANT), (2, 20, {'k': [1, 2]}::VARIANT), (3, 30, NULL), (4, 40, {'deep': {'y': [1, NULL]}}::VARIANT), (6, 60, 2.5::VARIANT);
+
+query IIIII
+SELECT (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM l.main.uvar EXCEPT ALL SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'))), (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') EXCEPT ALL SELECT id, n, v::VARCHAR FROM l.main.uvar)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') WHERE v IS NULL), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'));
+----
+0	0	5	1	1
+
+statement ok
+UPDATE l.main.uvar SET n = n + 1 WHERE id = 2;
+
+query IIIII
+SELECT (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM l.main.uvar EXCEPT ALL SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'))), (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') EXCEPT ALL SELECT id, n, v::VARCHAR FROM l.main.uvar)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') WHERE v IS NULL), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'));
+----
+0	0	5	1	2
+
+statement ok
+DELETE FROM l.main.uvar WHERE id = 3;
+
+query IIIII
+SELECT (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM l.main.uvar EXCEPT ALL SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'))), (SELECT count(*) FROM (SELECT id, n, v::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') EXCEPT ALL SELECT id, n, v::VARCHAR FROM l.main.uvar)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') WHERE v IS NULL), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'));
+----
+0	0	4	0	3
+
+statement ok
+ALTER TABLE l.main.uvar ADD COLUMN extra VARIANT;
+
+statement ok
+INSERT INTO l.main.uvar VALUES (5, 50, 'five'::VARIANT, {'e': 1}::VARIANT);
+
+query IIIII
+SELECT (SELECT count(*) FROM (SELECT id, n, v::VARCHAR, extra::VARCHAR FROM l.main.uvar EXCEPT ALL SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'))), (SELECT count(*) FROM (SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') EXCEPT ALL SELECT id, n, v::VARCHAR, extra::VARCHAR FROM l.main.uvar)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') WHERE extra IS NOT NULL), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'));
+----
+0	0	5	1	4
+
+statement ok
+SELECT fabricator_exec('l', 'OPTIMIZE main.uvar');
+
+query IIIII
+SELECT (SELECT count(*) FROM (SELECT id, n, v::VARCHAR, extra::VARCHAR FROM l.main.uvar EXCEPT ALL SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'))), (SELECT count(*) FROM (SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') EXCEPT ALL SELECT id, n, v::VARCHAR, extra::VARCHAR FROM l.main.uvar)), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar')), (SELECT count(*) FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') WHERE extra IS NOT NULL), (SELECT count(*) FROM iceberg_snapshots('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar'));
+----
+0	0	5	1	5
+
+# the values as DuckDB's iceberg extension renders them, and an Iceberg v3 table throughout
+query IITT
+SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar') ORDER BY id;
+----
+1	10	x	NULL
+2	21	{'k': [1, 2]}	NULL
+4	40	{'deep': {'y': [1, NULL]}}	NULL
+5	50	five	{'e': 1}
+6	60	2.5	NULL
+
+query T
+SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('${FABRICATOR_DELTA_WRITE_DIR}/u/uvar/metadata/v*.metadata.json');
+----
+3
+
+# ============================================================================================================
+# 16. The control: the same table without the UniForm property gets no Iceberg metadata at all.
 # ============================================================================================================
 statement ok
 CREATE TABLE l.main.ctl (id INTEGER, region VARCHAR, amount DECIMAL(10,2), ts TIMESTAMPTZ, note VARCHAR) WITH (iceberg_compat = 'v2', deletion_vectors = false);

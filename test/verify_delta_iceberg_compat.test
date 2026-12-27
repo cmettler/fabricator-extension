@@ -183,10 +183,13 @@ CREATE TABLE l.main.bad4 (id INTEGER, m MAP(VARCHAR, INTEGER)) WITH (iceberg_com
 IcebergCompatV1 does not allow map types
 
 # ============================================================================
-# 5. VARIANT is refused where the table must convert to Iceberg (UniForm, any IcebergCompat version) or where the
-#    Delta protocol forbids it (IcebergCompatV2's type allow-list), before anything is written. engineered-wood's
-#    converter does not convert VARIANT and runs AFTER the commit: through 0.2.26 every statement below succeeded,
-#    each commit logged a warning and the table never got Iceberg metadata. V1 and V3 allow it without UniForm.
+# 5. VARIANT is refused where the Delta protocol forbids it (IcebergCompatV2's type allow-list) or where the table
+#    must convert to an Iceberg table below format version 3 (UniForm with iceberg_compat 'v1'), before anything is
+#    written: the conversion runs AFTER the commit, so without the refusal each commit would only log a warning and
+#    the table would never get Iceberg metadata. engineered-wood maps VARIANT to Iceberg v3's variant since #1269
+#    (EW 980b5002), so UniForm with iceberg_compat = 'v3' holds one; up to EW v0.5.0 (fabricator 0.2.27) its
+#    converter refused the type under every version and UniForm was refused with a VARIANT for any of them.
+#    verify_delta_uniform reads such a V3 table through DuckDB's iceberg extension. V1 and V3 alone allow VARIANT.
 # ============================================================================
 statement ok
 CREATE MACRO commits(dir) AS (SELECT count(*) FROM glob(dir || '/_delta_log/*.json'));
@@ -197,16 +200,20 @@ CREATE MACRO last_config(dir) AS TABLE
   FROM read_ndjson_objects(dir || '/_delta_log/*.json', filename = true) t(j, f)
   WHERE json_extract(j, '$.metaData') IS NOT NULL ORDER BY f DESC LIMIT 1;
 
-# 5a. CREATE: UniForm (V3 and V2) and V2 alone refuse; nothing is created
+statement ok
+CREATE MACRO iceberg_format(dir) AS (
+  SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text(dir || '/metadata/*.metadata.json'));
+
+# 5a. CREATE: UniForm with V1, and V2 with or without UniForm, refuse; nothing is created
 statement error
-CREATE TABLE l.main.vu (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+CREATE TABLE l.main.vu (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v1', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
 ----
-cannot hold the VARIANT column 'v': engineered-wood's Iceberg conversion does not convert VARIANT
+CREATE TABLE: a table with UniForm for Iceberg ("delta.universalFormat.enabledFormats" = 'iceberg') below iceberg_compat 'v3' cannot hold the VARIANT column 'v': the Iceberg conversion maps VARIANT only into an Iceberg v3 table
 
 statement error
 CREATE TABLE l.main.vu (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v2', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
 ----
-a table with UniForm for Iceberg
+a table with iceberg_compat 'v2' cannot hold the VARIANT column 'v': IcebergCompatV2 allows only
 
 statement error
 CREATE TABLE l.main.vu (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v2', deletion_vectors = false);
@@ -218,7 +225,26 @@ SELECT count(*) FROM glob('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu/**');
 ----
 0
 
-# 5b. V3 and V1 without UniForm hold a VARIANT
+# 5b. UniForm with V3 holds a VARIANT, and the conversion writes an Iceberg v3 table for it
+statement ok
+CREATE TABLE l.main.vu3v (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+
+statement ok
+INSERT INTO l.main.vu3v VALUES (1, 42::VARIANT), (2, 'x'::VARIANT), (3, NULL);
+
+query IT
+SELECT id, v::VARCHAR FROM l.main.vu3v ORDER BY id;
+----
+1	42
+2	x
+3	NULL
+
+query T
+SELECT iceberg_format('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu3v');
+----
+3
+
+# 5c. V3 and V1 without UniForm hold a VARIANT
 statement ok
 CREATE TABLE l.main.vv3 (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v3');
 
@@ -234,9 +260,12 @@ SELECT id, v::VARCHAR FROM l.main.vv3 ORDER BY id;
 statement ok
 CREATE TABLE l.main.vv1 (id INTEGER, v VARIANT) WITH (iceberg_compat = 'v1', deletion_vectors = false);
 
-# 5c. CTAS: refused before the create
+statement ok
+INSERT INTO l.main.vv1 VALUES (1, 42::VARIANT), (2, 'x'::VARIANT);
+
+# 5d. CTAS: UniForm with V1 is refused before the create; with V3 it is created and converted
 statement error
-CREATE TABLE l.main.vctas WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT 1 AS id, 'x'::VARIANT AS v;
+CREATE TABLE l.main.vctas WITH (iceberg_compat = 'v1', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT 1 AS id, 'x'::VARIANT AS v;
 ----
 CREATE TABLE AS: a table with UniForm for Iceberg
 
@@ -250,20 +279,34 @@ SELECT count(*) FROM duckdb_tables() WHERE database_name = 'l' AND table_name = 
 ----
 0
 
-# 5d. A UniForm table without a VARIANT: every way of adding one is refused, the table keeps its schema, rows and log
 statement ok
-CREATE TABLE l.main.vu3 (id INTEGER) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
+CREATE TABLE l.main.vctas3 WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg') AS SELECT 1 AS id, 'x'::VARIANT AS v;
+
+query IT
+SELECT id, v::VARCHAR FROM l.main.vctas3;
+----
+1	x
+
+query T
+SELECT iceberg_format('${FABRICATOR_DELTA_WRITE_DIR}/ic/vctas3');
+----
+3
+
+# 5e. A UniForm table below V3 without a VARIANT: every way of adding one is refused, the table keeps its schema,
+#     rows and log
+statement ok
+CREATE TABLE l.main.vu1 (id INTEGER) WITH (iceberg_compat = 'v1', deletion_vectors = false, "delta.universalFormat.enabledFormats" = 'iceberg');
 
 statement ok
-INSERT INTO l.main.vu3 VALUES (1);
+INSERT INTO l.main.vu1 VALUES (1);
 
 query I
-SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu3');
+SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu1');
 ----
 2
 
 statement error
-ALTER TABLE l.main.vu3 ADD COLUMN v VARIANT;
+ALTER TABLE l.main.vu1 ADD COLUMN v VARIANT;
 ----
 ALTER TABLE ... ADD COLUMN: a table with UniForm for Iceberg
 
@@ -271,7 +314,7 @@ statement ok
 BEGIN;
 
 statement error
-ALTER TABLE l.main.vu3 ADD COLUMN v VARIANT;
+ALTER TABLE l.main.vu1 ADD COLUMN v VARIANT;
 ----
 cannot hold the VARIANT column 'v'
 
@@ -279,58 +322,79 @@ statement ok
 ROLLBACK;
 
 statement error
-ALTER TABLE l.main.vu3 ADD COLUMN s STRUCT(a INTEGER, v VARIANT);
+ALTER TABLE l.main.vu1 ADD COLUMN s STRUCT(a INTEGER, v VARIANT);
 ----
 cannot hold the VARIANT column 's.v'
 
 statement error
-CREATE OR REPLACE TABLE l.main.vu3 AS SELECT 2 AS id, 'y'::VARIANT AS v;
+CREATE OR REPLACE TABLE l.main.vu1 AS SELECT 2 AS id, 'y'::VARIANT AS v;
 ----
 CREATE OR REPLACE TABLE: a table with UniForm for Iceberg
 
 statement error
-CREATE OR REPLACE TABLE l.main.vu3 (id INTEGER, v VARIANT);
+CREATE OR REPLACE TABLE l.main.vu1 (id INTEGER, v VARIANT);
 ----
 CREATE OR REPLACE TABLE: a table with UniForm for Iceberg
 
 statement error
-COPY (SELECT 3 AS id, 'z'::VARIANT AS v) TO 'l.main.vu3' (FORMAT mssql, CREATE_TABLE false, SCHEMA_MODE 'merge');
+COPY (SELECT 3 AS id, 'z'::VARIANT AS v) TO 'l.main.vu1' (FORMAT mssql, CREATE_TABLE false, SCHEMA_MODE 'merge');
 ----
 a write with schema_mode 'merge': a table with UniForm for Iceberg
 
 statement error
-COPY (SELECT 4 AS id, 'w'::VARIANT AS v) TO 'l.main.vu3' (FORMAT mssql, SCHEMA_MODE 'overwrite');
+COPY (SELECT 4 AS id, 'w'::VARIANT AS v) TO 'l.main.vu1' (FORMAT mssql, SCHEMA_MODE 'overwrite');
 ----
 a write with schema_mode 'overwrite': a table with UniForm for Iceberg
 
 query I
-SELECT string_agg(column_name, ',') FROM duckdb_columns() WHERE database_name = 'l' AND table_name = 'vu3';
+SELECT string_agg(column_name, ',') FROM duckdb_columns() WHERE database_name = 'l' AND table_name = 'vu1';
 ----
 id
 
 query I
-SELECT * FROM l.main.vu3;
+SELECT * FROM l.main.vu1;
 ----
 1
 
 query I
-SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu3');
+SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu1');
 ----
 2
 
-# 5e. Turning UniForm (or V2) on over a VARIANT column is refused; V3 alone is allowed
-statement error
-ALTER TABLE l.main.vv3 SET ("delta.universalFormat.enabledFormats" = 'iceberg');
-----
-cannot turn on UniForm for Iceberg ("delta.universalFormat.enabledFormats" = 'iceberg') on a table with the VARIANT column 'v'
+# 5f. ... and a UniForm table with V3 takes one by ADD COLUMN
+statement ok
+CREATE TABLE l.main.vu3 (id INTEGER) WITH (iceberg_compat = 'v3', "delta.universalFormat.enabledFormats" = 'iceberg');
 
-statement error
-SELECT * FROM l.delta.set_tblproperties('main.vv3', '{"delta.universalFormat.enabledFormats":"iceberg"}');
+statement ok
+ALTER TABLE l.main.vu3 ADD COLUMN v VARIANT;
+
+statement ok
+INSERT INTO l.main.vu3 VALUES (1, [1, 2]::VARIANT);
+
+query IT
+SELECT id, v::VARCHAR FROM l.main.vu3;
 ----
-cannot turn on UniForm for Iceberg
+1	[1, 2]
 
 query T
-SELECT c->>'delta.universalFormat.enabledFormats' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3');
+SELECT iceberg_format('${FABRICATOR_DELTA_WRITE_DIR}/ic/vu3');
+----
+3
+
+# 5g. A property change is judged on the configuration it leaves: refused when it leaves a table with a VARIANT
+#     with IcebergCompatV2 or with UniForm below V3, allowed when that stays V3
+statement error
+ALTER TABLE l.main.vv1 SET ("delta.universalFormat.enabledFormats" = 'iceberg');
+----
+setting the table properties: a table with the VARIANT column 'v' cannot have UniForm for Iceberg ("delta.universalFormat.enabledFormats" = 'iceberg') below iceberg_compat 'v3'
+
+statement error
+SELECT * FROM l.delta.set_tblproperties('main.vv1', '{"delta.universalFormat.enabledFormats":"iceberg"}');
+----
+cannot have UniForm for Iceberg
+
+query T
+SELECT c->>'delta.universalFormat.enabledFormats' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv1');
 ----
 NULL
 
@@ -340,7 +404,7 @@ CREATE TABLE l.main.vp (id INTEGER, v VARIANT) WITH (deletion_vectors = false);
 statement error
 ALTER TABLE l.main.vp SET (iceberg_compat = 'v2');
 ----
-cannot turn on iceberg_compat 'v2' on a table with the VARIANT column 'v'
+a table with the VARIANT column 'v' cannot have iceberg_compat 'v2'
 
 statement ok
 ALTER TABLE l.main.vp SET (iceberg_compat = 'v3');
@@ -350,33 +414,56 @@ SELECT c->>'delta.enableIcebergCompatV3' FROM last_config('${FABRICATOR_DELTA_WR
 ----
 true
 
-# 5f. A table that already holds both (another writer's; here a metaData commit written by hand as v2, which the
-#     count pins: a COPY onto an existing commit file would replace it) is not locked: only what a statement turns
-#     ON counts, so an unrelated property and switching UniForm off still work.
+# UniForm turned on over a V3 table that holds a VARIANT: the next commit converts it
+statement ok
+ALTER TABLE l.main.vv3 SET ("delta.universalFormat.enabledFormats" = 'iceberg');
+
+statement ok
+INSERT INTO l.main.vv3 VALUES (3, 3.5::VARIANT);
+
+query T
+SELECT iceberg_format('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3');
+----
+3
+
+# ... and moving it below V3 under UniForm is refused
+statement error
+ALTER TABLE l.main.vv3 SET (iceberg_compat = 'v1');
+----
+a table with the VARIANT column 'v' cannot have UniForm for Iceberg ("delta.universalFormat.enabledFormats" = 'iceberg') below iceberg_compat 'v3'
+
+query T
+SELECT c->>'delta.enableIcebergCompatV3' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3');
+----
+true
+
+# 5h. A table that already cannot hold its VARIANT (another writer's; here a metaData commit written by hand as v2,
+#     which the count pins: a COPY onto an existing commit file would replace it) is not locked: only a change that
+#     makes it worse counts, so an unrelated property and switching UniForm off still work.
 query I
-SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3');
+SELECT commits('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv1');
 ----
 2
 
 statement ok
 COPY (SELECT json_merge_patch(json_extract(j, '$.metaData'), '{"configuration":{"delta.universalFormat.enabledFormats":"iceberg"}}') AS metaData
-      FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3/_delta_log/*.json', filename = true) t(j, f)
+      FROM read_ndjson_objects('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv1/_delta_log/*.json', filename = true) t(j, f)
       WHERE json_extract(j, '$.metaData') IS NOT NULL ORDER BY f DESC LIMIT 1)
-  TO '${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3/_delta_log/00000000000000000002.json' (FORMAT json);
+  TO '${FABRICATOR_DELTA_WRITE_DIR}/ic/vv1/_delta_log/00000000000000000002.json' (FORMAT json);
 
 statement ok
-ALTER TABLE l.main.vv3 SET ("delta.logRetentionDuration" = 'interval 30 days');
+ALTER TABLE l.main.vv1 SET ("delta.logRetentionDuration" = 'interval 30 days');
 
 statement ok
-ALTER TABLE l.main.vv3 RESET ("delta.universalFormat.enabledFormats");
+ALTER TABLE l.main.vv1 RESET ("delta.universalFormat.enabledFormats");
 
 query TT
-SELECT c->>'delta.universalFormat.enabledFormats', c->>'delta.logRetentionDuration' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv3');
+SELECT c->>'delta.universalFormat.enabledFormats', c->>'delta.logRetentionDuration' FROM last_config('${FABRICATOR_DELTA_WRITE_DIR}/ic/vv1');
 ----
 NULL	interval 30 days
 
 query IT
-SELECT id, v::VARCHAR FROM l.main.vv3 ORDER BY id;
+SELECT id, v::VARCHAR FROM l.main.vv1 ORDER BY id;
 ----
 1	42
 2	x

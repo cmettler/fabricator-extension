@@ -669,6 +669,27 @@ resulting configuration (locks a table that holds both), the write path ignoring
 unchecked, no V2 rule, top-level-only detection, the ADD COLUMN in a transaction unchecked. Retire the UniForm half
 when engineered-wood's converter maps VARIANT to Iceberg v3's variant.
 
+NARROWED 2026-12-27 with engineered-wood `4004b004`, whose converter maps VARIANT to Iceberg v3's variant (#1269, EW
+`980b5002`): UniForm with `iceberg_compat = 'v3'` holds a VARIANT (MEASURED on both engines: DuckDB's iceberg extension
+reads the column as the Delta read does after INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE, format version 3).
+Under V1 the converter still refuses it ("an Iceberg table below format version 3 cannot hold: variant", measured), so
+UniForm below V3 stays refused, and V2 stays refused for its type list (engineered-wood now refuses that too, at every
+commit, #1276; ours refuses before anything is written). A property change is now judged on the configuration it
+LEAVES: refused when it makes a table that could hold its VARIANT unable to (UniForm on over V1, V1 set under UniForm,
+V2), allowed otherwise, so UniForm can be turned on over a V3 table that holds one. Gates `verify_delta_iceberg_compat`
+§5 (102 -> 128 per engine) and `verify_delta_uniform` §15 (1040 -> 1093 per engine); mutants caught: V3 refused as
+before, UniForm never refused, the change judged on the keys it sets alone, refused although the table already could
+not hold it, unset keys ignored.
+
+### 1.47 The codec engine cannot UPDATE a VARIANT column of an IcebergCompat V3 table
+
+`PROVIDER 'engineeredwooddelta'`, a table with `iceberg_compat = 'v3'` (UniForm or not) and a VARIANT column: an
+UPDATE that SETS the VARIANT column fails with `Cannot concatenate arrow.parquet.variant<struct<metadata: binary not
+null, value: binary>> onto arrow.parquet.variant<struct<metadata: binary not null, value: binary not null>>: their types
+differ`. An UPDATE of another column, a DELETE, and the same UPDATE on a table with row tracking alone or without
+IcebergCompat work; the native engine (`PROVIDER 'delta'`) is not affected. MEASURED on 0.2.27 (EW v0.5.0) and on EW
+`4004b004` alike, found while adding VARIANT to the UniForm suite; not fixed. Nothing is written when it fails.
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

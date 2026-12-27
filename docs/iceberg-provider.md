@@ -893,6 +893,21 @@ and `delta.set_tblproperties` (only the keys the statement sets, so a table anot
 UniForm off). Gate `verify_delta_iceberg_compat` §5 (54 -> 102 per engine). An upstream fix would be the converter
 mapping VARIANT to Iceberg v3's variant; nothing offered.
 
+## 0q. VARIANT under UniForm with V3 (2026-12-27, EW `4004b004`)
+
+engineered-wood #1269 (EW `980b5002`, merged 2026-12-24, after v0.5.0) maps a Delta VARIANT to Iceberg v3's variant,
+with the per-path bounds Delta's statistics hold. MEASURED on EW `4004b004`: a UniForm table with `iceberg_compat 'v3'`
+and a VARIANT column gets an Iceberg v3 table that DuckDB's iceberg extension reads as the Delta read does (both ways,
+as text) after INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE, on both engines; under V1 the converter still refuses
+the column ("an Iceberg table below format version 3 cannot hold: variant"). So `DeltaUniForm.VariantRefusal` now
+refuses UniForm only below V3, and IcebergCompatV2 as before (engineered-wood #1276 makes delta-spark's V2 type check
+itself now, at every commit; ours stays because it refuses before anything is written, a CTAS's data files included).
+The property setter judges a change on the configuration it leaves (current + set - unset) and refuses only when the
+table could hold its VARIANT before and cannot after; that lets UniForm be turned on over a V3 table that holds one,
+and refuses V1 set under UniForm. Gates `verify_delta_iceberg_compat` §5 (102 -> 128 per engine) and
+`verify_delta_uniform` §15 (new, generated; 1040 -> 1093 per engine). Found alongside, not related to UniForm:
+known-limitations 1.47 (the codec engine cannot UPDATE a VARIANT column of an IcebergCompat V3 table).
+
 ## 1. What engineered-wood has
 
 There are two unrelated things called Iceberg in engineered-wood (EW). Keep them apart:

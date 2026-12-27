@@ -41,7 +41,7 @@ ATTACH 'engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceber
 query I
 SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'sp' AND table_schema = 'db'
 ----
-31
+32
 
 query I
 SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'rs' AND table_schema = 'db'
@@ -51,7 +51,7 @@ SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'rs' AND ta
 query I
 SELECT count(*) FROM information_schema.tables WHERE table_catalog = 'go' AND table_schema = 'ew'
 ----
-5
+6
 
 # ═══ 2. Every snapshot: the writer's row count, and every row equal to DuckDB's ═══
 
@@ -943,6 +943,28 @@ SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engi
 ----
 0	0
 
+# spark.uuid_row_groups
+
+query I
+SELECT count(*) FROM sp.db.uuid_row_groups
+----
+9
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/spark/wh/db/uuid_row_groups', allow_moved_paths := true, version := '2') EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sp.db.uuid_row_groups)), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM sp.db.uuid_row_groups EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/spark/wh/db/uuid_row_groups', allow_moved_paths := true, version := '2')))
+----
+0	0
+
+query I
+SELECT count(*) FROM sp.db.uuid_row_groups AT (VERSION => 9191927535152084432)
+----
+9
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/spark/wh/db/uuid_row_groups', allow_moved_paths := true, version := '2', snapshot_from_id := 9191927535152084432) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM sp.db.uuid_row_groups AT (VERSION => 9191927535152084432))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM sp.db.uuid_row_groups AT (VERSION => 9191927535152084432) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/spark/wh/db/uuid_row_groups', allow_moved_paths := true, version := '2', snapshot_from_id := 9191927535152084432)))
+----
+0	0
+
 # spark.v1
 
 query I
@@ -1575,6 +1597,43 @@ SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engi
 
 query II
 SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_eqdel', allow_moved_paths := true, version := '00002-e90d4ebb-1903-4202-b7bd-563a3aaacf55', snapshot_from_id := 1998663936367982472) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_eqdel AT (VERSION => 1998663936367982472))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_eqdel AT (VERSION => 1998663936367982472) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_eqdel', allow_moved_paths := true, version := '00002-e90d4ebb-1903-4202-b7bd-563a3aaacf55', snapshot_from_id := 1998663936367982472)))
+----
+0	0
+
+# iceberg-go.v3_uuid
+
+query I
+SELECT count(*) FROM go.ew.v3_uuid
+----
+17
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61') EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid)), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61')))
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 9113467576688018682) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 9113467576688018682))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 9113467576688018682) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 9113467576688018682)))
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 915895646081418651) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 915895646081418651))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 915895646081418651) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 915895646081418651)))
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 1944706066653662376) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 1944706066653662376))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 1944706066653662376) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 1944706066653662376)))
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 3998432108450436408) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 3998432108450436408))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 3998432108450436408) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 3998432108450436408)))
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 2075558542378355943) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 2075558542378355943))), (SELECT count(*) FROM (SELECT COLUMNS(*)::VARCHAR FROM go.ew.v3_uuid AT (VERSION => 2075558542378355943) EXCEPT ALL SELECT COLUMNS(*)::VARCHAR FROM iceberg_scan('engineered-wood/test/EngineeredWood.Iceberg.Tests/TestData/corpus/iceberg-go/wh/ew.db/v3_uuid', allow_moved_paths := true, version := '00005-28958f71-2ba7-4dab-a00b-8db3350ebb61', snapshot_from_id := 2075558542378355943)))
 ----
 0	0
 
@@ -2993,6 +3052,16 @@ SELECT count(*) FROM sp.db.t_truncate AT (VERSION => 700791556229363317) WHERE s
 2
 
 query I
+SELECT count(*) FROM sp.db.uuid_row_groups AT (VERSION => 9191927535152084432) WHERE u = '10000000-0000-4000-8000-000000000001'
+----
+1
+
+query I
+SELECT count(*) FROM sp.db.uuid_row_groups AT (VERSION => 9191927535152084432) WHERE u = '80000000-0000-4000-8000-000000000003'
+----
+1
+
+query I
 SELECT count(*) FROM sp.db.v1 AT (VERSION => 2291749454011803263) WHERE id < 5
 ----
 5
@@ -3400,6 +3469,11 @@ SELECT md5(string_agg(l, '|' ORDER BY l)) FROM (SELECT concat_ws(':', coalesce(i
 b8b6bc3cbd8a9f79b5d2cd00d6a077e2
 
 query T
+SELECT md5(string_agg(l, '|' ORDER BY l)) FROM (SELECT concat_ws(':', coalesce(id::VARCHAR, 'NULL'), coalesce(_file::VARCHAR, 'NULL'), coalesce(_pos::VARCHAR, 'NULL'), coalesce(_spec_id::VARCHAR, 'NULL')) AS l FROM sp.db.uuid_row_groups)
+----
+cdaea140cb4fe1dc4bb126ffa7338932
+
+query T
 SELECT md5(string_agg(l, '|' ORDER BY l)) FROM (SELECT concat_ws(':', coalesce(id::VARCHAR, 'NULL'), coalesce(_file::VARCHAR, 'NULL'), coalesce(_pos::VARCHAR, 'NULL'), coalesce(_spec_id::VARCHAR, 'NULL')) AS l FROM sp.db.v1)
 ----
 557787df8342c7c93b95d35ac4c8415d
@@ -3513,3 +3587,8 @@ query T
 SELECT md5(string_agg(l, '|' ORDER BY l)) FROM (SELECT concat_ws(':', coalesce(id::VARCHAR, 'NULL'), coalesce(_row_id::VARCHAR, 'NULL'), coalesce(_last_updated_sequence_number::VARCHAR, 'NULL')) AS l FROM go.ew.v3_eqdel)
 ----
 018f0dc21a82ad15ce17ecbfb842cbbe
+
+query T
+SELECT md5(string_agg(l, '|' ORDER BY l)) FROM (SELECT concat_ws(':', coalesce(id::VARCHAR, 'NULL'), coalesce(_row_id::VARCHAR, 'NULL'), coalesce(_last_updated_sequence_number::VARCHAR, 'NULL')) AS l FROM go.ew.v3_uuid)
+----
+f6fc99dea4ea65cd2df00e96e9c906f2

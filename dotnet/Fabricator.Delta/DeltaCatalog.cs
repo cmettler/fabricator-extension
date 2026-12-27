@@ -3382,7 +3382,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         var spec = ApplyWithOptions(ResolveWriteSpec(partitionColumns, schemaMode, tablePath), withOpts);
         var flags = EffectiveCreateFlags(withOpts);
         // A write that sets the table's schema (CTAS, CREATE OR REPLACE in both forms, schema_mode 'overwrite')
-        // must not put a VARIANT column into a table with UniForm for Iceberg or IcebergCompatV2: checked
+        // must not put a VARIANT column into a table with IcebergCompatV2 or UniForm for Iceberg below V3: checked
         // against the statement's WITH properties AND the existing table's (a replace keeps its declaration),
         // before the CTAS create below and before any commit. merge_schema is checked where it adds the column
         // (DeltaGlobalTableFunction.MergeSchemaAsync); a plain append adds none.
@@ -3982,7 +3982,7 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         // is still refused rather than persisted as a promise nothing keeps.
         var withOpts = DeltaWithOptions.Parse(optionsJson);
         var flags = EffectiveCreateFlags(withOpts);
-        // UniForm for Iceberg / IcebergCompatV2 cannot hold a VARIANT column: refused before anything is
+        // IcebergCompatV2 / UniForm for Iceberg below V3 cannot hold a VARIANT column: refused before anything is
         // written (the conversion would fail only after the commit, as a warning).
         DeltaUniForm.RefuseVariantColumn(DeltaUniForm.FirstVariantColumn(columns), withOpts?.Properties,
                                          "CREATE TABLE");
@@ -4470,8 +4470,8 @@ public sealed partial class DeltaCatalog : IProviderCatalog
         pending.AlterOps.Add(op);
     }
 
-    // ALTER TABLE ... ADD COLUMN of (or containing) a VARIANT on a table with UniForm for Iceberg or
-    // IcebergCompatV2: refused (DeltaUniForm.VariantRefusal). The configuration is read only for such a column.
+    // ALTER TABLE ... ADD COLUMN of (or containing) a VARIANT on a table with IcebergCompatV2 or UniForm for
+    // Iceberg below V3: refused (DeltaUniForm.VariantRefusal). The configuration is read only for such a column.
     private void RefuseVariantAddColumn(string path, Field column)
     {
         if (DeltaUniForm.FirstVariantColumn(new Schema(new[] { column }, null)) is { } variantColumn)

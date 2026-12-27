@@ -3220,6 +3220,64 @@ Offer draft (not yet sent): the argument is upstream's own, from `DeltaTransacti
 interop measurement.
 
 
+## THE 2026-12-27 BUMP — `13827e89 → 4004b004`, 34 commits (9 merges) past `v0.5.0`, zero patches (a fast-forward)
+
+User: "aktualisiere nochmal upstream ew. aktualisiere auch fluid" (Fluid: docs/fluid-templating.md §47, same commit
+series). No open upstream PRs; nine merged since the `v0.5.0` tag.
+
+What changed for us:
+- **#1279 / #1269 (EW `980b5002`): the UniForm converter maps a Delta VARIANT to Iceberg v3's variant**, with the
+  per-path bounds Delta's statistics hold. Under V1 it still refuses the column ("an Iceberg table below format version 3
+  cannot hold: variant"). MEASURED: a UniForm V3 table with a VARIANT column now gets an Iceberg v3 table that DuckDB's
+  iceberg extension reads as the Delta read does. So the 0.2.27 refusal (`DeltaUniForm.VariantRefusal`, UniForm with
+  VARIANT under any version) was narrowed to UniForm below V3 plus V2, and the property setter now judges the
+  configuration a change LEAVES (docs/iceberg-provider.md §0q, known-limitations 1.46).
+- **#1277 / #1276 (EW `17faceab`): IcebergCompat V1/V2 make delta-spark's checks**, at every commit: one version at a
+  time, column mapping, types (V2's allow-list, no `variant`), no deletion vectors, no change to a partitioned table's
+  partition columns, no type change Iceberg cannot follow. `DeltaTable.EnsureSingleIcebergCompatVersion` folded into
+  `IcebergCompat.Validate`. Our ALTER `iceberg_compat` (one version set, the others removed) and our V2 VARIANT refusal
+  (before anything is written) are unaffected; `verify_delta_tblproperties` §11 and `verify_delta_iceberg_compat` pass.
+  `e39f6dd7`: a renamed partition column is matched by id as well as physical name.
+- #1281 / #1280: a conversion whose replay of missed commits fails converts the current table in one snapshot
+  (`IcebergConversionResult.ReplayFailure`, `IcebergFullConversionReason.CommitNotConvertible`, additive).
+- #1282 / #1270: column defaults carried into the Iceberg schema as write-default.
+- Iceberg only (`Fabricator.Iceberg`, opt-in): MERGE schema evolution (#1283 / #1121), a write to a column dropped and
+  re-added meanwhile is refused (#1285 / #1284), UUID bounds used only from writers known to order them unsigned and
+  written only where Java's order agrees (#1287 / #1261), UUID corpus tables from iceberg-go and Iceberg Java (#1286).
+- `chore(release): post-0.5.0 baseline reset` (#1274): package validation baselines; `<Version>` stays 0.5.0, so the
+  EW assemblies still report 0.5.0.0.
+
+The sweep:
+- Option records we construct (`DeltaTableOptions`, `DeltaReadOptions`, `ParquetReadOptions`, `ParquetWriteOptions`):
+  unchanged. `IcebergConversionOptions`: `ReplayFailure` + the enum value above, additive.
+- `known-issues.md`: the variant entry now says V3 converts it; the V1/V2 entry describes the new checks (one deviation:
+  a partition column may be renamed under V1/V2, which delta-spark refuses); the UUID-bounds and MERGE-schema entries;
+  no new Delta or Parquet correctness entry.
+- EW's corpus gained two tables (`v3_uuid` from iceberg-go, `uuid_row_groups` from Spark/Java):
+  `scripts/gen_ewiceberg_corpus_test.py` regenerates `verify_ewiceberg_corpus` 850 -> 873; DuckDB 2.0.1's iceberg
+  extension reads both, so they are compared with it like the rest.
+
+The default payload and `Fabricator.Iceberg` compiled unchanged, same 458 files. dbsp-net's EW connector (fx-ivm
+`spikes/EwConnectorProbe`) compiles against `4004b004`, 0 warnings. ⚠ The build now warns "System.IO.Hashing 11.0.0
+doesn't support net8.0": it comes from AWSSDK.Core 4.1.100.2 (the floating `AWSSDK.S3 4.*`), was already in the 0.2.27
+payload, and is .NET 11 package support ending for net8.0, not EW.
+
+Measured (fx-v2-pick branch `ew-bump-4004b004`; payloads `build/scratch/ew4004d` = the bump alone, `ew4004i` with
+`-IncludeIceberg`, `ew4004f` / `ew4004v` with the narrowed refusal and Fluid 3.0.1):
+- Bridge.Tests 526 (net8, net10, net11);
+- on the bump alone: service 98/98 - 138620 (= floor); hermetic 109/110, the one failure `verify_plugin_fluid`, which
+  is Fluid's (§47 of the Fluid doc); ewiceberg 231 / 777 / 377 / 452, changes 347, `verify_delta_uniform` 1040 x2, the
+  corpus failing only on its table count until regenerated;
+- on the final payload (with Fluid 3.0.1 and its MAP variant): hermetic 110/110 - 15090 (floor raised),
+  `verify_plugin_fluid` 1011, `verify_plugin_fluid_provider` 22,
+  `verify_delta_uniform` 1093 x2 (§15 new: a VARIANT under V3 through INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE),
+  corpus 873;
+- the UniForm S3 race (`test/repro/delta_uniform_s3_race.py`, 6 writers x 8 commits): V3 insert 48/48 rows, 48
+  snapshots, row ids equal; V3 mixed 24/24, row ids equal; its S3 prefixes removed afterwards.
+
+Found while adding VARIANT to the UniForm suite, NOT new (the same on 0.2.27): the codec engine cannot UPDATE a VARIANT
+column of an IcebergCompat V3 table (known-limitations 1.47). Not changed here.
+
 ## THE 2026-12-23 BUMP — `21116aed → 13827e89` = the `v0.5.0` tag, 19 commits, zero patches (a fast-forward)
 
 User: "ja, auf v0.5.0 ziehen und messen". EW tagged its 0.5.0 release on 2026-12-21, two days after the previous pin

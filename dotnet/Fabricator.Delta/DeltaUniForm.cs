@@ -74,34 +74,44 @@ internal static class DeltaUniForm
     /// when it can hold one.
     /// </summary>
     /// <remarks>
-    /// <para>Two cases. UNIFORM FOR ICEBERG (any IcebergCompat version): engineered-wood's converter refuses the type
-    /// (<c>IcebergSchemaConversion</c>: "has the Delta type 'variant', which this converter does not map", listed
-    /// in its <c>doc/known-issues.md</c>), and it runs AFTER the commit, so the Delta write succeeds, every commit
-    /// logs a warning and no Iceberg metadata is ever written (measured on 0.2.25 and on EW v0.5.0). ICEBERGCOMPATV2:
-    /// the Delta protocol allows only byte, short, integer, long, float, double, decimal, string, binary, boolean,
-    /// timestamp, timestampNTZ, date, array, map and struct, and delta-spark refuses variant
-    /// (<c>CheckTypeInV2AllowList</c>); engineered-wood does not check it (its known-issues says so).</para>
-    /// <para>V1 has no type allow-list beyond array/map/void (protocol and delta-spark), and V3 allows variant, so
-    /// neither is refused without UniForm. Retire the UniForm half when engineered-wood's converter maps variant
-    /// to Iceberg v3's variant.</para>
+    /// <para>Two cases. ICEBERGCOMPATV2: the Delta protocol allows only byte, short, integer, long, float, double,
+    /// decimal, string, binary, boolean, timestamp, timestampNTZ, date, array, map and struct, and delta-spark refuses
+    /// variant (<c>CheckTypeInV2AllowList</c>). engineered-wood makes that check itself since #1276 (EW
+    /// <c>17faceab</c>), at every commit; refusing here as well keeps the refusal BEFORE anything is written (a CTAS
+    /// would otherwise write its data files first) and names the way out. UNIFORM FOR ICEBERG BELOW
+    /// ICEBERGCOMPATV3: engineered-wood's converter maps variant to Iceberg's variant since #1269 (EW
+    /// <c>980b5002</c>), which only an Iceberg v3 table can hold, i.e. under V3; below it the converter refuses the
+    /// column (measured on EW <c>4004b004</c> under V1: "an Iceberg table below format version 3 cannot hold:
+    /// variant"), and it runs AFTER the commit, so the Delta write succeeds, every commit logs a warning and no
+    /// Iceberg metadata is ever written.</para>
+    /// <para>V1 alone has no type allow-list beyond array/map/void (protocol and delta-spark), and V3 allows variant,
+    /// with or without UniForm (measured: DuckDB's iceberg extension reads the converted variant column as the
+    /// Delta read does). Up to EW v0.5.0 the converter refused variant under every version, so UniForm was refused
+    /// for any of them (fabricator 0.2.27).</para>
     /// </remarks>
     internal static (string Feature, string Why)? VariantRefusal(IReadOnlyDictionary<string, string>? configuration)
     {
-        foreach (var format in DeltaSchema.UniversalFormat.GetEnabledFormats(configuration))
-        {
-            if (format.Trim().Equals("iceberg", StringComparison.OrdinalIgnoreCase))
-            {
-                return ("UniForm for Iceberg (\"delta.universalFormat.enabledFormats\" = 'iceberg')",
-                        "engineered-wood's Iceberg conversion does not convert VARIANT, so every commit would leave "
-                        + "the table without Iceberg metadata. iceberg_compat = 'v3' without UniForm allows VARIANT");
-            }
-        }
-        if (DeltaSchema.IcebergCompat.GetVersion(configuration) == DeltaSchema.IcebergCompatVersion.V2)
+        var version = DeltaSchema.IcebergCompat.GetVersion(configuration);
+        if (version == DeltaSchema.IcebergCompatVersion.V2)
         {
             return ("iceberg_compat 'v2'",
                     "IcebergCompatV2 allows only byte, short, integer, long, float, double, decimal, string, binary, "
                     + "boolean, timestamp, timestamp_ntz, date, array, map and struct (Delta protocol). "
                     + "iceberg_compat = 'v3' allows VARIANT");
+        }
+        if (version != DeltaSchema.IcebergCompatVersion.V3)
+        {
+            foreach (var format in DeltaSchema.UniversalFormat.GetEnabledFormats(configuration))
+            {
+                if (format.Trim().Equals("iceberg", StringComparison.OrdinalIgnoreCase))
+                {
+                    return ("UniForm for Iceberg (\"delta.universalFormat.enabledFormats\" = 'iceberg') below "
+                            + "iceberg_compat 'v3'",
+                            "the Iceberg conversion maps VARIANT only into an Iceberg v3 table, i.e. under "
+                            + "iceberg_compat = 'v3'; below it every commit would leave the table without Iceberg "
+                            + "metadata");
+                }
+            }
         }
         return null;
     }
@@ -118,16 +128,35 @@ internal static class DeltaUniForm
         }
     }
 
-    /// <summary>Refuses table properties that turn on (in <paramref name="set"/>) what cannot hold the table's
-    /// VARIANT column <paramref name="column"/> (null: the table has none). Only what the statement SETS counts:
-    /// a table that already holds both (written elsewhere) can still be changed, e.g. to switch UniForm off.</summary>
+    /// <summary>Refuses table properties (<paramref name="set"/>, <paramref name="unset"/>) that leave a table whose
+    /// configuration <paramref name="current"/> can hold its VARIANT column <paramref name="column"/> (null: the
+    /// table has none) unable to hold it. Only a change that makes it WORSE counts: a table that already cannot hold
+    /// it (written elsewhere) can still be changed, e.g. to switch UniForm off or to move to iceberg_compat 'v3'.
+    /// The resulting configuration decides, because the IcebergCompat version and UniForm can be set by different
+    /// statements (UniForm turned on over a V3 table is fine, V1 set under UniForm is not).</summary>
     internal static void RefuseEnablingOverVariant(
-        IReadOnlyDictionary<string, string> set, string? column, string statement)
+        IReadOnlyDictionary<string, string>? current, IReadOnlyDictionary<string, string> set,
+        IReadOnlyCollection<string> unset, string? column, string statement)
     {
-        if (column is not null && VariantRefusal(set) is { } r)
+        if (column is null || VariantRefusal(current) is not null)
+        {
+            return;
+        }
+        var result = current is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(current, StringComparer.Ordinal);
+        foreach (var key in unset)
+        {
+            result.Remove(key);
+        }
+        foreach (var kv in set)
+        {
+            result[kv.Key] = kv.Value;
+        }
+        if (VariantRefusal(result) is { } r)
         {
             throw new NotSupportedException(
-                $"{statement}: cannot turn on {r.Feature} on a table with the VARIANT column '{column}': {r.Why}.");
+                $"{statement}: a table with the VARIANT column '{column}' cannot have {r.Feature}: {r.Why}.");
         }
     }
 

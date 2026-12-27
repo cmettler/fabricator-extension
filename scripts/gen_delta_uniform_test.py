@@ -379,6 +379,77 @@ for n, cat, rdir, part, v3, what in (
     w(TAB.join(["3" if v3 else "2", "true"]))
     w("")
 
+# ---- VARIANT under V3 ---------------------------------------------------------------------------------------------
+# engineered-wood maps a Delta VARIANT to Iceberg v3's variant since #1269 (EW 980b5002); up to EW v0.5.0 its converter
+# refused the type and the provider refused VARIANT on every UniForm table. Below V3 it is still refused before anything
+# is written (verify_delta_iceberg_compat section 5). Compared as text: EXCEPT ALL needs a comparable type. Expected
+# values are written out (the local DuckDB holds no VARIANT round trip worth trusting more than the literals).
+w("# " + "=" * 108)
+w(f"# {sec}. A VARIANT column under iceberg_compat 'v3' (engineered-wood #1269): DuckDB's iceberg extension reads what")
+w("#    the Delta provider reads after INSERT, UPDATE, DELETE, ADD COLUMN and OPTIMIZE, in an Iceberg v3 table. An UPDATE")
+w("#    that SETS a VARIANT is left out: the codec engine fails it on any IcebergCompat V3 table, UniForm or not")
+w("#    (docs/known-limitations.md 1.47).")
+w("# " + "=" * 108)
+sec += 1
+vp = "${FABRICATOR_DELTA_WRITE_DIR}/u/uvar"
+vt = "l.main.uvar"
+
+
+def vcompare(cols, extra_count, snaps, rows):
+    sel = ", ".join(c if c in ("id", "n") else f"{c}::VARCHAR" for c in cols)
+    q = (f"SELECT (SELECT count(*) FROM (SELECT {sel} FROM {vt} EXCEPT ALL SELECT {sel} FROM iceberg_scan('{vp}'))), "
+         f"(SELECT count(*) FROM (SELECT {sel} FROM iceberg_scan('{vp}') EXCEPT ALL SELECT {sel} FROM {vt})), "
+         f"(SELECT count(*) FROM iceberg_scan('{vp}')), "
+         f"(SELECT count(*) FROM iceberg_scan('{vp}') WHERE {extra_count}), "
+         f"(SELECT count(*) FROM iceberg_snapshots('{vp}'))")
+    w("query IIIII")
+    w(q + ";")
+    w("----")
+    w(TAB.join(["0", "0"] + [str(x) for x in rows] + [str(snaps)]))
+    w("")
+
+
+w("statement ok")
+w(f"CREATE TABLE {vt} (id INTEGER, n INTEGER, v VARIANT) WITH ({UNIFORM_V['v3']});")
+w("")
+w("statement ok")
+w(f"INSERT INTO {vt} VALUES (1, 10, 'x'::VARIANT), (2, 20, {{'k': [1, 2]}}::VARIANT), (3, 30, NULL), "
+  "(4, 40, {'deep': {'y': [1, NULL]}}::VARIANT), (6, 60, 2.5::VARIANT);")
+w("")
+vcompare(["id", "n", "v"], "v IS NULL", 1, (5, 1))
+w("statement ok")
+w(f"UPDATE {vt} SET n = n + 1 WHERE id = 2;")
+w("")
+vcompare(["id", "n", "v"], "v IS NULL", 2, (5, 1))
+w("statement ok")
+w(f"DELETE FROM {vt} WHERE id = 3;")
+w("")
+vcompare(["id", "n", "v"], "v IS NULL", 3, (4, 0))
+w("statement ok")
+w(f"ALTER TABLE {vt} ADD COLUMN extra VARIANT;")
+w("")
+w("statement ok")
+w(f"INSERT INTO {vt} VALUES (5, 50, 'five'::VARIANT, {{'e': 1}}::VARIANT);")
+w("")
+vcompare(["id", "n", "v", "extra"], "extra IS NOT NULL", 4, (5, 1))
+w("statement ok")
+w("SELECT fabricator_exec('l', 'OPTIMIZE main.uvar');")
+w("")
+vcompare(["id", "n", "v", "extra"], "extra IS NOT NULL", 5, (5, 1))
+w("# the values as DuckDB's iceberg extension renders them, and an Iceberg v3 table throughout")
+w("query IITT")
+w(f"SELECT id, n, v::VARCHAR, extra::VARCHAR FROM iceberg_scan('{vp}') ORDER BY id;")
+w("----")
+for r in (("1", "10", "x", "NULL"), ("2", "21", "{'k': [1, 2]}", "NULL"), ("4", "40", "{'deep': {'y': [1, NULL]}}", "NULL"),
+          ("5", "50", "five", "{'e': 1}"), ("6", "60", "2.5", "NULL")):
+    w(TAB.join(r))
+w("")
+w("query T")
+w(f"SELECT string_agg(DISTINCT (content::JSON)->>'format-version', ',') FROM read_text('{vp}/metadata/v*.metadata.json');")
+w("----")
+w("3")
+w("")
+
 w("# " + "=" * 108)
 w(f"# {sec}. The control: the same table without the UniForm property gets no Iceberg metadata at all.")
 w("# " + "=" * 108)
