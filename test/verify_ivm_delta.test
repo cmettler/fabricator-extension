@@ -5,7 +5,8 @@
 #              versions the run reports, in both directions. Also: a run whose merge is rolled back is ignored, an
 #              older result applied again changes nothing, a missing snapshot, a changed definition or a source
 #              dropped and created again resets, a source replaced in its own log is read incrementally when its
-#              columns stay and resets when they change, and older snapshots are deleted.
+#              columns stay and resets when they change, a source whose change data feed was off for some versions
+#              is read by delta.diff over that range, and older snapshots are deleted.
 #              Needs a payload published with `publish-managed.ps1 -IncludeIvm` and FABRICATOR_IVM=1.
 # group: [fabricator]
 
@@ -798,6 +799,145 @@ SET VARIABLE accrun = (SELECT _ivm_run FROM e4 WHERE _ivm_op IN ('C', 'R', 'N'))
 query II
 SELECT (SELECT count(*) FROM (FROM acc_mv EXCEPT ALL SELECT grp, SUM(bal), COUNT(*) FROM nocdf.main.acc GROUP BY grp)),
        (SELECT count(*) FROM (SELECT grp, SUM(bal), COUNT(*) FROM nocdf.main.acc GROUP BY grp EXCEPT ALL FROM acc_mv));
+----
+0	0
+
+# ---- 7f. a Delta source whose change data feed was switched OFF and on again between two runs (set_tblproperties
+# allows that). fabricator's delta.changes refuses a range touching such a version rather than infer its changes from
+# the files (known-limitations 1.49, since 2026-12-28), so the run reads that range by delta.diff and notes it; the next
+# run reads by the feed again. Copy-on-write DML, where the inferred feed showed unchanged rows deleted and inserted.
+# Without the fallback every run from a cursor before the gap failed. After each run the target equals the view. ----
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/gapcdf' AS gapcdf
+  (TYPE fabricator, PROVIDER 'delta', change_data_feed true, deletion_vectors false);
+
+statement ok
+CREATE TABLE gapcdf.main.acc (id INTEGER, grp VARCHAR, bal DECIMAL(18,2));
+
+statement ok
+INSERT INTO gapcdf.main.acc SELECT i, ['x', 'y', 'z'][i % 3 + 1], 10 FROM range(1, 31) r(i);
+
+statement ok
+CREATE TABLE gap_mv (grp VARCHAR, total DECIMAL(38,2), n BIGINT);
+
+statement ok
+CREATE MACRO gapv(committed) AS TABLE SELECT * FROM ivm_delta(
+  'SELECT grp, SUM(bal) AS total, COUNT(*) AS n FROM acc GROUP BY grp',
+  sources := {'acc': 'gapcdf.main.acc'}, key := 'grp', state := '${FABRICATOR_DELTA_WRITE_DIR}/ivmstate7f',
+  committed_run := committed);
+
+statement ok
+CREATE TEMP TABLE f1 AS SELECT * FROM gapv(NULL);
+
+query T
+SELECT _ivm_op FROM f1 WHERE _ivm_op IN ('C', 'R', 'N');
+----
+R
+
+statement ok
+DELETE FROM gap_mv WHERE EXISTS (SELECT 1 FROM f1 WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO gap_mv m USING (SELECT * FROM f1 WHERE _ivm_op IN ('U', 'D')) s ON m.grp = s.grp
+WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE WHEN MATCHED THEN UPDATE SET total = s.total, n = s.n
+WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.grp, s.total, s.n);
+
+statement ok
+SET VARIABLE gaprun = (SELECT _ivm_run FROM f1 WHERE _ivm_op IN ('C', 'R', 'N'));
+
+query II
+SELECT (SELECT count(*) FROM (FROM gap_mv EXCEPT ALL SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp)),
+       (SELECT count(*) FROM (SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp EXCEPT ALL FROM gap_mv));
+----
+0	0
+
+# the feed off (version 2), a copy-on-write UPDATE and DELETE, the feed on again (version 5), an INSERT
+statement ok
+FROM gapcdf.delta.set_tblproperties('main.acc', '{"delta.enableChangeDataFeed":"false"}');
+
+statement ok
+UPDATE gapcdf.main.acc SET bal = bal + 5 WHERE id IN (1, 2);
+
+statement ok
+DELETE FROM gapcdf.main.acc WHERE id = 3;
+
+statement ok
+FROM gapcdf.delta.set_tblproperties('main.acc', '{"delta.enableChangeDataFeed":"true"}');
+
+statement ok
+INSERT INTO gapcdf.main.acc VALUES (31, 'w', 7);
+
+# the control: the feed itself refuses the range the next run reads
+statement error
+SELECT * FROM gapcdf.delta.changes('main.acc', starting_version := 2);
+----
+the change data feed was not enabled at version 2
+
+statement ok
+CREATE TEMP TABLE f2 AS SELECT * FROM gapv(getvariable('gaprun'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.sources.acc.note') FROM f2 WHERE _ivm_op IN ('C', 'R', 'N');
+----
+C	the change data feed was off for a version in 2..6: read by delta.diff
+
+query TTRI
+SELECT _ivm_op, grp, total, n FROM f2 WHERE _ivm_op IN ('U', 'D') ORDER BY grp;
+----
+U	w	7.00	1
+U	x	90.00	9
+U	y	105.00	10
+U	z	105.00	10
+
+statement ok
+DELETE FROM gap_mv WHERE EXISTS (SELECT 1 FROM f2 WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO gap_mv m USING (SELECT * FROM f2 WHERE _ivm_op IN ('U', 'D')) s ON m.grp = s.grp
+WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE WHEN MATCHED THEN UPDATE SET total = s.total, n = s.n
+WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.grp, s.total, s.n);
+
+statement ok
+SET VARIABLE gaprun = (SELECT _ivm_run FROM f2 WHERE _ivm_op IN ('C', 'R', 'N'));
+
+query II
+SELECT (SELECT count(*) FROM (FROM gap_mv EXCEPT ALL SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp)),
+       (SELECT count(*) FROM (SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp EXCEPT ALL FROM gap_mv));
+----
+0	0
+
+# the next range lies after the gap: read by the feed again, no note
+statement ok
+UPDATE gapcdf.main.acc SET bal = bal - 1 WHERE grp = 'x';
+
+statement ok
+CREATE TEMP TABLE f3 AS SELECT * FROM gapv(getvariable('gaprun'));
+
+query TT
+SELECT _ivm_op, json_extract_string(_ivm_cursor, '$.sources.acc.note') IS NULL FROM f3 WHERE _ivm_op IN ('C', 'R', 'N');
+----
+C	true
+
+query TTRI
+SELECT _ivm_op, grp, total, n FROM f3 WHERE _ivm_op IN ('U', 'D') ORDER BY grp;
+----
+U	x	81.00	9
+
+statement ok
+DELETE FROM gap_mv WHERE EXISTS (SELECT 1 FROM f3 WHERE _ivm_op = 'R');
+
+statement ok
+MERGE INTO gap_mv m USING (SELECT * FROM f3 WHERE _ivm_op IN ('U', 'D')) s ON m.grp = s.grp
+WHEN MATCHED AND s._ivm_op = 'D' THEN DELETE WHEN MATCHED THEN UPDATE SET total = s.total, n = s.n
+WHEN NOT MATCHED AND s._ivm_op = 'U' THEN INSERT VALUES (s.grp, s.total, s.n);
+
+statement ok
+SET VARIABLE gaprun = (SELECT _ivm_run FROM f3 WHERE _ivm_op IN ('C', 'R', 'N'));
+
+query II
+SELECT (SELECT count(*) FROM (FROM gap_mv EXCEPT ALL SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp)),
+       (SELECT count(*) FROM (SELECT grp, SUM(bal), COUNT(*) FROM gapcdf.main.acc GROUP BY grp EXCEPT ALL FROM gap_mv));
 ----
 0	0
 

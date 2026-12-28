@@ -1090,3 +1090,21 @@ pass P (before, ivm clamped the end to the watermark itself). `CapturePassed`, `
 watermark clamp are gone from `IvmSqlServerSources.cs` (-122 lines). The change reads always went through
 `cdc.changes` by table name, so a table with two capture instances was read across the boundary by the catalog
 already. ⚠ The wait is a host query of its own: cancelling a run takes effect when it returns (at most 120 s).
+
+### 11.15 A change data feed switched off and on again (2026-12-28)
+
+A Delta table can have its change data feed switched off for some versions and on again (`set_tblproperties` allows
+that since fabricator 0.2.22, Spark too). Up to fabricator 0.2.28 `delta.changes` read such a range by inferring the
+changes of the versions without a feed from the files: right as a bag of rows, so the view stayed exact (a copy-on-write
+UPDATE came out as every row of the rewritten file deleted and inserted again, and the pairs of unchanged rows cancel),
+but misleading for a consumer that reads row by row. fabricator now refuses such a range (known-limitations 1.49, found by
+the inversion pass of 2026-12-28). The Delta source decides between `delta.changes` and `delta.diff` by the table's
+property NOW, so every run from a cursor before the gap would have failed and the view stayed where it was.
+
+Now `DeltaSource.ReadChanges` reads that range by `delta.diff` when `delta.changes` refuses it with "the change data feed
+was not enabled at version", and the run's cursor carries a note (`$.sources.<alias>.note`: "the change data feed was off
+for a version in s..e: read by delta.diff"); the next range after the gap reads by the feed again. Gate:
+`verify_ivm_delta` §7f (284 -> 339: copy-on-write UPDATE and DELETE in the gap, an INSERT after it, the control that
+`delta.changes` itself refuses the range, a third run by the feed without a note; the target equals the view after each
+run); a mutant without the fallback fails at the run over the gap. `delta.diff` refuses a range across which the columns
+changed, so a gap with a column change still stops the run (with its message); a reset reads it.

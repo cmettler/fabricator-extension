@@ -392,6 +392,11 @@ internal sealed class DeltaSource : IvmSource
     /// feed, or without one the difference between the two versions (<c>delta.diff</c>: exact as a bag of rows, an
     /// UPDATE as the old row out and the new one in; it reads the files that changed at both versions, so a big
     /// rewrite such as OPTIMIZE costs a read of the rewritten files although it changes no row).</summary>
+    /// <remarks>A table with a feed NOW can have had it switched off for some versions (<c>set_tblproperties</c>
+    /// allows that): fabricator's <c>delta.changes</c> refuses a range touching such a version rather than infer its
+    /// changes from the files (known-limitations 1.49, since 2026-12-28). That range is read by <c>delta.diff</c>,
+    /// which the view takes as well, and the run notes it; the next range after it reads by the feed again. Without
+    /// this every run from a cursor before the gap failed, so the view stayed where it was.</remarks>
     public override SourceRead ReadChanges(string? from, string? pinned, long committedRun)
     {
         var fromVersion = VersionOf(from!);
@@ -409,20 +414,62 @@ internal sealed class DeltaSource : IvmSource
             return new SourceRead(new List<SourceChunk>(), from);
         }
 
-        var sql = _changeDataFeed
-            ? $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
-              + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
-              + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')"
-            : $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("diff")}({DeltaArg}, "
-              + $"starting_version := {fromVersion + 1}, ending_version := {toVersion})";
+        var diff = $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("diff")}({DeltaArg}, "
+                   + $"starting_version := {fromVersion + 1}, ending_version := {toVersion})";
+        if (!_changeDataFeed)
+        {
+            return ReadChangeRows(diff, pinned, note: null);
+        }
+        try
+        {
+            return ReadChangeRows(
+                $"SELECT {ColumnList}, _change_type FROM {DeltaFunction("changes")}({DeltaArg}, "
+                + $"starting_version := {fromVersion + 1}, ending_version := {toVersion}) "
+                + "WHERE _change_type IN ('insert', 'delete', 'update_preimage', 'update_postimage')",
+                pinned, note: null);
+        }
+        catch (Exception e) when (IsFeedGap(e))
+        {
+            return ReadChangeRows(diff, pinned,
+                $"the change data feed was off for a version in {fromVersion + 1}..{toVersion}: read by delta.diff");
+        }
+    }
+
+    /// <summary>The rows of a change query with their weights; on a failure the rows read so far are released.</summary>
+    private SourceRead ReadChangeRows(string sql, string? pinned, string? note)
+    {
         var n = Columns.FieldsList.Count;
         var chunks = new List<SourceChunk>();
-        foreach (var batch in HostSql.ReadAll(sql))
+        try
         {
-            chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
+            foreach (var batch in HostSql.ReadAll(sql))
+            {
+                chunks.Add(new SourceChunk(DataColumns(batch, n), WeightsByChangeType((StringArray)batch.Column(n)), batch));
+            }
+        }
+        catch
+        {
+            foreach (var chunk in chunks)
+            {
+                chunk.Owner.Dispose();
+            }
+            throw;
         }
 
-        return new SourceRead(chunks, pinned);
+        return new SourceRead(chunks, pinned, note);
+    }
+
+    /// <summary>delta.changes refusing a range in which the change data feed was off at some version.</summary>
+    private static bool IsFeedGap(Exception e)
+    {
+        for (Exception? x = e; x is not null; x = x.InnerException)
+        {
+            if (x.Message.Contains("the change data feed was not enabled at version", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }
 
