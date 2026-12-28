@@ -2455,6 +2455,20 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
     public long ExecuteNonQuery(string sql) => ExecuteNonQueryCore(sql, null);
 
     private long ExecuteNonQueryCore(string sql, IReadOnlyList<SqlParameter>? parameters)
+        => ExecuteWriteCommand(sql, parameters, (command, token) =>
+        {
+            // ExecuteNonQuery returns -1 for statements that don't affect rows
+            // (DDL, SET, ...); report 0 for those (matches the C++ mssql extension).
+            long affected = Math.Max(0, command.ExecuteNonQueryAsync(token).GetAwaiter().GetResult());
+            Log.LogDebug("exec done: affected={Affected}", affected);
+            return affected;
+        });
+
+    /// <summary>Runs <paramref name="sql"/> on the write connection of the current transaction (a pooled one in
+    /// autocommit) and returns what <paramref name="run"/> makes of the command: the shared core of
+    /// <see cref="ExecuteNonQueryCore"/> and of a batch that answers with a value (<see cref="DropTable"/>).</summary>
+    private T ExecuteWriteCommand<T>(string sql, IReadOnlyList<SqlParameter>? parameters,
+                                     Func<SqlCommand, System.Threading.CancellationToken, T> run)
     {
         // A raw exec (fabricator_exec) can be a slow DML (a big UPDATE/DELETE). Cancel it on query interrupt
         // via the async SqlClient token. The opener is set fresh before the exec (FabricatorExecFunction), so
@@ -2470,11 +2484,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             command.Transaction = transaction;
             AddParameters(command, parameters);
             Log.LogDebug("exec [txn={Txn} own={Own}]: {Sql}", AmbientTransaction.Current, owns, Trunc(sql));
-            // ExecuteNonQuery returns -1 for statements that don't affect rows
-            // (DDL, SET, ...); report 0 for those (matches the C++ mssql extension).
-            var affected = Math.Max(0, command.ExecuteNonQueryAsync(interrupt.Token).GetAwaiter().GetResult());
-            Log.LogDebug("exec done: affected={Affected}", affected);
-            return affected;
+            return run(command, interrupt.Token);
         }
         finally
         {
@@ -2584,7 +2594,7 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
                 using var drop = connection.CreateCommand();
                 drop.Transaction = transaction;
                 drop.CommandText = DropTableBatch(schemaName, tableName, ifExists: true);
-                drop.ExecuteNonQuery();
+                WarnHistoryKept(schemaName, tableName, drop.ExecuteScalar());
             }
             if (createTable)
             {
@@ -5406,7 +5416,9 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         }
         else
         {
-            ExecuteNonQuery(DropTableBatch(schemaName, tableName, ifExists));
+            var kept = ExecuteWriteCommand(DropTableBatch(schemaName, tableName, ifExists), null,
+                                           (command, token) => command.ExecuteScalarAsync(token).GetAwaiter().GetResult());
+            WarnHistoryKept(schemaName, tableName, kept);
         }
         _externalInfo.TryRemove(ExternalKey(schemaName, tableName), out _);
     }
@@ -6610,6 +6622,8 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
             sb.Append("IF OBJECT_ID(").Append(ifNotExistsLiteral).Append(", 'U') IS NULL ");
         }
         sb.Append("BEGIN DECLARE @fx_own bit = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END; ")
+          .Append("DECLARE @fx_hnew bit = CASE WHEN OBJECT_ID(").Append(t.HistoryLiteral)
+          .Append(", 'U') IS NULL THEN 1 ELSE 0 END; ")
           .Append("IF @fx_own = 1 BEGIN TRANSACTION; BEGIN TRY ")
           .Append(create).Append("; ");
         if (t.HistoryColumnstore)
@@ -6627,17 +6641,43 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
               .Append(" WITH (DROP_EXISTING = ON)' END; ")
               .Append("IF @fx_sql IS NOT NULL EXEC (@fx_sql); ");
         }
+        // A history table this CREATE made (not one history_table named that already existed) is marked, and only
+        // a marked one goes with its table on DROP (DropTableBatch). Inside the transaction, so a ROLLBACK takes the
+        // mark with the table.
+        sb.Append("IF @fx_hnew = 1 BEGIN DECLARE @fx_hid int = OBJECT_ID(").Append(t.HistoryLiteral).Append(", 'U'); ")
+          .Append("DECLARE @fx_hs sysname = OBJECT_SCHEMA_NAME(@fx_hid), @fx_hn sysname = OBJECT_NAME(@fx_hid); ")
+          .Append("EXEC sys.sp_addextendedproperty @name = N'").Append(CreatedHistoryProperty).Append("', ")
+          .Append("@value = N'created by fabricator as the history of its table; dropped with it', ")
+          .Append("@level0type = N'SCHEMA', @level0name = @fx_hs, @level1type = N'TABLE', @level1name = @fx_hn; END ");
         sb.Append("IF @fx_own = 1 COMMIT TRANSACTION; END TRY BEGIN CATCH ")
           .Append("IF @fx_own = 1 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH END");
         return sb.ToString();
     }
 
+    /// <summary>The extended property that marks a history table fabricator created (see <see cref="TemporalCreateBatch"/>).</summary>
+    private const string CreatedHistoryProperty = "fabricator_created_history";
+
+    /// <summary>Logs that a DROP kept the history table of a system-versioned table (<see cref="DropTableBatch"/>
+    /// answers with its name then).</summary>
+    private void WarnHistoryKept(string schemaName, string tableName, object? kept)
+    {
+        if (kept is string history)
+        {
+            Log.LogWarning(
+                "DROP TABLE {Schema}.{Table}: its history table {History} was not created by fabricator, so it is kept "
+                + "(as SQL Server keeps it): it now is an ordinary table. Drop it with fabricator_exec when it is no "
+                + "longer needed.", schemaName, tableName, history);
+        }
+    }
+
     /// <summary>The DROP for a table. SQL Server refuses DROP TABLE on a system-versioned table (13552), so such a
-    /// table is first switched to an ordinary one and its history table dropped with it: a DROP TABLE removes the
-    /// table, and its history belongs to it (a history table left behind would also be taken up again as the
-    /// history of the next table created under that history name). One transaction of its own unless the
-    /// caller's is open. On a warehouse engine the plain DROP, unchanged (it has no temporal tables, and a probe
-    /// it refuses would abort the transaction).</summary>
+    /// table is first switched to an ordinary one. Its history table goes with it only when fabricator created it
+    /// (the <see cref="CreatedHistoryProperty"/> mark): a history table of a temporal table created otherwise is
+    /// kept, as SQL Server keeps it, and the batch answers with its name (<see cref="WarnHistoryKept"/>). Before
+    /// 2026-12-28 every history table was dropped, also one a DBA had set up for audit (MEASURED on 0.2.28: a
+    /// T-SQL temporal table's history and its rows were gone; a dbt table model whose target is such a table drops
+    /// its backup on every run). One transaction of its own unless the caller's is open. On a warehouse engine the
+    /// plain DROP, unchanged (it has no temporal tables, and a probe it refuses would abort the transaction).</summary>
     private string DropTableBatch(string schemaName, string tableName, bool ifExists)
     {
         string qualified = Quote(schemaName) + "." + Quote(tableName);
@@ -6648,15 +6688,18 @@ public sealed partial class SqlServerCatalog : IProviderCatalog, ISchemaByName
         }
         return "DECLARE @fx_t int = OBJECT_ID(" + QuotedObjectLiteral(schemaName, tableName) + ", 'U'); "
              + "IF @fx_t IS NOT NULL AND OBJECTPROPERTY(@fx_t, 'TableTemporalType') = 2 BEGIN "
-             + "DECLARE @fx_hist nvarchar(600) = (SELECT QUOTENAME(SCHEMA_NAME(h.schema_id)) + N'.' + QUOTENAME(h.name) "
-             + "FROM sys.tables c JOIN sys.tables h ON h.object_id = c.history_table_id WHERE c.object_id = @fx_t); "
+             + "DECLARE @fx_h int = (SELECT history_table_id FROM sys.tables WHERE object_id = @fx_t); "
+             + "DECLARE @fx_hist nvarchar(600) = QUOTENAME(OBJECT_SCHEMA_NAME(@fx_h)) + N'.' + QUOTENAME(OBJECT_NAME(@fx_h)); "
+             + "DECLARE @fx_ours bit = CASE WHEN EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 "
+             + "AND major_id = @fx_h AND minor_id = 0 AND name = N'" + CreatedHistoryProperty + "') THEN 1 ELSE 0 END; "
              + "DECLARE @fx_own bit = CASE WHEN @@TRANCOUNT = 0 THEN 1 ELSE 0 END; "
              + "IF @fx_own = 1 BEGIN TRANSACTION; BEGIN TRY "
              + "ALTER TABLE " + qualified + " SET (SYSTEM_VERSIONING = OFF); "
              + "DROP TABLE " + qualified + "; "
-             + "DECLARE @fx_sql nvarchar(max) = N'DROP TABLE ' + @fx_hist; EXEC (@fx_sql); "
+             + "IF @fx_ours = 1 BEGIN DECLARE @fx_sql nvarchar(max) = N'DROP TABLE ' + @fx_hist; EXEC (@fx_sql); END "
              + "IF @fx_own = 1 COMMIT TRANSACTION; END TRY BEGIN CATCH "
-             + "IF @fx_own = 1 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH END "
+             + "IF @fx_own = 1 AND @@TRANCOUNT > 0 ROLLBACK TRANSACTION; THROW; END CATCH "
+             + "IF @fx_ours = 0 SELECT @fx_hist AS kept_history; END "
              + "ELSE " + plain + ";";
     }
 

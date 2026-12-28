@@ -1390,13 +1390,26 @@ internal static class DeltaWriter
             // files), so the maps / FIELD_IDS / COPY below are built from the NEW schema and the write can
             // STREAM (previously this shape fell back to the collect path). Metadata-only commit; the same
             // two-commit shape the collect path used.
+            // A replace with the same names and types that changes only NULLABILITY (a NOT NULL added or dropped,
+            // nested containsNull / valueContainsNull included) keeps every field id and physical name: only the
+            // flags of the committed schema are rewritten (DeltaReader.AdoptNullability), so delta.changes across it
+            // still reads (fresh ids would refuse it, limitation 1.37). Before 2026-12-28 such a replace was IGNORED
+            // here: the old NOT NULL stayed (a NULL insert refused) and a new one was never applied (NULLs accepted),
+            // also after a re-attach (MEASURED on 0.2.28, limitation 1.48).
             if (mode == DeltaWriteMode.Overwrite
                 && EngineeredWood.DeltaLake.Schema.ColumnMapping.GetMode(
                        table.CurrentSnapshot.Metadata.Configuration)
-                   != EngineeredWood.DeltaLake.Schema.ColumnMappingMode.None
-                && !SameLogicalColumns(table.CurrentSnapshot.Schema, ewSchema))
+                   != EngineeredWood.DeltaLake.Schema.ColumnMappingMode.None)
             {
-                await table.SetSchemaAsync(ewSchema, default).ConfigureAwait(false);
+                if (!SameLogicalColumns(table.CurrentSnapshot.Schema, ewSchema))
+                {
+                    await table.SetSchemaAsync(ewSchema, default).ConfigureAwait(false);
+                }
+                else if (DeltaReader.AdoptNullability(table.CurrentSnapshot.Metadata.SchemaString, ewSchema)
+                         is { } adopted)
+                {
+                    await DeltaReader.CommitSchemaStringAsync(table, adopted).ConfigureAwait(false);
+                }
             }
             // NOT NULL enforcement on the streamed APPEND: wrap the input with the per-batch validator
             // (lazy — a later fallback `return null` leaves the stream unconsumed for the collect path,
@@ -1736,6 +1749,8 @@ internal static class DeltaWriter
     /// (INTEGER -> BIGINT, VARCHAR -> INTEGER, DECIMAL -> DOUBLE) skipped the schema change and streamed files of
     /// the NEW type under the OLD schema, so the table read values cast to the old type or became unreadable
     /// ("failed to cast column ... from type BIGINT to INTEGER"). docs/known-limitations.md 1.42.</summary>
+    /// <summary>Same top-level names, in order, and the same Delta types, nested members included. Nullability
+    /// does NOT count: a difference there alone is adopted keeping the field ids (DeltaReader.AdoptNullability).</summary>
     private static bool SameLogicalColumns(
         EngineeredWood.DeltaLake.Schema.StructType current, Schema incoming)
     {

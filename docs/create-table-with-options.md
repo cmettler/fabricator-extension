@@ -550,8 +550,11 @@ As built:
 - Refused before any statement: no PRIMARY KEY (SQL Server's rule), a `CREATE TABLE … AS` (it cannot declare one —
   declare the table, then INSERT … SELECT), a warehouse engine (no system-versioned tables; a probe it refuses would
   abort the transaction), the history keys without `system_versioning = true`, an external table.
-- `DROP TABLE` (and the drop of every `CREATE OR REPLACE`): a system-versioned table is switched off and dropped
-  with its history table, in one transaction of its own unless the caller's is open. Never on a warehouse engine.
+- `DROP TABLE` (and the drop of every `CREATE OR REPLACE`): a system-versioned table is switched off and dropped,
+  in one transaction of its own unless the caller's is open, with its history table only when the CREATE made that
+  table: the CREATE marks it with the extended property `fabricator_created_history` (not a `history_table` that
+  existed before). Another history table is kept, as SQL Server keeps it, and a WARNING names it (since 2026-12-28;
+  before, every history table was dropped: known-limitations 1.50). Never on a warehouse engine.
 - With it, the old gap "length-aware VARCHAR mapping" closed for keys: a PRIMARY KEY / UNIQUE column whose type would
   be `MAX` gets `NVARCHAR(450)` / `VARCHAR(450)` / `VARBINARY(900)` (SQL Server refuses a MAX key column, 1919; 900
   bytes is the clustered key limit). An explicit length (`varchar_length`, `mssql_default_varchar_length`) or text

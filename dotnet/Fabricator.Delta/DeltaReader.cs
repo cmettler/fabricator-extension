@@ -265,6 +265,83 @@ internal static class DeltaReader
     }
 
     /// <summary>
+    /// The table's schema JSON with the nullability of <paramref name="incoming"/> — top-level <c>nullable</c>, and
+    /// nested <c>nullable</c> / <c>containsNull</c> / <c>valueContainsNull</c> — or null when nothing differs. For a
+    /// replace whose names and types equal the table's (the caller checked): the fields are matched by position.
+    /// </summary>
+    /// <remarks>⚠ A surgical JsonNode edit for the same reason as <see cref="RewriteColumnComment"/>: every other
+    /// property of a field, above all <c>delta.columnMapping.id</c> / <c>physicalName</c>, stays as it is, so the
+    /// existing data files and the change feed across the replace read as before.</remarks>
+    internal static string? AdoptNullability(string schemaJson, Schema incoming)
+    {
+        var next = EngineeredWood.DeltaLake.Schema.SchemaConverter.FromArrowSchema(incoming);
+        var root = System.Text.Json.Nodes.JsonNode.Parse(schemaJson) as System.Text.Json.Nodes.JsonObject
+                   ?? throw new InvalidOperationException("delta: the table's schema is not a JSON object.");
+        return AdoptFieldNullability(root["fields"], next.Fields) ? root.ToJsonString() : null;
+    }
+
+    private static bool AdoptFieldNullability(
+        System.Text.Json.Nodes.JsonNode? fields, IReadOnlyList<EngineeredWood.DeltaLake.Schema.StructField> next)
+    {
+        if (fields is not System.Text.Json.Nodes.JsonArray array || array.Count != next.Count)
+        {
+            throw new InvalidOperationException(
+                "delta: the replace's columns do not line up with the table's schema; nullability not adopted.");
+        }
+        bool changed = false;
+        for (int i = 0; i < array.Count; i++)
+        {
+            var field = array[i] as System.Text.Json.Nodes.JsonObject
+                        ?? throw new InvalidOperationException("delta: a schema field is not a JSON object.");
+            changed |= SetFlag(field, "nullable", next[i].Nullable);
+            changed |= AdoptTypeNullability(field["type"], next[i].Type);
+        }
+        return changed;
+    }
+
+    private static bool AdoptTypeNullability(
+        System.Text.Json.Nodes.JsonNode? type, EngineeredWood.DeltaLake.Schema.DeltaDataType next)
+    {
+        if (type is not System.Text.Json.Nodes.JsonObject obj)
+        {
+            return false; // a primitive type has no nullability of its own
+        }
+        switch (next)
+        {
+            case EngineeredWood.DeltaLake.Schema.StructType st:
+                return AdoptFieldNullability(obj["fields"], st.Fields);
+            case EngineeredWood.DeltaLake.Schema.ArrayType at:
+                return SetFlag(obj, "containsNull", at.ContainsNull)
+                       | AdoptTypeNullability(obj["elementType"], at.ElementType);
+            case EngineeredWood.DeltaLake.Schema.MapType mt:
+                return SetFlag(obj, "valueContainsNull", mt.ValueContainsNull)
+                       | AdoptTypeNullability(obj["keyType"], mt.KeyType)
+                       | AdoptTypeNullability(obj["valueType"], mt.ValueType);
+            default:
+                return false;
+        }
+    }
+
+    private static bool SetFlag(System.Text.Json.Nodes.JsonObject obj, string key, bool value)
+    {
+        if (obj[key] is System.Text.Json.Nodes.JsonValue v && v.TryGetValue(out bool current) && current == value)
+        {
+            return false;
+        }
+        obj[key] = value;
+        return true;
+    }
+
+    /// <summary>Commits <paramref name="schemaString"/> as the table's schema, nothing else changed ("CHANGE COLUMNS",
+    /// Delta's own operation name for a schema edit). The table's snapshot moves to the new version.</summary>
+    internal static System.Threading.Tasks.ValueTask<long> CommitSchemaStringAsync(DeltaTable table, string schemaString)
+    {
+        var snapshot = table.CurrentSnapshot;
+        return CommitMetadataOnlyAsync(table, snapshot.Version, snapshot.Metadata with { SchemaString = schemaString },
+                                       "CHANGE COLUMNS");
+    }
+
+    /// <summary>
     /// Commits a replacement metaData action and nothing else — the shape every administrative Delta metadata
     /// edit here shares (SET TBLPROPERTIES, SET SORTED BY, and both COMMENT ON forms).
     /// </summary>
@@ -1967,7 +2044,10 @@ internal static class DeltaReader
                     "ATTACH with 'change_data_feed true' and create the table so future commits capture changes.");
 
             long end = toVersion < 0 ? table.CurrentSnapshot.Version : toVersion;
-            await RefuseRemappedChangeRangeAsync(table, fs, fromVersion, end, ct).ConfigureAwait(false);
+            // The metaData actions of the range and of the commit right before it, read once for both checks.
+            var rangeMetadata = await ReadRangeMetadataAsync(table, fs, fromVersion, end, ct).ConfigureAwait(false);
+            await RefuseChangeRangeWithoutCdfAsync(table, rangeMetadata, fromVersion, end, ct).ConfigureAwait(false);
+            await RefuseRemappedChangeRangeAsync(table, rangeMetadata, fromVersion, end, ct).ConfigureAwait(false);
             // Nested mapped fields: change rows inferred from data files carry PHYSICAL struct-child names
             // (CdfReader's rename is top-level) — apply the recursive rename; the CDF metadata columns
             // (_change_type/...) are not table columns and pass through untouched.
@@ -2009,7 +2089,8 @@ internal static class DeltaReader
     /// is read.</para>
     /// </remarks>
     private static async Task RefuseRemappedChangeRangeAsync(
-        DeltaTable table, EngineeredWood.IO.ITableFileSystem fs, long from, long end, CancellationToken ct)
+        DeltaTable table, IReadOnlyDictionary<long, MetadataAction> rangeMetadata, long from, long end,
+        CancellationToken ct)
     {
         var mode = EngineeredWood.DeltaLake.Schema.ColumnMapping.GetMode(table.CurrentSnapshot.Metadata.Configuration);
         // An ending version past the latest reads to the latest (engineered-wood clamps it the same way; measured, the
@@ -2019,24 +2100,12 @@ internal static class DeltaReader
         {
             return;
         }
-        // The schemas the range's metaData actions install, plus the commit right before the range: read in parallel
-        // (the feed reads the same commits again, and a remote store pays a round trip per file). Without a metaData
-        // action anywhere in [from - 1, end] every row of the range was written under the end schema (a replace
-        // removes the old files in the commit after its schema), and nothing else is read.
-        long first = Math.Max(0, from - 1);
-        var metadata = new System.Collections.Concurrent.ConcurrentDictionary<long, string>();
-        var log = new EngineeredWood.DeltaLake.Log.TransactionLog(fs);
-        await Parallel.ForEachAsync(
-            LongRange(first, end),
-            new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct },
-            async (v, token) =>
-            {
-                foreach (var m in (await log.ReadCommitAsync(v, token).ConfigureAwait(false)).OfType<MetadataAction>())
-                {
-                    metadata[v] = m.SchemaString; // one metaData per commit (protocol)
-                }
-            }).ConfigureAwait(false);
-        if (metadata.IsEmpty)
+        // The schemas the range's metaData actions install, plus the commit right before the range
+        // (ReadRangeMetadataAsync). Without a metaData action anywhere in [from - 1, end] every row of the range was
+        // written under the end schema (a replace removes the old files in the commit after its schema), and nothing
+        // else is read.
+        var metadata = rangeMetadata.ToDictionary(kv => kv.Key, kv => kv.Value.SchemaString);
+        if (metadata.Count == 0)
         {
             return;
         }
@@ -2088,6 +2157,101 @@ internal static class DeltaReader
                     + "those after the replace from a starting version past its commits; the rows the replace removed "
                     + $"are the table AT (VERSION => {lastOld}).");
             }
+        }
+    }
+
+    /// <summary>The <c>metaData</c> action of every commit in [<paramref name="from"/> - 1, <paramref name="end"/>]
+    /// (at most one per commit, by the protocol), read in parallel: the feed reads the same commits again, and a remote
+    /// store pays a round trip per file. Both range checks of <c>delta.changes</c> take them from here.</summary>
+    private static async Task<IReadOnlyDictionary<long, MetadataAction>> ReadRangeMetadataAsync(
+        DeltaTable table, EngineeredWood.IO.ITableFileSystem fs, long from, long end, CancellationToken ct)
+    {
+        end = Math.Min(end, table.CurrentSnapshot.Version);
+        var metadata = new System.Collections.Concurrent.ConcurrentDictionary<long, MetadataAction>();
+        if (from > end)
+        {
+            return metadata;
+        }
+        var log = new EngineeredWood.DeltaLake.Log.TransactionLog(fs);
+        await Parallel.ForEachAsync(
+            LongRange(Math.Max(0, from - 1), end),
+            new ParallelOptions { MaxDegreeOfParallelism = 16, CancellationToken = ct },
+            async (v, token) =>
+            {
+                foreach (var m in (await log.ReadCommitAsync(v, token).ConfigureAwait(false)).OfType<MetadataAction>())
+                {
+                    metadata[v] = m;
+                }
+            }).ConfigureAwait(false);
+        return metadata;
+    }
+
+    /// <summary>
+    /// Refuses a change feed range in which the change data feed was not enabled at some version: the configuration in
+    /// force at the starting version, and every <c>metaData</c> action in the range, must enable it.
+    /// </summary>
+    /// <remarks>
+    /// <para><b>Why: engineered-wood's change reader INFERS the changes of a version without change files from its add
+    /// and remove actions</b>, and for a copy-on-write UPDATE or DELETE that is every row of the rewritten files deleted
+    /// and inserted again (MEASURED 2026-12-28 on 0.2.28: an UPDATE of one row and a DELETE of one row of a three-row
+    /// file came back as 11 rows, against 3 with the feed on; a consumer keeping the last change per key can drop a
+    /// row there). The check on the LATEST version alone (StreamChanges) misses a feed switched off and on again, which
+    /// <c>set_tblproperties</c> allows since 0.2.22. delta-spark refuses such a range the same way
+    /// (<c>CDCReader</c>: the snapshot at the start, then every metaData in the range, else
+    /// <c>DELTA_MISSING_CHANGE_DATA</c>).</para>
+    /// <para>The configuration at the start comes from the metaData read for the range when it holds one at or just
+    /// before it, from the latest snapshot when nothing changed the metadata from the start to the latest version, and
+    /// otherwise from a snapshot at the start.</para>
+    /// </remarks>
+    private static async Task RefuseChangeRangeWithoutCdfAsync(
+        DeltaTable table, IReadOnlyDictionary<long, MetadataAction> metadata, long from, long end, CancellationToken ct)
+    {
+        long latest = table.CurrentSnapshot.Version;
+        end = Math.Min(end, latest);
+        if (from > end)
+        {
+            return;
+        }
+        long? off = null;
+        if (!metadata.ContainsKey(from))
+        {
+            IReadOnlyDictionary<string, string>? atStart;
+            if (metadata.TryGetValue(from - 1, out var before))
+            {
+                atStart = before.Configuration;
+            }
+            else if (end == latest && !metadata.Keys.Any(v => v >= from))
+            {
+                atStart = table.CurrentSnapshot.Metadata.Configuration;
+            }
+            else
+            {
+                atStart = (await table.GetSnapshotAtVersionAsync(from, ct).ConfigureAwait(false)).Metadata.Configuration;
+            }
+            if (!EngineeredWood.DeltaLake.ChangeDataFeed.CdfConfig.IsEnabled(atStart))
+            {
+                off = from;
+            }
+        }
+        if (off is null)
+        {
+            foreach (var kv in metadata.Where(kv => kv.Key >= from && kv.Key <= end).OrderBy(kv => kv.Key))
+            {
+                if (!EngineeredWood.DeltaLake.ChangeDataFeed.CdfConfig.IsEnabled(kv.Value.Configuration))
+                {
+                    off = kv.Key;
+                    break;
+                }
+            }
+        }
+        if (off is long version)
+        {
+            throw new InvalidOperationException(
+                $"delta.changes: the change data feed was not enabled at version {version} "
+                + "(delta.enableChangeDataFeed), so the changes of that version were not recorded. The range "
+                + $"{from}..{end} is refused rather than inferred from the files, where a copy-on-write UPDATE or DELETE "
+                + "would come back as every row of the rewritten files deleted and inserted again. Read the changes from "
+                + "a version after the feed was enabled again, or compare two versions with <catalog>.delta.diff(...).");
         }
     }
 

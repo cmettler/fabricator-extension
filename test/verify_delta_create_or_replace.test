@@ -684,3 +684,101 @@ SELECT v FROM cr.main.r11f;
 ----
 3000000000
 
+
+# ============================================================================
+# 12. A replace that changes only NULLABILITY takes effect (known-limitations 1.48). Up to 0.2.28 the native engine
+#     ignored it on a column-mapped table: a NOT NULL the replace dropped stayed (the NULL insert below was refused),
+#     and one it added was never applied (NULLs went in), also after a re-attach. The codec engine was right. The
+#     native engine now rewrites the flags of the committed schema and keeps the field ids, so the change data feed
+#     continues across it (verify_delta_catalog_changes, last section).
+# ============================================================================
+statement ok
+CREATE TABLE cr.main.n12a (a INTEGER NOT NULL, b VARCHAR);
+
+statement ok
+INSERT INTO cr.main.n12a VALUES (1, 'x');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.n12a (a INTEGER, b VARCHAR);
+
+statement ok
+INSERT INTO cr.main.n12a VALUES (NULL, 'y');
+
+query II
+SELECT count(*), count(a) FROM cr.main.n12a;
+----
+1	0
+
+statement ok
+CREATE TABLE cr.main.n12b (a INTEGER, b VARCHAR);
+
+statement ok
+INSERT INTO cr.main.n12b VALUES (NULL, 'x');
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.n12b (a INTEGER NOT NULL, b VARCHAR);
+
+statement error
+INSERT INTO cr.main.n12b VALUES (NULL, 'y');
+----
+NOT NULL constraint failed: n12b.a
+
+statement ok
+INSERT INTO cr.main.n12b VALUES (2, 'z');
+
+query IT
+SELECT a, b FROM cr.main.n12b;
+----
+2	z
+
+# the AS SELECT form relaxes a NOT NULL, as a CTAS has no constraints
+statement ok
+CREATE TABLE cr.main.n12c (a INTEGER NOT NULL);
+
+statement ok
+INSERT INTO cr.main.n12c VALUES (1);
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.n12c AS SELECT 2::INTEGER AS a;
+
+statement ok
+INSERT INTO cr.main.n12c VALUES (NULL);
+
+query II
+SELECT count(*), count(a) FROM cr.main.n12c;
+----
+2	1
+
+# a replace with the same nullability changes nothing: no schema commit (it empties the table, as every replace)
+query I
+SELECT count(*) FROM cr.delta.snapshots('main.n12b') WHERE operation = 'CHANGE COLUMNS';
+----
+1
+
+statement ok
+CREATE OR REPLACE TABLE cr.main.n12b (a INTEGER NOT NULL, b VARCHAR);
+
+query I
+SELECT count(*) FROM cr.delta.snapshots('main.n12b') WHERE operation = 'CHANGE COLUMNS';
+----
+1
+
+# the same after a re-attach: the committed schema holds it, not the catalog entry
+statement ok
+DETACH cr;
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/cr' AS cr (TYPE fabricator, PROVIDER '${DELTA_PROVIDER}', READ_ONLY false);
+
+statement ok
+INSERT INTO cr.main.n12a VALUES (NULL, 'z');
+
+statement error
+INSERT INTO cr.main.n12b VALUES (NULL, 'z');
+----
+NOT NULL constraint failed: n12b.a
+
+query II
+SELECT (SELECT count(*) FROM cr.main.n12a), (SELECT count(*) FROM cr.main.n12b);
+----
+2	0

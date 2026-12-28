@@ -4514,10 +4514,14 @@ SELECT * FROM db.dbo.prices AT (TIMESTAMP => TIMESTAMP '2026-12-17 08:00:00');  
   history that is read by time ranges, and its retention cleanup drops whole row groups.
 - A **PRIMARY KEY is required** (SQL Server's rule), so a `CREATE TABLE ... AS` cannot be system-versioned:
   declare the table with its key, then `INSERT INTO ... SELECT`.
-- `DROP TABLE` removes the table **and its history** (SQL Server refuses a plain DROP of a system-versioned
-  table); in a transaction, `ROLLBACK` keeps both. `CREATE OR REPLACE` therefore starts with a new, empty
-  history. A table of the `history_table` name that already exists becomes the history if its columns fit
-  (SQL Server checks that).
+- `DROP TABLE` removes the table **and the history table it created** (SQL Server refuses a plain DROP of a
+  system-versioned table); in a transaction, `ROLLBACK` keeps both. `CREATE OR REPLACE` therefore starts with a
+  new, empty history. The history table of a temporal table created otherwise (with T-SQL, by a DBA) is **kept**,
+  as SQL Server keeps it: it becomes an ordinary table, and a warning names it. So is a table of the
+  `history_table` name that already existed (it becomes the history if its columns fit; SQL Server checks that).
+  The created history table carries the extended property `fabricator_created_history`; tables created with
+  `system_versioning` by 0.2.22 to 0.2.28 do not, so their history is kept as well (up to 0.2.28 every history
+  table was dropped: docs/known-limitations.md 1.50).
 - Not on Fabric Warehouse / Synapse, which have no system-versioned tables (they keep time travel themselves).
 
 ### Parquet write options (Delta)
@@ -5193,7 +5197,9 @@ It is not a replay: there is no `_commit_version`, an UPDATE is a delete of the 
 one, and a row deleted and inserted again inside the range is not there. It refuses a range across which the
 columns (names or types) changed. Use it for tables written by an engine that keeps no change data feed (a Fabric
 Warehouse's published tables, a Spark table without the feature); where the table has a feed, `delta.changes` reads
-less.
+less. `delta.changes` refuses a range in which the feed was switched off at some version (the changes of that
+version were not recorded; up to 0.2.28 it returned changes inferred from the files instead, where a copy-on-write
+UPDATE shows unchanged rows as deleted and inserted: docs/known-limitations.md 1.49); `delta.diff` reads such a range.
 
 > The `delta.*` functions are catalog-bound: they live in a synthetic `delta` schema every Delta attach
 > advertises (`snapshots`, `changes`, `diff`, `tblproperties`, `set_tblproperties`, `checkpoint`,
@@ -5502,7 +5508,10 @@ Two more write options (also via `delta_write_options`):
   the incoming source schema (drop/add columns). And **`CREATE OR REPLACE` is a true replace** — the table adopts
   exactly the new SELECT's schema (a dropped column is gone, a new one appears, a column gets its new type), like
   DuckDB's drop+create. (Up to 0.2.22 a replace that kept the column names and changed a type kept the OLD type
-  on a column-mapped table, and could leave it unreadable; docs/known-limitations.md 1.42.)
+  on a column-mapped table, and could leave it unreadable; docs/known-limitations.md 1.42.) A replace that only adds
+  or drops a `NOT NULL` keeps the columns' field ids, so the change data feed reads across it (up to 0.2.28 the
+  native engine ignored such a replace: 1.48); the `AS SELECT` form drops a `NOT NULL`, as a CTAS has no
+  constraints.
   Both forms, `… AS SELECT` and `CREATE OR REPLACE TABLE t (columns)`, **continue the table**: a new version in the
   same log (older versions stay readable with `AT (VERSION => …)`, the change data feed records the replaced rows as
   deletes), and the declaration — properties, partitioning — carries forward. Inside a transaction the replace is

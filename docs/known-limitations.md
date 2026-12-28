@@ -690,6 +690,59 @@ differ`. An UPDATE of another column, a DELETE, and the same UPDATE on a table w
 IcebergCompat work; the native engine (`PROVIDER 'delta'`) is not affected. MEASURED on 0.2.27 (EW v0.5.0) and on EW
 `4004b004` alike, found while adding VARIANT to the UniForm suite; not fixed. Nothing is written when it fails.
 
+### ~~1.48~~ FIXED 2026-12-28 — a `CREATE OR REPLACE` that changed only nullability was ignored by the native engine
+
+`PROVIDER 'delta'` (the default engine), a column-mapped table (the default), a replace with the same column names and
+types that only adds or drops a `NOT NULL`: the table kept its old nullability, also after a re-attach. A `NOT NULL` the
+replace dropped stayed (`INSERT ... NULL` was refused with *NOT NULL constraint failed*), and one it added was never
+applied (NULLs went in without an error). MEASURED on 0.2.28 by the inversion pass of 2026-12-28; the codec engine was
+right. Since 0.2.22 also for the column-list form `CREATE OR REPLACE TABLE t (a INTEGER NOT NULL, ...)`, which replaces
+in place (1.36); the `AS SELECT` form had it before. Cause: the type-change fix of 1.42 compares names and types before
+adopting a schema and leaves nullability out on purpose, because engineered-wood's schema adoption gives every column a
+new field id (and the change data feed across such a replace is then refused, 1.37).
+
+Fixed: a replace whose names and types match but whose nullability differs rewrites only the `nullable` /
+`containsNull` / `valueContainsNull` flags of the committed schema (a `CHANGE COLUMNS` metadata commit) and keeps every
+field id and physical name, so the existing files and the change data feed across the replace read as before. A replace
+with the same nullability commits no schema change. The `AS SELECT` form relaxes a `NOT NULL`, as a CTAS has no
+constraints (both engines). Gate: `verify_delta_create_or_replace` §12 (both engines; fails on 0.2.28 at its first NULL
+insert with the native engine), and the last section of `verify_delta_catalog_changes` (the feed across such a replace;
+a mutant without the fix fails both).
+
+### ~~1.49~~ FIXED 2026-12-28 — `delta.changes` over a range in which the change data feed was off returned an inferred feed
+
+A Delta table whose change data feed was switched off for some versions and on again (`set_tblproperties` allows that
+since 0.2.22): `delta.changes` over a range touching those versions did not refuse, it returned what engineered-wood
+INFERS from the add and remove actions. With merge-on-read DML (deletion vectors) that happened to be right; with
+copy-on-write (`deletion_vectors false`, or a table written by Spark) every row of a rewritten file came back as deleted
+and inserted again: an UPDATE of one row and a DELETE of another in a three-row table gave 11 change rows instead of 3,
+with `delete` and `insert` of unchanged rows in the same version, so a consumer that keeps the last change per key can
+drop a row. MEASURED on 0.2.28 by the inversion pass of 2026-12-28. The reader refused only when the feed was off at the
+LATEST version.
+
+Fixed: a range is refused when the feed was off at its starting version or a `metaData` action in it switches the feed
+off (delta-spark's rule, `DELTA_MISSING_CHANGE_DATA`); the message names the first such version and points to a range
+after it, or to `delta.diff` for a comparison of two versions. Both engines. A table whose feed is off at the latest
+version is refused as before. Gate: `verify_delta_catalog_changes`, the section on a feed switched off (both engines,
+fails on 0.2.28 at its first refused range; mutants without the check, with the start check alone and with the in-range
+check alone are each caught).
+
+### ~~1.50~~ FIXED 2026-12-28 — DROP TABLE of a temporal table dropped a history table fabricator had not created
+
+Since 0.2.22 `DROP TABLE` of a system-versioned SQL Server table switches versioning off and drops the table and its
+history table (before, SQL Server refused the DROP, 13552). It dropped every history table, also one a DBA had set up for
+audit: MEASURED on 0.2.28 with a temporal table created with T-SQL and a history table `dbo.inv_tt_audit` holding two
+rows, both gone. The drop of every `CREATE OR REPLACE` takes the same path, so a dbt `table` model whose target is such a
+table (dbt drops its backup) would lose the history on every run. SQL Server itself keeps the history table.
+
+Fixed: `CREATE TABLE ... WITH (system_versioning = true)` marks the history table it creates with the extended property
+`fabricator_created_history` (not a table `history_table` names that already existed), and DROP drops a history table
+only when it carries that mark. Any other history table is kept, as SQL Server keeps it: it becomes an ordinary table,
+and a WARNING (category `Fabricator.Sql`) names it. ⚠ Tables created with `system_versioning` by 0.2.22 to 0.2.28 carry no
+mark, so their history is kept now too; drop it with `fabricator_exec` when it is not needed. Gate:
+`verify_mssql_temporal_create` §8b (service; fails on 0.2.28 at the mark; mutants that always drop, never mark or mark an
+existing table are each caught).
+
 ## 2. Claimed but NOT measured — treat as unproven
 
 | # | claim | why it is unproven, and what would settle it |

@@ -276,3 +276,211 @@ update_preimage	1000000000000
 
 statement ok
 DETACH dn;
+
+# ---- A range in which the change data feed was OFF at some version is refused (both engines), instead of being read
+#      as engineered-wood infers it from the files: under copy-on-write that is every row of a rewritten file deleted
+#      and inserted again (an UPDATE and a DELETE of one row each came back as 11 rows on 0.2.28, against 3 with the
+#      feed on). The check on the LATEST version alone missed a feed switched off and on again, which
+#      set_tblproperties allows since 0.2.22 (known-limitations 1.49). delta-spark refuses such a range too.
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/catalogcdf_gap_gapn' AS gapn
+  (TYPE fabricator, PROVIDER 'delta', change_data_feed true, deletion_vectors false);
+
+statement ok
+CREATE TABLE gapn.main.g (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO gapn.main.g VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+FROM gapn.delta.set_tblproperties('main.g', '{"delta.enableChangeDataFeed":"false"}');
+
+statement ok
+UPDATE gapn.main.g SET v = 'x' WHERE id = 3;
+
+statement ok
+DELETE FROM gapn.main.g WHERE id = 1;
+
+statement ok
+FROM gapn.delta.set_tblproperties('main.g', '{"delta.enableChangeDataFeed":"true"}');
+
+statement ok
+INSERT INTO gapn.main.g VALUES (4, 'd');
+
+# v2 switched the feed off, v5 on again: every range touching v2..v4 is refused
+statement error
+SELECT * FROM gapn.delta.changes('main.g', starting_version := 0);
+----
+the change data feed was not enabled at version 2
+
+statement error
+SELECT * FROM gapn.delta.changes('main.g', starting_version := 3, ending_version := 4);
+----
+the change data feed was not enabled at version 3
+
+statement error
+SELECT * FROM gapn.delta.changes('main.g', starting_version := 2, ending_version := 2);
+----
+the change data feed was not enabled at version 2
+
+statement error
+SELECT * FROM gapn.delta.changes('main.g', starting_version := 4);
+----
+the change data feed was not enabled at version 4
+
+# before the gap and after it the feed reads as before
+query TII
+SELECT _change_type, id, _commit_version FROM gapn.delta.changes('main.g', starting_version := 0, ending_version := 1) ORDER BY id;
+----
+insert	1	1
+insert	2	1
+insert	3	1
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapn.delta.changes('main.g', starting_version := 5);
+----
+insert	4	6
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapn.delta.changes('main.g', starting_version := 6, ending_version := 99);
+----
+insert	4	6
+
+# a table that got its feed only later: the range before is refused, the range after reads
+statement ok
+CREATE TABLE gapn.main.h (id INTEGER) WITH (change_data_feed = false);
+
+statement ok
+INSERT INTO gapn.main.h VALUES (1);
+
+statement ok
+FROM gapn.delta.set_tblproperties('main.h', '{"delta.enableChangeDataFeed":"true"}');
+
+statement ok
+INSERT INTO gapn.main.h VALUES (2);
+
+statement error
+SELECT * FROM gapn.delta.changes('main.h', starting_version := 0);
+----
+the change data feed was not enabled at version 0
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapn.delta.changes('main.h', starting_version := 2);
+----
+insert	2	3
+
+statement ok
+ATTACH '${FABRICATOR_DELTA_WRITE_DIR}/catalogcdf_gap_gapc' AS gapc
+  (TYPE fabricator, PROVIDER 'engineeredwooddelta', change_data_feed true, deletion_vectors false);
+
+statement ok
+CREATE TABLE gapc.main.g (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO gapc.main.g VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+FROM gapc.delta.set_tblproperties('main.g', '{"delta.enableChangeDataFeed":"false"}');
+
+statement ok
+UPDATE gapc.main.g SET v = 'x' WHERE id = 3;
+
+statement ok
+DELETE FROM gapc.main.g WHERE id = 1;
+
+statement ok
+FROM gapc.delta.set_tblproperties('main.g', '{"delta.enableChangeDataFeed":"true"}');
+
+statement ok
+INSERT INTO gapc.main.g VALUES (4, 'd');
+
+# v2 switched the feed off, v5 on again: every range touching v2..v4 is refused
+statement error
+SELECT * FROM gapc.delta.changes('main.g', starting_version := 0);
+----
+the change data feed was not enabled at version 2
+
+statement error
+SELECT * FROM gapc.delta.changes('main.g', starting_version := 3, ending_version := 4);
+----
+the change data feed was not enabled at version 3
+
+statement error
+SELECT * FROM gapc.delta.changes('main.g', starting_version := 2, ending_version := 2);
+----
+the change data feed was not enabled at version 2
+
+statement error
+SELECT * FROM gapc.delta.changes('main.g', starting_version := 4);
+----
+the change data feed was not enabled at version 4
+
+# before the gap and after it the feed reads as before
+query TII
+SELECT _change_type, id, _commit_version FROM gapc.delta.changes('main.g', starting_version := 0, ending_version := 1) ORDER BY id;
+----
+insert	1	1
+insert	2	1
+insert	3	1
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapc.delta.changes('main.g', starting_version := 5);
+----
+insert	4	6
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapc.delta.changes('main.g', starting_version := 6, ending_version := 99);
+----
+insert	4	6
+
+# a table that got its feed only later: the range before is refused, the range after reads
+statement ok
+CREATE TABLE gapc.main.h (id INTEGER) WITH (change_data_feed = false);
+
+statement ok
+INSERT INTO gapc.main.h VALUES (1);
+
+statement ok
+FROM gapc.delta.set_tblproperties('main.h', '{"delta.enableChangeDataFeed":"true"}');
+
+statement ok
+INSERT INTO gapc.main.h VALUES (2);
+
+statement error
+SELECT * FROM gapc.delta.changes('main.h', starting_version := 0);
+----
+the change data feed was not enabled at version 0
+
+query TII
+SELECT _change_type, id, _commit_version FROM gapc.delta.changes('main.h', starting_version := 2);
+----
+insert	2	3
+
+# ---- The feed continues across a replace that changes only nullability (known-limitations 1.48): on the native
+#      engine the replace keeps the field ids, so the feed reads the rows before it. (The codec engine gives the
+#      columns new ids there, and a range across is refused, 1.37.)
+statement ok
+CREATE TABLE gapn.main.n (id INTEGER NOT NULL, v VARCHAR);
+
+statement ok
+INSERT INTO gapn.main.n VALUES (1, 'a');
+
+statement ok
+CREATE OR REPLACE TABLE gapn.main.n (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO gapn.main.n VALUES (NULL, 'b');
+
+query TIT
+SELECT _change_type, id, v FROM gapn.delta.changes('main.n', starting_version := 1) ORDER BY _commit_version, _change_type;
+----
+insert	1	a
+delete	1	a
+insert	NULL	b
+
+statement ok
+DETACH gapn;
+
+statement ok
+DETACH gapc;
